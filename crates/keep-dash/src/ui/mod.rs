@@ -7,17 +7,18 @@ pub mod stream;
 use chrono::{DateTime, Datelike, Local, Utc};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// Format a UTC timestamp into a concise local display string.
-pub fn format_smart_timestamp(ts: DateTime<Utc>, now: DateTime<Local>) -> String {
+/// Format a UTC timestamp into a compact card header date:
+/// - `HH:MM` for today
+/// - `MM/DD` for dates in the current year
+/// - `YYYY-MM-DD` for prior years
+pub fn format_compact_card_date(ts: DateTime<Utc>, now: DateTime<Local>) -> String {
     let dt: DateTime<Local> = ts.with_timezone(&Local);
     let today = now.date_naive();
     let d = dt.date_naive();
     if d == today {
         dt.format("%H:%M").to_string()
-    } else if (today - d).num_days() < 7 && d < today {
-        dt.format("%a %H:%M").to_string()
     } else if dt.year() == now.year() {
-        dt.format("%b %e").to_string()
+        dt.format("%m/%d").to_string()
     } else {
         dt.format("%Y-%m-%d").to_string()
     }
@@ -49,7 +50,9 @@ pub fn truncate_width(s: &str, max_width: usize) -> String {
     out
 }
 
-/// Word-wrap a single line of text to `width` columns, preserving explicit empty lines.
+/// Word-wrap a single line of text to `width` columns using exact `unicode_width`,
+/// preserving explicit empty lines and never exceeding `width` columns even for
+/// double-width CJK characters.
 pub fn wrap_text_line(line: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     if line.is_empty() {
@@ -78,6 +81,7 @@ pub fn wrap_text_line(line: &str, width: usize) -> Vec<String> {
         }
 
         if end == start {
+            // Single character wider than `width` (only possible when width == 1)
             end = start + 1;
         } else if end < chars.len() {
             if let Some(sp) = last_space {

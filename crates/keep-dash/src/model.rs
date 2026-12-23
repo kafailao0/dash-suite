@@ -249,6 +249,41 @@ impl Note {
         self.items.iter().filter(|item| item.checked).count()
     }
 
+    /// Indices into `self.items` in display order: unchecked items first (preserving
+    /// relative order), followed by checked items (preserving relative order) only
+    /// when `!hide_completed`. Returns an empty `Vec` for non-checklist notes.
+    pub fn visible_item_indices(&self, hide_completed: bool) -> Vec<usize> {
+        if self.kind != NoteKind::Checklist {
+            return Vec::new();
+        }
+        let mut indices: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !item.checked)
+            .map(|(idx, _)| idx)
+            .collect();
+        if !hide_completed {
+            indices.extend(
+                self.items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.checked)
+                    .map(|(idx, _)| idx),
+            );
+        }
+        indices
+    }
+
+    /// Checklist items in unchecked-first display order (preserving relative order
+    /// within unchecked and checked groups). Returns an empty `Vec` for non-checklist notes.
+    pub fn ordered_items(&self) -> Vec<&ChecklistItem> {
+        self.visible_item_indices(false)
+            .into_iter()
+            .map(|idx| &self.items[idx])
+            .collect()
+    }
+
     /// Case-insensitive multi-term substring match across title, body, items, and labels.
     pub fn matches_query(&self, query: &str) -> bool {
         let terms: Vec<String> = query
@@ -604,6 +639,48 @@ mod tests {
             pinned_plain,
         ];
         assert_eq!(pinned_unchecked_count(&notes), 3);
+    }
+
+    #[test]
+    fn visible_item_indices_and_ordered_items_put_unchecked_first() {
+        let mut list = make_note("l1", "Shopping", 10);
+        list.kind = NoteKind::Checklist;
+        list.items = vec![
+            ChecklistItem {
+                id: "c0".into(),
+                text: "Done A".into(),
+                checked: true,
+            },
+            ChecklistItem {
+                id: "u1".into(),
+                text: "Todo A".into(),
+                checked: false,
+            },
+            ChecklistItem {
+                id: "c2".into(),
+                text: "Done B".into(),
+                checked: true,
+            },
+            ChecklistItem {
+                id: "u3".into(),
+                text: "Todo B".into(),
+                checked: false,
+            },
+        ];
+
+        assert_eq!(list.visible_item_indices(true), vec![1, 3]);
+        assert_eq!(list.visible_item_indices(false), vec![1, 3, 0, 2]);
+        let ordered_ids: Vec<&str> = list
+            .ordered_items()
+            .iter()
+            .map(|it| it.id.as_str())
+            .collect();
+        assert_eq!(ordered_ids, vec!["u1", "u3", "c0", "c2"]);
+
+        let mut plain = make_note("n1", "Plain", 20);
+        plain.items = list.items.clone();
+        assert!(plain.visible_item_indices(false).is_empty());
+        assert!(plain.ordered_items().is_empty());
     }
 
     #[test]

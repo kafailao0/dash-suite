@@ -24,7 +24,7 @@ use dash_ui::terminal::{
     emit_osc8_overlay_with_cursor, run_external_editor, set_notify_priority, set_pin_badge,
     set_pin_icon, set_tab_badge, set_window_title, HyperlinkRegistry,
 };
-use dash_ui::theme::{remap_buffer_to_latte, ThemeMode, ThemeWatcher};
+use dash_ui::theme::{self, remap_buffer_to_latte, ThemeMode, ThemeWatcher};
 use dash_ui::vi_input::{ViAction, ViInput, ViMode};
 use rand::Rng;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -49,8 +49,9 @@ use crate::ui::modals::{
     ColorPickerModal, PermanentDeleteAction, PermanentDeleteModal,
 };
 use crate::ui::stream::{
-    build_footer_hints, build_stream_stops, render_stream, EditHintKind, FooterHintContext,
-    InlineEdit, NewNoteField, StreamRenderContext, StreamStop, StreamViewState,
+    apply_outer_margin, build_footer_hints, build_stream_stops, render_stream, EditHintKind,
+    FooterHintContext, InlineEdit, NewNoteField, StreamRenderContext, StreamStop, StreamViewState,
+    TabCounts,
 };
 
 /// Nerd Font `nf-md-lightbulb` (`󰌵`) icon for kitty-mux pinned tab pills.
@@ -166,6 +167,7 @@ pub struct App {
 
     pub initial_note_id: Option<String>,
     pub syncing: bool,
+    pub last_synced_at: Option<Instant>,
     pub in_flight_mutations: usize,
     pending_note_ops: HashMap<String, usize>,
     note_queues: HashMap<String, mpsc::UnboundedSender<NoteJob>>,
@@ -231,6 +233,7 @@ impl App {
             hyperlinks: HyperlinkRegistry::new(),
             initial_note_id,
             syncing: false,
+            last_synced_at: None,
             in_flight_mutations: 0,
             pending_note_ops: HashMap::new(),
             note_queues: HashMap::new(),
@@ -549,10 +552,19 @@ impl App {
             return (None, None);
         }
 
+        // Clear full terminal area with transparent Color::Reset so outer margins stay clean
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                buf[(x, y)].set_symbol(" ").set_style(theme::base_style());
+            }
+        }
+
+        // Apply uniform 1-column outer horizontal margin across header, card stream, and footer
+        let content_area = apply_outer_margin(area);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(2)])
-            .split(area);
+            .split(content_area);
         let main_area = chunks[0];
         let footer_area = chunks[1];
 
@@ -571,16 +583,20 @@ impl App {
         let mut active_vi_mode: Option<ViMode> = None;
 
         {
+            let tab_counts = TabCounts::from_notes(&self.notes);
             let visible_notes: Vec<Note> = self.visible_notes().into_iter().cloned().collect();
             let note_refs: Vec<&Note> = visible_notes.iter().collect();
             let mut ctx = StreamRenderContext {
                 active_tab: self.state.active_tab,
+                tab_counts,
                 color_filter: self.state.color_filter,
                 hide_completed: self.state.hide_completed,
                 folded_ids: &self.state.folded_ids,
                 visible_notes: &note_refs,
                 stops: &stops,
                 syncing: self.syncing || self.in_flight_mutations > 0,
+                spinner_tick: self.footer.spinner_tick,
+                last_synced_at: self.last_synced_at,
                 state: &mut self.stream,
                 hyperlinks: &mut self.hyperlinks,
             };
@@ -685,11 +701,7 @@ impl App {
         let focused_is_folded = focused_note.is_some_and(|n| self.state.is_folded(&n.id));
         let focused_can_reorder = focused_note.is_some_and(|n| {
             n.kind == NoteKind::Checklist
-                && n.items
-                    .iter()
-                    .filter(|it| !self.state.hide_completed || !it.checked)
-                    .count()
-                    > 1
+                && n.visible_item_indices(self.state.hide_completed).len() > 1
         });
         let focused_has_completed = focused_note.is_some_and(|n| n.checked_count() > 0);
         let has_active_filter_or_search = !self.stream.local_filter_query.is_empty()
@@ -886,6 +898,7 @@ impl App {
                 match res {
                     Ok(remote_notes) => {
                         self.authenticated = true;
+                        self.last_synced_at = Some(Instant::now());
                         let prev_focus = self.focused_stop();
                         // Preserve locally-edited notes that still have mutations in flight
                         let mut merged = remote_notes;
@@ -1945,14 +1958,8 @@ impl App {
             return;
         }
 
-        // Find indices of visible items so reordering skips hidden completed items naturally
-        let vis_indices: Vec<usize> = note
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| !self.state.hide_completed || !it.checked)
-            .map(|(i, _)| i)
-            .collect();
+        // Use `visible_item_indices` so reordering follows the exact unchecked-first display order
+        let vis_indices = note.visible_item_indices(self.state.hide_completed);
 
         let Some(vis_pos) = vis_indices
             .iter()
@@ -1966,6 +1973,10 @@ impl App {
         }
         let from_idx = vis_indices[vis_pos];
         let to_idx = vis_indices[target_vis_pos as usize];
+        // Do not cross between unchecked and checked groups (they are always partitioned visually)
+        if note.items[from_idx].checked != note.items[to_idx].checked {
+            return;
+        }
 
         let rollback = Some(note.clone());
         let mut new_items = note.items;

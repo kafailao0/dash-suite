@@ -1,11 +1,12 @@
-//! Top tab bar, single-column rounded card stream, in-place Vi editing,
+//! Balanced 3-zone pill header, single-column rounded card stream, in-place Vi editing,
 //! and context-sensitive 2-row footer hint predicate for `keep-dash`.
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use chrono::Local;
-use dash_ui::footer::KeyHint;
+use dash_ui::footer::{KeyHint, SPINNER_FRAMES};
 use dash_ui::terminal::HyperlinkRegistry;
 use dash_ui::theme;
 use dash_ui::vi_input::{ViInput, ViMode};
@@ -18,7 +19,82 @@ use regex::Regex;
 use unicode_width::UnicodeWidthStr;
 
 use crate::model::{Note, NoteColor, NoteKind, NoteTab};
-use crate::ui::{format_smart_timestamp, truncate_width, wrap_text_line};
+use crate::ui::{format_compact_card_date, truncate_width, wrap_text_line};
+
+/// Nerd Font `nf-md-lightbulb` (`󰌵`) icon shown in the header.
+pub const ICON_LIGHTBULB: &str = "\u{f0335}";
+/// Nerd Font `nf-md-pin` (`󰐃`) icon shown on pinned cards.
+pub const ICON_PIN: &str = "\u{f0403}";
+/// Nerd Font left rounded pill cap (``).
+pub const PILL_LEFT: &str = "\u{e0b6}";
+/// Nerd Font right rounded pill cap (``).
+pub const PILL_RIGHT: &str = "\u{e0b4}";
+
+/// Uniform inner horizontal padding inside every note card:
+/// 2 spaces after left `│` border, at least 1 space before right `│` border.
+const CARD_PAD_LEFT: usize = 2;
+const CARD_PAD_RIGHT: usize = 1;
+const CARD_PAD_TOTAL: usize = CARD_PAD_LEFT + CARD_PAD_RIGHT;
+/// Prefix width for checklist items: `"[ ] "` / `"[x] "` (4 columns).
+const CHECKBOX_PREFIX_W: usize = 4;
+
+// ---------------------------------------------------------------------------
+// Live Tab Counts & Relative Sync Formatting
+// ---------------------------------------------------------------------------
+
+/// Live note counts rendered on the header tabs (`All`, `Pinned`, `Lists`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TabCounts {
+    pub all: usize,
+    pub pinned: usize,
+    pub lists: usize,
+}
+
+impl TabCounts {
+    pub fn from_notes(notes: &[Note]) -> Self {
+        let mut counts = Self::default();
+        for note in notes {
+            if note.is_active() {
+                counts.all += 1;
+                if note.pinned {
+                    counts.pinned += 1;
+                }
+                if note.kind == NoteKind::Checklist {
+                    counts.lists += 1;
+                }
+            }
+        }
+        counts
+    }
+}
+
+/// Format the right-aligned relative sync status shown in the header.
+pub fn format_sync_status(
+    syncing: bool,
+    spinner_tick: usize,
+    last_synced_at: Option<Instant>,
+    now: Instant,
+) -> String {
+    if syncing {
+        let frame = SPINNER_FRAMES[spinner_tick % SPINNER_FRAMES.len()];
+        return format!("{frame} syncing...");
+    }
+    match last_synced_at {
+        Some(ts) => {
+            let secs = now.saturating_duration_since(ts).as_secs();
+            if secs < 5 {
+                "synced: just now".to_string()
+            } else if secs < 60 {
+                format!("synced: {secs}s ago")
+            } else if secs < 3600 {
+                format!("synced: {}m ago", secs / 60)
+            } else {
+                format!("synced: {}h ago", secs / 3600)
+            }
+        }
+        None => "not synced".to_string(),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Stream Focus Stops
@@ -28,15 +104,15 @@ use crate::ui::{format_smart_timestamp, truncate_width, wrap_text_line};
 ///
 /// For folded notes, plain text notes, or checklists with no visible items,
 /// `item_id` is `None`. For unfolded checklists with visible items, each visible
-/// checklist item is a stop so `j/k` steps directly through items while `J/K`
-/// jumps between notes.
+/// checklist item (unchecked first, then checked when `!hide_completed`) is a stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamStop {
     pub note_id: String,
     pub item_id: Option<String>,
 }
 
-/// Build the ordered list of navigable stops for the visible notes.
+/// Build the ordered list of navigable stops for the visible notes, using
+/// [`Note::visible_item_indices`] so navigation matches the rendered unchecked-first order.
 pub fn build_stream_stops(
     notes: &[&Note],
     folded_ids: &HashSet<String>,
@@ -51,22 +127,17 @@ pub fn build_stream_stops(
                 item_id: None,
             });
         } else {
-            let visible_items: Vec<&str> = note
-                .items
-                .iter()
-                .filter(|it| !hide_completed || !it.checked)
-                .map(|it| it.id.as_str())
-                .collect();
-            if visible_items.is_empty() {
+            let vis_indices = note.visible_item_indices(hide_completed);
+            if vis_indices.is_empty() {
                 stops.push(StreamStop {
                     note_id: note.id.clone(),
                     item_id: None,
                 });
             } else {
-                for item_id in visible_items {
+                for idx in vis_indices {
                     stops.push(StreamStop {
                         note_id: note.id.clone(),
-                        item_id: Some(item_id.to_string()),
+                        item_id: Some(note.items[idx].id.clone()),
                     });
                 }
             }
@@ -444,17 +515,31 @@ pub fn build_footer_hints(ctx: FooterHintContext) -> Vec<KeyHint> {
 
 pub struct StreamRenderContext<'a> {
     pub active_tab: NoteTab,
+    pub tab_counts: TabCounts,
     pub color_filter: Option<NoteColor>,
     pub hide_completed: bool,
     pub folded_ids: &'a HashSet<String>,
     pub visible_notes: &'a [&'a Note],
     pub stops: &'a [StreamStop],
     pub syncing: bool,
+    pub spinner_tick: usize,
+    pub last_synced_at: Option<Instant>,
     pub state: &'a mut StreamViewState,
     pub hyperlinks: &'a mut HyperlinkRegistry,
 }
 
-/// Render the top tab bar, optional inline local filter bar, and single-column card stream.
+/// Apply the uniform 1-column outer horizontal margin (`left: 1, right: 1`)
+/// when `area.width >= 4`.
+pub fn apply_outer_margin(area: Rect) -> Rect {
+    if area.width >= 4 {
+        Rect::new(area.x + 1, area.y, area.width - 2, area.height)
+    } else {
+        area
+    }
+}
+
+/// Render the balanced 3-zone pill header, optional inline local filter bar,
+/// and single-column card stream inside `area` (caller applies [`apply_outer_margin`]).
 ///
 /// Returns the terminal screen cursor position `(x, y)` if an inline `ViInput` is focused.
 pub fn render_stream(
@@ -487,9 +572,11 @@ pub fn render_stream(
         chunks[0],
         buf,
         ctx.active_tab,
+        ctx.tab_counts,
         ctx.color_filter,
-        ctx.visible_notes.len(),
         ctx.syncing,
+        ctx.spinner_tick,
+        ctx.last_synced_at,
         &ctx.state.local_filter_query,
         ctx.state.backend_search_query.as_deref(),
     );
@@ -516,82 +603,165 @@ fn render_top_bar(
     area: Rect,
     buf: &mut Buffer,
     active_tab: NoteTab,
+    tab_counts: TabCounts,
     color_filter: Option<NoteColor>,
-    visible_count: usize,
     syncing: bool,
+    spinner_tick: usize,
+    last_synced_at: Option<Instant>,
     local_filter: &str,
     backend_search: Option<&str>,
 ) {
-    let mut left_spans: Vec<Span<'static>> = Vec::new();
-    for (idx, &tab) in NoteTab::all().iter().enumerate() {
-        let num = idx + 1;
-        let text = format!(" {num} {} ", tab.label());
-        let style = if tab == active_tab {
-            theme::active_tab_style()
-        } else {
-            theme::inactive_tab_style()
-        };
-        left_spans.push(Span::styled(text, style));
-        left_spans.push(Span::styled(" ", theme::base_style()));
+    let total_w = usize::from(area.width);
+    if total_w == 0 || area.height == 0 {
+        return;
     }
 
-    if let Some(color) = color_filter {
-        left_spans.push(Span::styled(" ", theme::base_style()));
-        left_spans.push(Span::styled(
-            "● ",
+    // 1. Left zone: bold lightbulb icon + app title (`󰌵 keep-dash`)
+    let left_line = Line::from(vec![
+        Span::styled(
+            format!("{ICON_LIGHTBULB} "),
             Style::default()
-                .fg(color.mocha_rgb())
-                .bg(theme::TINT_ACTIVE_TAB_BG)
+                .fg(theme::MOCHA_YELLOW)
+                .bg(Color::Reset)
                 .add_modifier(Modifier::BOLD),
-        ));
-        left_spans.push(Span::styled(
-            format!("{} ", color.label()),
+        ),
+        Span::styled(
+            "keep-dash",
             Style::default()
-                .fg(theme::MOCHA_TEXT)
-                .bg(theme::TINT_ACTIVE_TAB_BG),
-        ));
-    }
-
-    let left_line = Line::from(left_spans);
+                .fg(theme::MOCHA_YELLOW)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
     let left_w = left_line.width();
-    buf.set_line(area.x, area.y, &left_line, area.width);
 
-    // Right-aligned search / filter / sync status pill
-    let status_pill = if let Some(q) = backend_search {
-        Some((
-            format!(" Search: \"{}\" ", truncate_width(q, 22)),
+    // 2. Right zone: active search/filter pill (if any) + relative sync status
+    let sync_text = format_sync_status(syncing, spinner_tick, last_synced_at, Instant::now());
+    let sync_style = if syncing {
+        Style::default().fg(theme::MOCHA_SKY).bg(Color::Reset)
+    } else {
+        Style::default().fg(theme::MOCHA_OVERLAY1).bg(Color::Reset)
+    };
+
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
+    if let Some(q) = backend_search {
+        right_spans.push(Span::styled(
+            format!(" Search: \"{}\" ", truncate_width(q, 18)),
             Style::default()
                 .fg(theme::MOCHA_YELLOW)
                 .bg(theme::TINT_HIGHLIGHT_BG)
                 .add_modifier(Modifier::BOLD),
-        ))
+        ));
+        right_spans.push(Span::styled("  ", theme::base_style()));
     } else if !local_filter.is_empty() {
-        Some((
-            format!(" Filter: \"{}\" ", truncate_width(local_filter, 20)),
+        right_spans.push(Span::styled(
+            format!(" Filter: \"{}\" ", truncate_width(local_filter, 16)),
             Style::default()
                 .fg(theme::MOCHA_SKY)
                 .bg(theme::TINT_ACTIVE_TAB_BG),
-        ))
-    } else if syncing {
-        Some((
-            " Syncing... ".to_string(),
-            Style::default().fg(theme::MOCHA_SKY).bg(Color::Reset),
-        ))
-    } else {
-        Some((
-            format!(" {visible_count} notes "),
-            Style::default().fg(theme::MOCHA_OVERLAY1).bg(Color::Reset),
-        ))
+        ));
+        right_spans.push(Span::styled("  ", theme::base_style()));
+    }
+    right_spans.push(Span::styled(sync_text, sync_style));
+    let right_line = Line::from(right_spans);
+    let right_w = right_line.width();
+
+    // 3. Center zone: pill active tab + live counts + generous spacing
+    let tab_label_with_count = |tab: NoteTab| -> String {
+        let num = tab.index() + 1;
+        match tab {
+            NoteTab::All => format!("{num} All ({})", tab_counts.all),
+            NoteTab::Pinned => format!("{num} Pinned ({})", tab_counts.pinned),
+            NoteTab::Lists => format!("{num} Lists ({})", tab_counts.lists),
+            NoteTab::Archive => format!("{num} Archive"),
+            NoteTab::Trash => format!("{num} Trash"),
+        }
     };
 
-    if let Some((text, style)) = status_pill {
-        let w = text.width();
-        let avail = usize::from(area.width);
-        if w > 0 && avail > left_w + w + 1 {
-            let start_x = area.x + area.width.saturating_sub(w as u16);
-            let line = Line::from(Span::styled(text, style));
-            buf.set_line(start_x, area.y, &line, w as u16);
+    let build_center_line = |gap: &str| -> Line<'static> {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (idx, &tab) in NoteTab::all().iter().enumerate() {
+            if idx > 0 {
+                spans.push(Span::styled(gap.to_string(), theme::base_style()));
+            }
+            let text = tab_label_with_count(tab);
+            if tab == active_tab {
+                spans.push(Span::styled(
+                    PILL_LEFT,
+                    Style::default().fg(theme::MOCHA_BLUE).bg(Color::Reset),
+                ));
+                spans.push(Span::styled(
+                    format!(" {text} "),
+                    Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(theme::MOCHA_BLUE)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(
+                    PILL_RIGHT,
+                    Style::default().fg(theme::MOCHA_BLUE).bg(Color::Reset),
+                ));
+            } else {
+                spans.push(Span::styled(text, theme::inactive_tab_style()));
+            }
         }
+
+        if let Some(color) = color_filter {
+            spans.push(Span::styled("  ", theme::base_style()));
+            spans.push(Span::styled(
+                "● ",
+                Style::default()
+                    .fg(color.mocha_rgb())
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                color.label().to_string(),
+                Style::default().fg(color.mocha_rgb()).bg(Color::Reset),
+            ));
+        }
+
+        Line::from(spans)
+    };
+
+    // Choose generous 3-space gap when it fits cleanly between left and right zones, else 2 spaces
+    let avail_for_center = total_w.saturating_sub(left_w + right_w + 4);
+    let center_wide = build_center_line("   ");
+    let center_line = if center_wide.width() <= avail_for_center {
+        center_wide
+    } else {
+        build_center_line("  ")
+    };
+    let center_w = center_line.width();
+
+    // Paint left zone
+    buf.set_line(area.x, area.y, &left_line, area.width);
+
+    // Paint right zone
+    let show_right = right_w > 0 && total_w > left_w + right_w + 2;
+    let right_start = if show_right {
+        let rx = area.x + area.width.saturating_sub(right_w as u16);
+        buf.set_line(rx, area.y, &right_line, right_w as u16);
+        usize::from(rx - area.x)
+    } else {
+        total_w
+    };
+
+    // Paint center zone cleanly balanced without colliding with left or right zones
+    let min_center_rel = left_w + 2;
+    let max_center_end = right_start.saturating_sub(2);
+    if max_center_end > min_center_rel {
+        let usable = max_center_end - min_center_rel;
+        let ideal_rel = total_w.saturating_sub(center_w) / 2;
+        let rel_x = if center_w <= usable {
+            ideal_rel
+                .max(min_center_rel)
+                .min(max_center_end.saturating_sub(center_w))
+        } else {
+            min_center_rel
+        };
+        let draw_w = (max_center_end - rel_x) as u16;
+        buf.set_line(area.x + rel_x as u16, area.y, &center_line, draw_w);
     }
 }
 
@@ -643,7 +813,9 @@ fn render_card_stream(
     }
 
     let card_width = area.width;
-    let inner_width = usize::from(card_width.saturating_sub(2)).max(1);
+    // Inner width between `│` borders, minus uniform 2-left / 1-right padding
+    let block_inner_w = usize::from(card_width.saturating_sub(2));
+    let content_width = block_inner_w.saturating_sub(CARD_PAD_TOTAL).max(1);
     let now = Local::now();
 
     let focused_stop = ctx.stops.get(ctx.state.cursor).cloned();
@@ -676,7 +848,7 @@ fn render_card_stream(
     }) = ctx.state.inline_edit.as_ref()
     {
         let content_rows = match kind {
-            NoteKind::Note => content_input.wrap_lines(inner_width).len().clamp(3, 10),
+            NoteKind::Note => content_input.wrap_lines(content_width).len().clamp(3, 10),
             NoteKind::Checklist => 1,
         };
         // Border top (1) + title row (1) + separator/label (1) + content rows + border bottom (1)
@@ -705,7 +877,7 @@ fn render_card_stream(
 
         let (height, focus_span) = measure_note_card(
             note,
-            inner_width,
+            content_width,
             is_folded,
             ctx.hide_completed,
             is_focused,
@@ -880,7 +1052,7 @@ fn render_empty_stream(
 
 fn measure_note_card(
     note: &Note,
-    inner_width: usize,
+    content_width: usize,
     is_folded: bool,
     hide_completed: bool,
     is_focused: bool,
@@ -904,7 +1076,7 @@ fn measure_note_card(
     match note.kind {
         NoteKind::Note => {
             if let Some(InlineEdit::NoteBody { input, .. }) = active_edit {
-                let edit_h = input.wrap_lines(inner_width).len().clamp(3, 12);
+                let edit_h = input.wrap_lines(content_width).len().clamp(3, 12);
                 let start = 1 + content_rows;
                 content_rows += edit_h;
                 focus_span = Some((0, start + edit_h + 1));
@@ -913,29 +1085,25 @@ fn measure_note_card(
             } else {
                 let mut body_rows = 0usize;
                 for line in note.body.split('\n') {
-                    body_rows += wrap_text_line(line, inner_width).len();
+                    body_rows += wrap_text_line(line, content_width).len();
                 }
                 content_rows += body_rows.max(1);
             }
         }
         NoteKind::Checklist => {
-            let visible_items: Vec<(usize, &crate::model::ChecklistItem)> = note
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, it)| !hide_completed || !it.checked)
-                .collect();
-            let hidden_completed = note.items.len().saturating_sub(visible_items.len());
+            let vis_indices = note.visible_item_indices(hide_completed);
+            let hidden_completed = note.items.len().saturating_sub(vis_indices.len());
 
             let insert_idx = match active_edit {
                 Some(InlineEdit::NewChecklistItem { insert_index, .. }) => Some(*insert_index),
                 _ => None,
             };
 
-            let item_text_w = inner_width.saturating_sub(4).max(1);
+            let item_text_w = content_width.saturating_sub(CHECKBOX_PREFIX_W).max(1);
             let mut inserted_rendered = false;
 
-            for (orig_idx, item) in &visible_items {
+            for orig_idx in &vis_indices {
+                let item = &note.items[*orig_idx];
                 if let Some(ins) = insert_idx {
                     if !inserted_rendered && ins <= *orig_idx {
                         let row_y = 1 + content_rows;
@@ -967,7 +1135,7 @@ fn measure_note_card(
                 focus_span = Some((row_y.saturating_sub(1), row_y + 2));
             }
 
-            if visible_items.is_empty() && insert_idx.is_none() {
+            if vis_indices.is_empty() && insert_idx.is_none() {
                 content_rows += 1;
             }
 
@@ -1014,47 +1182,58 @@ fn render_new_note_card(
         },
     };
 
+    let border_style = Style::default()
+        .fg(theme::MOCHA_BLUE)
+        .bg(Color::Reset)
+        .add_modifier(Modifier::BOLD);
+
     let block = Block::default()
-        .title(Line::from(vec![
-            Span::styled(
-                format!(" ▸ {kind_label} "),
-                Style::default()
-                    .fg(theme::MOCHA_LAVENDER)
-                    .bg(Color::Reset)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("[{mode_label}] "),
-                Style::default().fg(theme::MOCHA_PEACH).bg(Color::Reset),
-            ),
-        ]))
-        .title(
-            Line::from(Span::styled(
-                " Ctrl-s save · Esc cancel ",
-                theme::muted_style(),
-            ))
-            .alignment(Alignment::Right),
-        )
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(
-            Style::default()
-                .fg(theme::MOCHA_LAVENDER)
-                .add_modifier(Modifier::BOLD),
-        )
+        .border_style(border_style)
         .style(theme::base_style());
 
     let inner = block.inner(area);
     block.render(area, buf);
 
-    if inner.height < 3 || inner.width < 8 {
+    // Clean top border: `╭─ ▾ New Note [INSERT] ───────  Ctrl-s save · Esc cancel ─╮`
+    if area.width >= 16 {
+        let left_spans = vec![
+            Span::styled(" ", theme::base_style()),
+            Span::styled(
+                "▾ ",
+                Style::default().fg(theme::MOCHA_BLUE).bg(Color::Reset),
+            ),
+            Span::styled(
+                kind_label,
+                Style::default()
+                    .fg(theme::MOCHA_TEXT)
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" [{mode_label}] "),
+                Style::default().fg(theme::MOCHA_PEACH).bg(Color::Reset),
+            ),
+        ];
+        let right_spans = vec![Span::styled(
+            "  Ctrl-s save · Esc cancel ",
+            theme::muted_style().bg(Color::Reset),
+        )];
+        paint_card_top_border(area, buf, left_spans, right_spans);
+    }
+
+    if inner.height < 3 || inner.width < (CARD_PAD_TOTAL as u16 + 4) {
         return None;
     }
+
+    let pad_x = inner.x + CARD_PAD_LEFT as u16;
+    let content_w = inner.width.saturating_sub(CARD_PAD_TOTAL as u16);
 
     // Row 0: Title input
     let title_label = "Title: ";
     buf.set_line(
-        inner.x,
+        pad_x,
         inner.y,
         &Line::from(Span::styled(
             title_label,
@@ -1064,10 +1243,10 @@ fn render_new_note_card(
                 theme::muted_style()
             },
         )),
-        inner.width,
+        content_w,
     );
     let lw = title_label.width() as u16;
-    let title_area = Rect::new(inner.x + lw, inner.y, inner.width.saturating_sub(lw), 1);
+    let title_area = Rect::new(pad_x + lw, inner.y, content_w.saturating_sub(lw), 1);
     let c1 = title_input.render(title_area, buf, field == NewNoteField::Title);
 
     // Row 1: Section label
@@ -1076,7 +1255,7 @@ fn render_new_note_card(
         NoteKind::Checklist => "First item (Enter or Ctrl-s to save):",
     };
     buf.set_line(
-        inner.x,
+        pad_x,
         inner.y + 1,
         &Line::from(Span::styled(
             content_header,
@@ -1086,30 +1265,72 @@ fn render_new_note_card(
                 theme::muted_style()
             },
         )),
-        inner.width,
+        content_w,
     );
 
     // Rows 2..: Content input
     let content_h = inner.height.saturating_sub(2);
     let c2 = if kind == NoteKind::Checklist {
-        let prefix = "☐ ";
+        let prefix = "[ ] ";
         buf.set_line(
-            inner.x,
+            pad_x,
             inner.y + 2,
             &Line::from(Span::styled(prefix, theme::subtext_style())),
-            inner.width,
+            content_w,
         );
         let pw = prefix.width() as u16;
-        let item_area = Rect::new(inner.x + pw, inner.y + 2, inner.width.saturating_sub(pw), 1);
+        let item_area = Rect::new(pad_x + pw, inner.y + 2, content_w.saturating_sub(pw), 1);
         content_input.render(item_area, buf, field == NewNoteField::Content)
     } else {
-        let body_area = Rect::new(inner.x, inner.y + 2, inner.width, content_h);
+        let body_area = Rect::new(pad_x, inner.y + 2, content_w, content_h);
         content_input.render(body_area, buf, field == NewNoteField::Content)
     };
 
     match field {
         NewNoteField::Title => c1,
         NewNoteField::Content => c2,
+    }
+}
+
+/// Fill the full inner card row (`inner.x .. inner.x + inner.width`, strictly between
+/// the `│` borders) with `MOCHA_SURFACE0` selection tint.
+fn fill_selected_inner_row(inner: Rect, y: u16, buf: &mut Buffer) {
+    let style = theme::cursor_row_style();
+    for x in inner.x..inner.x + inner.width {
+        buf[(x, y)].set_symbol(" ").set_style(style);
+    }
+}
+
+/// Paint clean top-border title (starting after `╭─`) and right-aligned metadata
+/// (ending before `─╮`) on `area.y`, leaving the horizontal `─` fill intact in between.
+fn paint_card_top_border(
+    area: Rect,
+    buf: &mut Buffer,
+    left_spans: Vec<Span<'static>>,
+    right_spans: Vec<Span<'static>>,
+) {
+    if area.width < 6 {
+        return;
+    }
+    let left_start = area.x + 2; // after `╭─`
+    let right_limit = area.x + area.width - 2; // before `─╮`
+    let inner_top_w = usize::from(right_limit.saturating_sub(left_start));
+
+    let right_line = Line::from(right_spans);
+    let right_w = right_line.width();
+    let left_line = Line::from(left_spans);
+
+    // Draw right metadata first if it fits
+    let left_max_w = if right_w > 0 && right_w + 2 < inner_top_w {
+        let rx = right_limit.saturating_sub(right_w as u16);
+        buf.set_line(rx, area.y, &right_line, right_w as u16);
+        usize::from(rx.saturating_sub(left_start)).saturating_sub(1)
+    } else {
+        inner_top_w
+    };
+
+    if left_max_w > 0 {
+        buf.set_line(left_start, area.y, &left_line, left_max_w as u16);
     }
 }
 
@@ -1126,100 +1347,19 @@ fn render_note_card(
     mut active_edit: Option<&mut InlineEdit>,
     hyperlinks: &mut HyperlinkRegistry,
 ) -> Option<(u16, u16)> {
-    // Border color from note.color.accent_color(), brightened & bold when focused
-    let base_border_fg = note.color.accent_color().unwrap_or(if is_focused {
-        theme::MOCHA_LAVENDER
-    } else {
-        theme::MOCHA_SURFACE2
-    });
+    // Focused card uses MOCHA_BLUE border; unfocused keeps note.color accent or default border_style
     let border_style = if is_focused {
         Style::default()
-            .fg(base_border_fg)
+            .fg(theme::MOCHA_BLUE)
             .bg(Color::Reset)
             .add_modifier(Modifier::BOLD)
+    } else if let Some(accent) = note.color.accent_color() {
+        Style::default().fg(accent).bg(Color::Reset)
     } else {
-        Style::default().fg(base_border_fg).bg(Color::Reset)
-    };
-
-    // Top-left title: cursor marker + pin badge + note title
-    let mut title_spans: Vec<Span<'static>> = Vec::new();
-    title_spans.push(Span::styled(" ", theme::base_style()));
-    if is_focused {
-        title_spans.push(Span::styled(
-            "▸ ",
-            Style::default()
-                .fg(theme::MOCHA_PEACH)
-                .bg(Color::Reset)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if is_folded {
-        title_spans.push(Span::styled(
-            "▶ ",
-            Style::default().fg(theme::MOCHA_OVERLAY1).bg(Color::Reset),
-        ));
-    }
-    if note.pinned {
-        title_spans.push(Span::styled(
-            "★ ",
-            Style::default()
-                .fg(theme::MOCHA_YELLOW)
-                .bg(Color::Reset)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    let display_title = if note.title.trim().is_empty() {
-        "(untitled)".to_string()
-    } else {
-        note.title.clone()
-    };
-    let title_style = if is_focused {
-        Style::default()
-            .fg(note.color.accent_color().unwrap_or(theme::MOCHA_TEXT))
-            .bg(Color::Reset)
-            .add_modifier(Modifier::BOLD)
-    } else if note.title.trim().is_empty() {
-        theme::muted_style()
-    } else {
-        Style::default()
-            .fg(theme::MOCHA_TEXT)
-            .bg(Color::Reset)
-            .add_modifier(Modifier::BOLD)
-    };
-    title_spans.push(Span::styled(display_title, title_style));
-
-    if let Some(edit) = active_edit.as_deref() {
-        let m = match edit.active_vi_mode() {
-            ViMode::Insert => " [INSERT]",
-            ViMode::Normal => " [NORMAL]",
-        };
-        title_spans.push(Span::styled(
-            m,
-            Style::default().fg(theme::MOCHA_PEACH).bg(Color::Reset),
-        ));
-    }
-    title_spans.push(Span::styled(" ", theme::base_style()));
-
-    // Top-right metadata: item summary / timestamp
-    let ts = format_smart_timestamp(note.updated_at, now);
-    let right_meta = match note.kind {
-        NoteKind::Checklist => {
-            let unchecked = note.unchecked_count();
-            let total = note.items.len();
-            if total == 0 {
-                format!(" 0 items · {ts} ")
-            } else {
-                format!(" {unchecked}/{total} left · {ts} ")
-            }
-        }
-        NoteKind::Note => format!(" {ts} "),
+        theme::border_style().bg(Color::Reset)
     };
 
     let block = Block::default()
-        .title(Line::from(title_spans))
-        .title(
-            Line::from(Span::styled(right_meta, theme::muted_style())).alignment(Alignment::Right),
-        )
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(border_style)
@@ -1228,25 +1368,136 @@ fn render_note_card(
     let inner = block.inner(area);
     block.render(area, buf);
 
-    if inner.width == 0 || inner.height == 0 {
+    // Top-right metadata: `  ✓ done/total  MM/DD ` (before `─╮`)
+    let date_str = format_compact_card_date(note.updated_at, now);
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
+    right_spans.push(Span::styled("  ", theme::base_style()));
+    if note.kind == NoteKind::Checklist && !note.items.is_empty() {
+        let done = note.checked_count();
+        let total = note.items.len();
+        let prog_fg = if done == total {
+            theme::MOCHA_GREEN
+        } else {
+            theme::MOCHA_TEAL
+        };
+        right_spans.push(Span::styled(
+            format!("✓ {done}/{total}"),
+            Style::default().fg(prog_fg).bg(Color::Reset),
+        ));
+        right_spans.push(Span::styled("  ", theme::base_style()));
+    }
+    right_spans.push(Span::styled(
+        format!("{date_str} "),
+        theme::muted_style().bg(Color::Reset),
+    ));
+
+    let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
+    let inner_top_w = usize::from(area.width.saturating_sub(4));
+
+    // Top-left title: ` ▾ [󰐃 ]Title ` (after `╭─`, zero `▸` selection clutter)
+    let chevron = if is_folded { "▸ " } else { "▾ " };
+    let chevron_fg = if is_focused {
+        theme::MOCHA_BLUE
+    } else {
+        theme::MOCHA_OVERLAY1
+    };
+    let mode_tag = active_edit
+        .as_deref()
+        .map(|edit| match edit.active_vi_mode() {
+            ViMode::Insert => " [INSERT]",
+            ViMode::Normal => " [NORMAL]",
+        });
+
+    let fixed_left_w = 1 // leading space
+        + chevron.width()
+        + if note.pinned {
+            format!("{ICON_PIN} ").width()
+        } else {
+            0
+        }
+        + mode_tag.map_or(0, UnicodeWidthStr::width)
+        + 1; // trailing space
+    let max_title_w = inner_top_w
+        .saturating_sub(right_w + fixed_left_w + 2)
+        .max(4);
+
+    let raw_title = if note.title.trim().is_empty() {
+        "(untitled)"
+    } else {
+        note.title.trim()
+    };
+    let display_title = truncate_width(raw_title, max_title_w);
+
+    let title_style = if note.title.trim().is_empty() {
+        theme::muted_style().bg(Color::Reset)
+    } else if is_focused {
+        Style::default()
+            .fg(theme::MOCHA_TEXT)
+            .bg(Color::Reset)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(note.color.accent_color().unwrap_or(theme::MOCHA_TEXT))
+            .bg(Color::Reset)
+            .add_modifier(Modifier::BOLD)
+    };
+
+    let mut left_spans: Vec<Span<'static>> = Vec::new();
+    left_spans.push(Span::styled(" ", theme::base_style()));
+    left_spans.push(Span::styled(
+        chevron,
+        Style::default().fg(chevron_fg).bg(Color::Reset),
+    ));
+    if note.pinned {
+        left_spans.push(Span::styled(
+            format!("{ICON_PIN} "),
+            Style::default()
+                .fg(theme::MOCHA_YELLOW)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    left_spans.push(Span::styled(display_title, title_style));
+    if let Some(m) = mode_tag {
+        left_spans.push(Span::styled(
+            m,
+            Style::default().fg(theme::MOCHA_PEACH).bg(Color::Reset),
+        ));
+    }
+    left_spans.push(Span::styled(" ", theme::base_style()));
+
+    paint_card_top_border(area, buf, left_spans, right_spans);
+
+    if inner.width < (CARD_PAD_TOTAL as u16 + 1) || inner.height == 0 {
         return None;
     }
+
+    let pad_x = inner.x + CARD_PAD_LEFT as u16;
+    let content_w = usize::from(inner.width)
+        .saturating_sub(CARD_PAD_TOTAL)
+        .max(1);
+    let content_w_u16 = content_w as u16;
 
     // Folded 1-line summary card
     if is_folded {
         let summary = folded_summary(note);
-        let text = truncate_width(&summary, usize::from(inner.width));
-        let row_style = if is_focused {
-            theme::cursor_row_style()
+        let text = truncate_width(&summary, content_w);
+        if is_focused {
+            fill_selected_inner_row(inner, inner.y, buf);
+            buf.set_line(
+                pad_x,
+                inner.y,
+                &Line::from(Span::styled(text, theme::cursor_row_style())),
+                content_w_u16,
+            );
         } else {
-            theme::muted_style()
-        };
-        buf.set_line(
-            inner.x,
-            inner.y,
-            &Line::from(Span::styled(text, row_style)),
-            inner.width,
-        );
+            buf.set_line(
+                pad_x,
+                inner.y,
+                &Line::from(Span::styled(text, theme::muted_style().bg(Color::Reset))),
+                content_w_u16,
+            );
+        }
         return None;
     }
 
@@ -1259,13 +1510,13 @@ fn render_note_card(
         if cur_y < max_y {
             let prefix = "Title: ";
             buf.set_line(
-                inner.x,
+                pad_x,
                 cur_y,
                 &Line::from(Span::styled(prefix, theme::heading_style())),
-                inner.width,
+                content_w_u16,
             );
             let pw = prefix.width() as u16;
-            let field = Rect::new(inner.x + pw, cur_y, inner.width.saturating_sub(pw), 1);
+            let field = Rect::new(pad_x + pw, cur_y, content_w_u16.saturating_sub(pw), 1);
             cursor_pos = input.render(field, buf, true);
             cur_y += 1;
         }
@@ -1278,36 +1529,49 @@ fn render_note_card(
         NoteKind::Note => {
             if let Some(InlineEdit::NoteBody { input, .. }) = active_edit.as_deref_mut() {
                 if cur_y < body_max_y {
-                    let edit_area = Rect::new(inner.x, cur_y, inner.width, body_max_y - cur_y);
+                    let edit_area = Rect::new(pad_x, cur_y, content_w_u16, body_max_y - cur_y);
                     cursor_pos = input.render(edit_area, buf, true);
                 }
             } else if note.body.trim().is_empty() {
                 if cur_y < body_max_y {
+                    let row_bg = if is_focused {
+                        fill_selected_inner_row(inner, cur_y, buf);
+                        theme::MOCHA_SURFACE0
+                    } else {
+                        Color::Reset
+                    };
                     buf.set_line(
-                        inner.x,
+                        pad_x,
                         cur_y,
                         &Line::from(Span::styled(
-                            "(empty note — press e to edit)",
-                            theme::dim_style(),
+                            truncate_width("(empty note — press e to edit)", content_w),
+                            theme::dim_style().bg(row_bg),
                         )),
-                        inner.width,
+                        content_w_u16,
                     );
                 }
             } else {
-                let w = usize::from(inner.width);
+                let first_body_y = cur_y;
                 for raw_line in note.body.split('\n') {
                     let is_heading = raw_line.trim_start().starts_with('#');
-                    let base = if is_heading {
-                        theme::heading_style()
-                    } else {
-                        theme::text_style()
-                    };
-                    for wrapped in wrap_text_line(raw_line, w) {
+                    for wrapped in wrap_text_line(raw_line, content_w) {
                         if cur_y >= body_max_y {
                             break;
                         }
+                        let highlight_row = is_focused && cur_y == first_body_y;
+                        let row_bg = if highlight_row {
+                            fill_selected_inner_row(inner, cur_y, buf);
+                            theme::MOCHA_SURFACE0
+                        } else {
+                            Color::Reset
+                        };
+                        let base = if is_heading {
+                            theme::heading_style().bg(row_bg)
+                        } else {
+                            theme::text_style().bg(row_bg)
+                        };
                         let line = style_line_with_links(&wrapped, base, hyperlinks);
-                        buf.set_line(inner.x, cur_y, &line, inner.width);
+                        buf.set_line(pad_x, cur_y, &line, content_w_u16);
                         cur_y += 1;
                     }
                     if cur_y >= body_max_y {
@@ -1317,23 +1581,19 @@ fn render_note_card(
             }
         }
         NoteKind::Checklist => {
-            let visible_items: Vec<(usize, &crate::model::ChecklistItem)> = note
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, it)| !hide_completed || !it.checked)
-                .collect();
-            let hidden_completed = note.items.len().saturating_sub(visible_items.len());
+            let vis_indices = note.visible_item_indices(hide_completed);
+            let hidden_completed = note.items.len().saturating_sub(vis_indices.len());
 
             let insert_idx = match active_edit.as_deref() {
                 Some(InlineEdit::NewChecklistItem { insert_index, .. }) => Some(*insert_index),
                 _ => None,
             };
 
-            let item_text_w = usize::from(inner.width).saturating_sub(4).max(1);
+            let item_text_w = content_w.saturating_sub(CHECKBOX_PREFIX_W).max(1);
             let mut inserted_rendered = false;
 
-            for (orig_idx, item) in &visible_items {
+            for orig_idx in &vis_indices {
+                let item = &note.items[*orig_idx];
                 if let Some(ins) = insert_idx {
                     if !inserted_rendered && ins <= *orig_idx {
                         if let Some(InlineEdit::NewChecklistItem { input, .. }) =
@@ -1341,7 +1601,7 @@ fn render_note_card(
                         {
                             if cur_y < body_max_y {
                                 cursor_pos = render_inline_item_input(
-                                    Rect::new(inner.x, cur_y, inner.width, 1),
+                                    Rect::new(pad_x, cur_y, content_w_u16, 1),
                                     buf,
                                     false,
                                     input,
@@ -1367,7 +1627,7 @@ fn render_note_card(
                         active_edit.as_deref_mut()
                     {
                         cursor_pos = render_inline_item_input(
-                            Rect::new(inner.x, cur_y, inner.width, 1),
+                            Rect::new(pad_x, cur_y, content_w_u16, 1),
                             buf,
                             item.checked,
                             input,
@@ -1384,8 +1644,7 @@ fn render_note_card(
                     Color::Reset
                 };
 
-                let marker = if item_focused { "▸ " } else { "  " };
-                let checkbox = if item.checked { "☑ " } else { "☐ " };
+                let checkbox = if item.checked { "[x] " } else { "[ ] " };
                 let checkbox_style = if item.checked {
                     Style::default().fg(theme::MOCHA_GREEN).bg(row_bg)
                 } else {
@@ -1405,31 +1664,19 @@ fn render_note_card(
                     if cur_y >= body_max_y {
                         break;
                     }
-                    // Fill row background when focused so selection highlight spans full width
                     if item_focused {
-                        for x in inner.x..inner.x + inner.width {
-                            buf[(x, cur_y)]
-                                .set_symbol(" ")
-                                .set_style(theme::cursor_row_style());
-                        }
+                        fill_selected_inner_row(inner, cur_y, buf);
                     }
 
                     let mut spans: Vec<Span<'static>> = Vec::new();
                     if w_idx == 0 {
-                        spans.push(Span::styled(
-                            marker,
-                            Style::default()
-                                .fg(theme::MOCHA_PEACH)
-                                .bg(row_bg)
-                                .add_modifier(Modifier::BOLD),
-                        ));
                         spans.push(Span::styled(checkbox, checkbox_style));
                     } else {
                         spans.push(Span::styled("    ", Style::default().bg(row_bg)));
                     }
                     let linked = style_spans_with_links(seg, text_style, hyperlinks);
                     spans.extend(linked);
-                    buf.set_line(inner.x, cur_y, &Line::from(spans), inner.width);
+                    buf.set_line(pad_x, cur_y, &Line::from(spans), content_w_u16);
                     cur_y += 1;
                 }
             }
@@ -1437,7 +1684,7 @@ fn render_note_card(
             if insert_idx.is_some() && !inserted_rendered && cur_y < body_max_y {
                 if let Some(InlineEdit::NewChecklistItem { input, .. }) = active_edit {
                     cursor_pos = render_inline_item_input(
-                        Rect::new(inner.x, cur_y, inner.width, 1),
+                        Rect::new(pad_x, cur_y, content_w_u16, 1),
                         buf,
                         false,
                         input,
@@ -1446,36 +1693,50 @@ fn render_note_card(
                 }
             }
 
-            if visible_items.is_empty() && insert_idx.is_none() && cur_y < body_max_y {
+            if vis_indices.is_empty() && insert_idx.is_none() && cur_y < body_max_y {
+                let row_bg = if is_focused {
+                    fill_selected_inner_row(inner, cur_y, buf);
+                    theme::MOCHA_SURFACE0
+                } else {
+                    Color::Reset
+                };
                 let empty_msg = if hidden_completed > 0 {
                     "(all items completed — press H to show or o to add)"
                 } else {
                     "(empty list — press o to add item)"
                 };
                 buf.set_line(
-                    inner.x,
+                    pad_x,
                     cur_y,
-                    &Line::from(Span::styled(empty_msg, theme::dim_style())),
-                    inner.width,
+                    &Line::from(Span::styled(
+                        truncate_width(empty_msg, content_w),
+                        theme::dim_style().bg(row_bg),
+                    )),
+                    content_w_u16,
                 );
                 cur_y += 1;
             }
 
             if hidden_completed > 0 && cur_y < body_max_y {
+                let completed_label = if hidden_completed == 1 {
+                    "(1 item completed)".to_string()
+                } else {
+                    format!("({hidden_completed} items completed)")
+                };
                 buf.set_line(
-                    inner.x,
+                    pad_x,
                     cur_y,
                     &Line::from(Span::styled(
-                        format!("  +{hidden_completed} completed hidden (H to show)"),
-                        theme::muted_style(),
+                        truncate_width(&completed_label, content_w),
+                        theme::muted_style().bg(Color::Reset),
                     )),
-                    inner.width,
+                    content_w_u16,
                 );
             }
         }
     }
 
-    // Optional label tag row at bottom of card
+    // Optional label tag row at bottom of card (same 2-space inner indent)
     if !note.labels.is_empty() && body_max_y < max_y {
         let tags: Vec<Span<'static>> = note
             .labels
@@ -1490,7 +1751,7 @@ fn render_note_card(
                 ]
             })
             .collect();
-        buf.set_line(inner.x, body_max_y, &Line::from(tags), inner.width);
+        buf.set_line(pad_x, body_max_y, &Line::from(tags), content_w_u16);
     }
 
     cursor_pos
@@ -1502,20 +1763,16 @@ fn render_inline_item_input(
     checked: bool,
     input: &mut ViInput,
 ) -> Option<(u16, u16)> {
-    let prefix = if checked { "▸ ☑ " } else { "▸ ☐ " };
+    let prefix = if checked { "[x] " } else { "[ ] " };
+    let prefix_style = if checked {
+        Style::default().fg(theme::MOCHA_GREEN).bg(Color::Reset)
+    } else {
+        Style::default().fg(theme::MOCHA_SUBTEXT0).bg(Color::Reset)
+    };
     buf.set_line(
         area.x,
         area.y,
-        &Line::from(vec![
-            Span::styled(
-                "▸ ",
-                Style::default()
-                    .fg(theme::MOCHA_PEACH)
-                    .bg(Color::Reset)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(if checked { "☑ " } else { "☐ " }, theme::subtext_style()),
-        ]),
+        &Line::from(Span::styled(prefix, prefix_style)),
         area.width,
     );
     let pw = prefix.width() as u16;
@@ -1532,10 +1789,8 @@ fn folded_summary(note: &Note) -> String {
             let total = note.items.len();
             let unchecked = note.unchecked_count();
             let preview = note
-                .items
-                .iter()
-                .find(|it| !it.checked)
-                .or_else(|| note.items.first())
+                .ordered_items()
+                .first()
                 .map(|it| it.text.as_str())
                 .unwrap_or("empty list");
             format!("{total} items ({unchecked} unchecked) · {preview}")
@@ -1613,6 +1868,7 @@ mod tests {
     use super::*;
     use crate::model::ChecklistItem;
     use chrono::DateTime;
+    use std::time::Duration;
 
     fn sample_note(id: &str, title: &str, kind: NoteKind) -> Note {
         let ts = DateTime::from_timestamp(1_735_000_000, 0).unwrap();
@@ -1664,7 +1920,6 @@ mod tests {
         assert!(keys.contains(&"N"));
         assert!(keys.contains(&"/"));
         assert!(keys.contains(&"S"));
-        // Must NOT emit note/item-only bindings on an empty stream
         for forbidden in ["j/k", "Space", "e", "t", "p", "c", "a", "D", "v", "z", "u"] {
             assert!(!keys.contains(&forbidden), "unexpected hint {forbidden}");
         }
@@ -1695,7 +1950,6 @@ mod tests {
         assert!(keys.contains(&"t"));
         assert!(keys.contains(&"v"));
         assert!(keys.contains(&"u"));
-        // Checklist-only actions must not appear on plain notes
         for forbidden in ["Space", "o", "d", "[/]", "H"] {
             assert!(!keys.contains(&forbidden), "unexpected hint {forbidden}");
         }
@@ -1812,7 +2066,26 @@ mod tests {
     }
 
     #[test]
-    fn card_stream_renders_transparent_cards_colored_borders_folded_summary_and_osc8() {
+    fn format_sync_status_handles_syncing_and_relative_durations() {
+        let now = Instant::now();
+        assert!(format_sync_status(true, 1, None, now).contains("syncing..."));
+        assert_eq!(format_sync_status(false, 0, None, now), "not synced");
+        assert_eq!(
+            format_sync_status(false, 0, Some(now), now),
+            "synced: just now"
+        );
+        assert_eq!(
+            format_sync_status(false, 0, Some(now - Duration::from_secs(12)), now),
+            "synced: 12s ago"
+        );
+        assert_eq!(
+            format_sync_status(false, 0, Some(now - Duration::from_secs(125)), now),
+            "synced: 2m ago"
+        );
+    }
+
+    #[test]
+    fn card_stream_renders_outer_margin_pill_header_blue_focus_surface0_row_and_osc8() {
         let mut text_note = sample_note("n1", "Design Doc", NoteKind::Note);
         text_note.pinned = true;
         text_note.color = NoteColor::Teal;
@@ -1823,69 +2096,236 @@ mod tests {
         list_note.items = vec![
             ChecklistItem {
                 id: "i1".into(),
-                text: "Milk".into(),
-                checked: false,
+                text: "Bread".into(),
+                checked: true,
             },
             ChecklistItem {
                 id: "i2".into(),
-                text: "Bread".into(),
-                checked: true,
+                text: "Milk".into(),
+                checked: false,
             },
         ];
 
         let mut folded_note = sample_note("n3", "Collapsed Note", NoteKind::Note);
         folded_note.body = "First line snippet".into();
 
+        let all_notes = vec![text_note.clone(), list_note.clone(), folded_note.clone()];
         let notes = vec![&text_note, &list_note, &folded_note];
         let mut folded_ids = HashSet::new();
         folded_ids.insert("n3".to_string());
 
         let stops = build_stream_stops(&notes, &folded_ids, true);
-        assert_eq!(stops.len(), 3); // n1, n2/i1 (i2 hidden), n3 folded
+        assert_eq!(stops.len(), 3);
+        // Unchecked item `i2` is the stop when hide_completed == true
+        assert_eq!(stops[1].item_id.as_deref(), Some("i2"));
 
         let mut state = StreamViewState::default();
         let mut hyperlinks = HyperlinkRegistry::new();
-        let area = Rect::new(0, 0, 80, 24);
-        let mut buf = Buffer::empty(area);
+        let full_area = Rect::new(0, 0, 100, 24);
+        let content_area = apply_outer_margin(full_area);
+        assert_eq!(content_area.x, 1);
+        assert_eq!(content_area.width, 98);
 
+        let mut buf = Buffer::empty(full_area);
         let mut ctx = StreamRenderContext {
             active_tab: NoteTab::All,
+            tab_counts: TabCounts::from_notes(&all_notes),
             color_filter: None,
             hide_completed: true,
             folded_ids: &folded_ids,
             visible_notes: &notes,
             stops: &stops,
             syncing: false,
+            spinner_tick: 0,
+            last_synced_at: Some(Instant::now()),
             state: &mut state,
             hyperlinks: &mut hyperlinks,
         };
-        render_stream(area, &mut buf, &mut ctx);
+        render_stream(content_area, &mut buf, &mut ctx);
 
-        // Active tab uses TINT_ACTIVE_TAB_BG without underline
-        assert_eq!(buf[(1, 0)].bg, theme::TINT_ACTIVE_TAB_BG);
-        assert!(!buf[(1, 0)].modifier.contains(Modifier::UNDERLINED));
+        // 1-col outer margins stay untouched & transparent
+        assert_eq!(buf[(0, 0)].symbol(), " ");
+        assert_eq!(buf[(0, 0)].bg, Color::Reset);
+        assert_eq!(buf[(99, 1)].symbol(), " ");
+        assert_eq!(buf[(99, 1)].bg, Color::Reset);
 
-        // First card (y = 1) has rounded Teal border and transparent Color::Reset background
-        assert_eq!(buf[(0, 1)].symbol(), "╭");
-        assert_eq!(buf[(0, 1)].fg, theme::MOCHA_TEAL);
-        assert_eq!(buf[(0, 1)].bg, Color::Reset);
+        // 3-zone header: left icon + title, center Nerd Font pill (MOCHA_BLUE / MOCHA_CRUST), right sync status
+        let header_row: String = (0..full_area.width).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(header_row.contains(ICON_LIGHTBULB));
+        assert!(header_row.contains("keep-dash"));
+        assert!(header_row.contains(PILL_LEFT));
+        assert!(header_row.contains("1 All (3)"));
+        assert!(header_row.contains(PILL_RIGHT));
+        assert!(header_row.contains("synced: just now"));
+
+        let pill_x = (0..full_area.width)
+            .find(|&x| buf[(x, 0)].symbol() == PILL_LEFT)
+            .expect("pill left cap");
+        assert_eq!(buf[(pill_x, 0)].fg, theme::MOCHA_BLUE);
+        assert_eq!(buf[(pill_x, 0)].bg, Color::Reset);
+        assert_eq!(buf[(pill_x + 2, 0)].fg, theme::MOCHA_CRUST);
+        assert_eq!(buf[(pill_x + 2, 0)].bg, theme::MOCHA_BLUE);
+
+        // Focused first card (y = 1) has MOCHA_BLUE rounded border and transparent Reset bg
+        assert_eq!(buf[(1, 1)].symbol(), "╭");
+        assert_eq!(buf[(1, 1)].fg, theme::MOCHA_BLUE);
+        assert_eq!(buf[(1, 1)].bg, Color::Reset);
+
+        // Focused first card's body row (y = 2) has full-width MOCHA_SURFACE0 inner highlight
+        // while keeping left/right `│` border cells untouched (`Color::Reset`)
+        assert_eq!(buf[(1, 2)].symbol(), "│");
         assert_eq!(buf[(1, 2)].bg, Color::Reset);
+        assert_eq!(buf[(2, 2)].bg, theme::MOCHA_SURFACE0);
+        assert_eq!(buf[(3, 2)].bg, theme::MOCHA_SURFACE0);
+        assert_eq!(buf[(4, 2)].symbol(), "R"); // 2-space inner left padding (x=2,3 are spaces)
+        assert_eq!(buf[(97, 2)].bg, theme::MOCHA_SURFACE0);
+        assert_eq!(buf[(98, 2)].symbol(), "│");
+        assert_eq!(buf[(98, 2)].bg, Color::Reset);
 
         // OSC 8 hyperlink was registered
         assert_eq!(hyperlinks.urls(), &["https://example.com/spec".to_string()]);
 
-        // Rendered text contains folded snippet and hidden completed indicator
-        let screen_text: String = (0..area.height)
+        // Unfocused colored checklist card keeps Yellow border, `[ ] ` checkbox, and `(1 item completed)`
+        let screen_text: String = (0..full_area.height)
             .map(|y| {
-                (0..area.width)
+                (0..full_area.width)
                     .map(|x| buf[(x, y)].symbol())
                     .collect::<String>()
             })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(screen_text.contains("Design Doc"));
-        assert!(screen_text.contains("Milk"));
-        assert!(screen_text.contains("+1 completed hidden (H to show)"));
+        assert!(screen_text.contains("[ ] Milk"));
+        assert!(screen_text.contains("(1 item completed)"));
         assert!(screen_text.contains("First line snippet"));
+        assert!(screen_text.contains("✓ 1/2"));
+    }
+
+    #[test]
+    fn cjk_checklist_items_keep_right_border_perfectly_aligned_and_unchecked_first() {
+        let mut list = sample_note("cjk1", "Shopping list 購物清單", NoteKind::Checklist);
+        list.items = vec![
+            ChecklistItem {
+                id: "done1".into(),
+                text: "已完成項目：有機燕麥奶、全麥吐司、新鮮藍莓與手工起司蛋糕".into(),
+                checked: true,
+            },
+            ChecklistItem {
+                id: "todo1".into(),
+                text: "待買項目：北海道鮮奶、宇治抹茶粉、京都烘焙咖啡豆、日式醬油".into(),
+                checked: false,
+            },
+        ];
+
+        let notes = vec![&list];
+        let folded_ids = HashSet::new();
+        let stops = build_stream_stops(&notes, &folded_ids, false);
+        // Unchecked item MUST come before checked item in stops
+        assert_eq!(stops[0].item_id.as_deref(), Some("todo1"));
+        assert_eq!(stops[1].item_id.as_deref(), Some("done1"));
+
+        let mut state = StreamViewState::default();
+        let mut hyperlinks = HyperlinkRegistry::new();
+        let full_area = Rect::new(0, 0, 50, 16);
+        let content_area = apply_outer_margin(full_area);
+        let mut buf = Buffer::empty(full_area);
+
+        let mut ctx = StreamRenderContext {
+            active_tab: NoteTab::All,
+            tab_counts: TabCounts::from_notes(&[list.clone()]),
+            color_filter: None,
+            hide_completed: false,
+            folded_ids: &folded_ids,
+            visible_notes: &notes,
+            stops: &stops,
+            syncing: false,
+            spinner_tick: 0,
+            last_synced_at: Some(Instant::now()),
+            state: &mut state,
+            hyperlinks: &mut hyperlinks,
+        };
+        render_stream(content_area, &mut buf, &mut ctx);
+
+        let left_border_x = content_area.x;
+        let right_border_x = content_area.x + content_area.width - 1;
+
+        // Locate top and bottom border rows of the card
+        let top_y = 1u16;
+        assert_eq!(buf[(left_border_x, top_y)].symbol(), "╭");
+        assert_eq!(buf[(right_border_x, top_y)].symbol(), "╮");
+
+        let bot_y = (top_y + 1..full_area.height)
+            .find(|&y| buf[(left_border_x, y)].symbol() == "╰")
+            .expect("card bottom border");
+        assert_eq!(buf[(right_border_x, bot_y)].symbol(), "╯");
+
+        // Every interior row must have straight `│` borders, 2-space left pad, and ≥1-space right pad
+        for y in (top_y + 1)..bot_y {
+            assert_eq!(buf[(left_border_x, y)].symbol(), "│", "left border row {y}");
+            assert_eq!(
+                buf[(right_border_x, y)].symbol(),
+                "│",
+                "right border row {y}"
+            );
+            assert_eq!(
+                buf[(left_border_x + 1, y)].symbol(),
+                " ",
+                "left pad col 1 row {y}"
+            );
+            assert_eq!(
+                buf[(left_border_x + 2, y)].symbol(),
+                " ",
+                "left pad col 2 row {y}"
+            );
+            assert_eq!(
+                buf[(right_border_x - 1, y)].symbol(),
+                " ",
+                "right pad col row {y}"
+            );
+        }
+
+        // Reconstruct logical text from buffer rows stepping by Unicode cell width
+        let read_row = |y: u16| -> String {
+            let mut out = String::new();
+            let mut x = left_border_x + 3;
+            while x < right_border_x - 1 {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                x += sym.width().max(1) as u16;
+            }
+            out
+        };
+
+        // First interior row must be unchecked `[ ] `, followed later by checked `[x] `
+        let first_row = read_row(top_y + 1);
+        assert!(
+            first_row.starts_with("[ ] 待買項目"),
+            "unexpected first row: {first_row:?}"
+        );
+        let all_rows: Vec<String> = ((top_y + 1)..bot_y).map(read_row).collect();
+        let todo_row = all_rows
+            .iter()
+            .position(|r| r.contains("[ ] 待買項目"))
+            .expect("unchecked CJK row");
+        let done_row = all_rows
+            .iter()
+            .position(|r| r.contains("[x] 已完成項目"))
+            .expect("checked CJK row");
+        assert!(
+            todo_row < done_row,
+            "unchecked item must render above checked item"
+        );
+
+        // Focused unchecked item row has MOCHA_SURFACE0 inner highlight (borders stay Color::Reset)
+        assert_eq!(buf[(left_border_x, top_y + 1)].bg, Color::Reset);
+        assert_eq!(
+            buf[(left_border_x + 1, top_y + 1)].bg,
+            theme::MOCHA_SURFACE0
+        );
+        assert_eq!(
+            buf[(right_border_x - 1, top_y + 1)].bg,
+            theme::MOCHA_SURFACE0
+        );
+        assert_eq!(buf[(right_border_x, top_y + 1)].bg, Color::Reset);
     }
 }

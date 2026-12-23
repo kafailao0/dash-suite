@@ -8,17 +8,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{NoteColor, NoteTab};
 
+fn default_hide_completed() -> bool {
+    true
+}
+
 /// Persistent UI state stored at `$XDG_DATA_HOME/keep-dash/state.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppState {
     #[serde(default)]
     pub folded_ids: HashSet<String>,
-    #[serde(default)]
+    #[serde(default = "default_hide_completed")]
     pub hide_completed: bool,
     #[serde(default)]
     pub active_tab: NoteTab,
     #[serde(default)]
     pub color_filter: Option<NoteColor>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            folded_ids: HashSet::new(),
+            hide_completed: true,
+            active_tab: NoteTab::default(),
+            color_filter: None,
+        }
+    }
 }
 
 impl AppState {
@@ -86,11 +101,19 @@ mod tests {
         ));
         let path = dir.join("state.json");
 
-        // Missing file loads default cleanly
-        assert_eq!(AppState::load(&path).unwrap(), AppState::default());
+        // Missing file loads default cleanly (with hide_completed = true)
+        let default_state = AppState::load(&path).unwrap();
+        assert_eq!(default_state, AppState::default());
+        assert!(default_state.hide_completed);
+
+        // Missing hide_completed field in JSON defaults to true, explicit false is preserved
+        let from_empty: AppState = serde_json::from_str("{}").unwrap();
+        assert!(from_empty.hide_completed);
+        let from_false: AppState = serde_json::from_str(r#"{"hide_completed":false}"#).unwrap();
+        assert!(!from_false.hide_completed);
 
         let mut state = AppState {
-            hide_completed: true,
+            hide_completed: false,
             active_tab: NoteTab::Lists,
             color_filter: Some(NoteColor::Teal),
             ..AppState::default()
