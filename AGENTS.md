@@ -11,3 +11,14 @@ Automatically create a concise, descriptive git commit after each logical change
 3. **Commit promptly**:
    - Stage only the files belonging to the logical change and commit with a clear, concise message describing *what* changed and *why*.
    - Do not push to a remote unless explicitly asked by the user.
+
+## Restart & Live Verify After Each Change
+
+When a change affects `gmail-dash` or `keep-dash` (or shared `dash-ui` behavior):
+
+1. **Build and atomically install release binaries**:
+   - Run `cargo build --release --workspace` and atomically install updated binaries to `~/.local/bin/` using a temp file + `chmod 755` + `mv -f` (avoiding `ETXTBSY` while panes are running).
+2. **Restart running panes cleanly**:
+   - Restart any active `gmail-dash` / `keep-dash` panes in place without leaving stray panes or detached `zmx` sessions (verify pane/session lists before and after).
+3. **Perform read-only live verification**:
+   - Run a non-destructive live check (e.g., `kmux capture` / `kmux screenshot`) confirming the updated behavior, layout, and keybindings work cleanly before finishing. Never perform destructive actions against live user accounts or log private content.
