@@ -3,6 +3,8 @@ name = "gmail-dash"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
 description = "Terminal dashboard for Gmail built on dash-ui"
 
 [dependencies]
