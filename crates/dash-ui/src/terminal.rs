@@ -12,7 +12,7 @@ use std::thread;
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use crossterm::cursor::{MoveTo, SetCursorStyle, Show};
+use crossterm::cursor::{Hide, MoveTo, RestorePosition, SavePosition, SetCursorStyle, Show};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use crossterm::style::{
@@ -115,20 +115,15 @@ pub const fn osc8_end() -> &'static str {
     "\x1b]8;;\x1b\\"
 }
 
-/// Scan `buf` for contiguous cell runs whose `underline_color` is registered in `registry`
-/// and emit OSC 8 hyperlink overlays directly to `writer`.
-pub fn emit_osc8_overlay<W: Write>(
-    writer: &mut W,
+fn collect_osc8_runs<'a>(
     buf: &Buffer,
-    registry: &HyperlinkRegistry,
-) -> io::Result<()> {
+    registry: &'a HyperlinkRegistry,
+) -> Vec<(u16, u16, u16, &'a str)> {
     if registry.is_empty() {
-        return Ok(());
+        return Vec::new();
     }
-
     let area = buf.area;
-    let mut emitted = false;
-
+    let mut runs = Vec::new();
     for y in area.y..area.y + area.height {
         let mut x = area.x;
         while x < area.x + area.width {
@@ -137,38 +132,88 @@ pub fn emit_osc8_overlay<W: Write>(
                 x += 1;
                 continue;
             };
-
             let tag = cell.underline_color;
             let start_x = x;
             let mut end_x = x + 1;
             while end_x < area.x + area.width && buf[(end_x, y)].underline_color == tag {
                 end_x += 1;
             }
-
-            emitted = true;
-            execute!(writer, MoveTo(start_x, y))?;
-            write!(writer, "{}", osc8_start(url))?;
-            let mut prev_style: Option<(Color, Color, Modifier)> = None;
-            for cx in start_x..end_x {
-                let c = &buf[(cx, y)];
-                let style = (c.fg, c.bg, c.modifier);
-                if prev_style != Some(style) {
-                    write_cell_style(writer, c)?;
-                    prev_style = Some(style);
-                }
-                write!(writer, "{}", c.symbol())?;
-            }
-            write!(writer, "{}", osc8_end())?;
-            execute!(writer, SetAttribute(Attribute::Reset), ResetColor)?;
-
+            runs.push((y, start_x, end_x, url));
             x = end_x;
         }
     }
+    runs
+}
 
-    if emitted {
-        writer.flush()?;
+fn paint_osc8_runs<W: Write>(
+    writer: &mut W,
+    buf: &Buffer,
+    runs: &[(u16, u16, u16, &str)],
+) -> io::Result<()> {
+    for &(y, start_x, end_x, url) in runs {
+        execute!(writer, MoveTo(start_x, y))?;
+        write!(writer, "{}", osc8_start(url))?;
+        let mut prev_style: Option<(Color, Color, Modifier)> = None;
+        for cx in start_x..end_x {
+            let c = &buf[(cx, y)];
+            let style = (c.fg, c.bg, c.modifier);
+            if prev_style != Some(style) {
+                write_cell_style(writer, c)?;
+                prev_style = Some(style);
+            }
+            write!(writer, "{}", c.symbol())?;
+        }
+        write!(writer, "{}", osc8_end())?;
+        execute!(writer, SetAttribute(Attribute::Reset), ResetColor)?;
     }
     Ok(())
+}
+
+/// Scan `buf` for contiguous cell runs whose `underline_color` is registered in `hyperlinks`,
+/// emit OSC 8 hyperlink overlays directly to `writer`, and restore cursor position/visibility.
+///
+/// - Before painting runs, emits [`Hide`] to prevent cursor flicker.
+/// - After painting runs, if `cursor` is `Some((cx, cy))`, moves the cursor to `(cx, cy)` and
+///   emits [`Show`]; if `None`, keeps the cursor hidden with [`Hide`].
+pub fn emit_osc8_overlay_with_cursor<W: Write>(
+    writer: &mut W,
+    buf: &Buffer,
+    hyperlinks: &HyperlinkRegistry,
+    cursor: Option<(u16, u16)>,
+) -> io::Result<()> {
+    let runs = collect_osc8_runs(buf, hyperlinks);
+    if runs.is_empty() {
+        return Ok(());
+    }
+
+    execute!(writer, Hide)?;
+    paint_osc8_runs(writer, buf, &runs)?;
+    match cursor {
+        Some((cx, cy)) => execute!(writer, MoveTo(cx, cy), Show)?,
+        None => execute!(writer, Hide)?,
+    }
+    writer.flush()
+}
+
+/// Scan `buf` for contiguous cell runs whose `underline_color` is registered in `registry`
+/// and emit OSC 8 hyperlink overlays directly to `writer`, preserving cursor position via
+/// `SavePosition` / `RestorePosition`.
+///
+/// Prefer [`emit_osc8_overlay_with_cursor`] when you know the desired cursor position/visibility.
+pub fn emit_osc8_overlay<W: Write>(
+    writer: &mut W,
+    buf: &Buffer,
+    registry: &HyperlinkRegistry,
+) -> io::Result<()> {
+    let runs = collect_osc8_runs(buf, registry);
+    if runs.is_empty() {
+        return Ok(());
+    }
+
+    execute!(writer, SavePosition)?;
+    paint_osc8_runs(writer, buf, &runs)?;
+    execute!(writer, RestorePosition)?;
+    writer.flush()
 }
 
 fn write_cell_style<W: Write>(writer: &mut W, cell: &ratatui::buffer::Cell) -> io::Result<()> {
@@ -684,6 +729,34 @@ mod tests {
         assert!(emitted.contains("\x1b]8;;https://example.com\x1b\\"));
         assert!(emitted.contains("click"));
         assert!(emitted.contains("\x1b]8;;\x1b\\"));
+    }
+
+    #[test]
+    fn osc8_overlay_with_cursor_restores_position_or_keeps_hidden() {
+        let mut reg = HyperlinkRegistry::new();
+        let c1 = reg.register("https://accounts.google.com/EmbeddedSetup");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
+        for (i, ch) in "Setup".chars().enumerate() {
+            let cell = &mut buf[(i as u16, 0)];
+            cell.set_char(ch);
+            cell.underline_color = c1;
+        }
+
+        // Some((12, 5)) -> hides before painting, then moves to (12, 5) (1-based 6;13) and shows
+        let mut with_cursor = Vec::new();
+        emit_osc8_overlay_with_cursor(&mut with_cursor, &buf, &reg, Some((12, 5))).unwrap();
+        let s = String::from_utf8(with_cursor).unwrap();
+        assert!(s.starts_with("\x1b[?25l"));
+        assert!(s.contains("\x1b]8;;https://accounts.google.com/EmbeddedSetup\x1b\\"));
+        assert!(s.ends_with("\x1b[6;13H\x1b[?25h"));
+
+        // None -> hides before painting and stays hidden (no Show sequence)
+        let mut without_cursor = Vec::new();
+        emit_osc8_overlay_with_cursor(&mut without_cursor, &buf, &reg, None).unwrap();
+        let s_none = String::from_utf8(without_cursor).unwrap();
+        assert!(s_none.starts_with("\x1b[?25l"));
+        assert!(!s_none.contains("\x1b[?25h"));
+        assert!(s_none.ends_with("\x1b[?25l"));
     }
 
     #[test]

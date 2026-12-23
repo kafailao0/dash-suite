@@ -21,8 +21,8 @@ use dash_ui::modals::{
 };
 use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, copy_to_clipboard,
-    emit_osc8_overlay, run_external_editor, set_notify_priority, set_pin_badge, set_pin_icon,
-    set_tab_badge, set_window_title, HyperlinkRegistry,
+    emit_osc8_overlay_with_cursor, run_external_editor, set_notify_priority, set_pin_badge,
+    set_pin_icon, set_tab_badge, set_window_title, HyperlinkRegistry,
 };
 use dash_ui::theme::{remap_buffer_to_latte, ThemeMode, ThemeWatcher};
 use dash_ui::vi_input::{ViAction, ViInput, ViMode};
@@ -359,11 +359,13 @@ impl App {
 
             // Render frame
             self.hyperlinks.clear();
+            let mut desired_cursor: Option<(u16, u16)> = None;
             let mut desired_vi_mode: Option<ViMode> = None;
 
             let completed = terminal.draw(|frame| {
                 let area = frame.area();
                 let (cursor, vmode) = self.render_frame(area, frame.buffer_mut());
+                desired_cursor = cursor;
                 desired_vi_mode = vmode;
 
                 if let Some((cx, cy)) = cursor {
@@ -375,10 +377,15 @@ impl App {
                 }
             })?;
 
-            // Post-render overlays: OSC 8 hyperlinks + Vi cursor shape
+            // Post-render overlays: OSC 8 hyperlinks (restoring cursor) + Vi cursor shape
             {
                 let mut stdout = io::stdout();
-                let _ = emit_osc8_overlay(&mut stdout, completed.buffer, &self.hyperlinks);
+                let _ = emit_osc8_overlay_with_cursor(
+                    &mut stdout,
+                    completed.buffer,
+                    &self.hyperlinks,
+                    desired_cursor,
+                );
 
                 if desired_vi_mode != self.last_cursor_mode {
                     let target = desired_vi_mode.unwrap_or(ViMode::Normal);

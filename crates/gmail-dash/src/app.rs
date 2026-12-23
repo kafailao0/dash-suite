@@ -18,8 +18,9 @@ use dash_ui::modals::{
 };
 use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, copy_to_clipboard,
-    delete_kitty_images, emit_osc8_overlay, encode_kitty_image, is_kitty, set_notify_priority,
-    set_pin_badge, set_pin_icon, set_tab_badge, set_window_title, HyperlinkRegistry,
+    delete_kitty_images, emit_osc8_overlay_with_cursor, encode_kitty_image, is_kitty,
+    set_notify_priority, set_pin_badge, set_pin_icon, set_tab_badge, set_window_title,
+    HyperlinkRegistry,
 };
 use dash_ui::theme::{remap_buffer_to_latte, ThemeMode, ThemeWatcher};
 use dash_ui::vi_input::{ViAction, ViMode};
@@ -429,7 +430,12 @@ impl App {
             // Emit OSC 8 hyperlink overlay using the rendered buffer
             {
                 let mut stdout = io::stdout();
-                let _ = emit_osc8_overlay(&mut stdout, completed.buffer, &self.hyperlinks);
+                let _ = emit_osc8_overlay_with_cursor(
+                    &mut stdout,
+                    completed.buffer,
+                    &self.hyperlinks,
+                    desired_cursor,
+                );
 
                 // Emit Kitty graphics overlay if image preview is open
                 if self.image_preview.open
