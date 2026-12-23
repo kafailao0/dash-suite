@@ -351,8 +351,8 @@ fn parse_ics_datetime(
 
 fn strip_mailto(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("mailto:") {
-        trimmed[7..].trim().to_string()
+    if let Some(rest) = strip_prefix_ci(trimmed, "mailto:") {
+        rest.trim().to_string()
     } else {
         trimmed.to_string()
     }
@@ -557,8 +557,8 @@ fn extract_summary_from_subject(subject: &str) -> String {
         "Invitation with note:",
         "Invitation:",
     ] {
-        if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            s = s[prefix.len()..].trim();
+        if let Some(rest) = strip_prefix_ci(s, prefix) {
+            s = rest.trim();
             break;
         }
     }
@@ -640,10 +640,8 @@ fn extract_calendar_changes(html: Option<&str>, plain: Option<&str>) -> Vec<Cale
                 "Location:",
                 "Changed:",
             ] {
-                if remainder.len() >= prefix.len()
-                    && remainder[..prefix.len()].eq_ignore_ascii_case(prefix)
-                {
-                    remainder = remainder[prefix.len()..].trim().to_string();
+                if let Some(rest) = strip_prefix_ci(&remainder, prefix) {
+                    remainder = rest.trim().to_string();
                 }
             }
             let current = remainder
@@ -833,8 +831,9 @@ fn parse_human_time_range(raw: &str) -> (Option<DateTime<Local>>, Option<DateTim
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
     } else {
         None
     }
@@ -1026,6 +1025,29 @@ END:VCALENDAR\n";
         assert!(
             parse_calendar_notification("Weekly Newsletter", Some("<p>Hi</p>"), None, None)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn strip_prefix_ci_and_calendar_helpers_handle_multibyte_utf8_boundaries() {
+        // '\u{a0}' occupies bytes 7..9, straddling prefix length 8 ("Changed:")
+        let nbsp_line = "1234567\u{a0}rest";
+        assert_eq!(strip_prefix_ci(nbsp_line, "Changed:"), None);
+        assert_eq!(strip_prefix_ci("会議予定: Sync", "Changed:"), None);
+        assert_eq!(strip_prefix_ci("changed: Time", "Changed:"), Some(" Time"));
+
+        // Ensure strip_mailto and extract_summary_from_subject never panic on multibyte UTF-8
+        assert_eq!(strip_mailto("会议室@example.com"), "会议室@example.com");
+        assert_eq!(
+            extract_summary_from_subject("1234567\u{a0}Meeting"),
+            "1234567\u{a0}Meeting"
+        );
+        // Full notification parse with NBSP/CJK lines does not panic
+        let _ = parse_calendar_notification(
+            "Invitation: 会議\u{a0}Sync",
+            None,
+            Some("1234567\u{a0}foo\nWhen: 2026-05-04 09:00"),
+            None,
         );
     }
 }
