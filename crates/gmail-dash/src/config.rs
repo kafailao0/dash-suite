@@ -125,12 +125,17 @@ pub struct TabConfig {
 }
 
 impl TabConfig {
-    /// Return `(query, label_ids)` for strict Gmail API `threads.list` filtering.
+    /// Return `(query, label_ids)` for Gmail API `threads.list` filtering.
     ///
-    /// - Inbox category tabs (`CATEGORY_*`) filter strictly by `["INBOX", label_id]` with no `q`.
-    /// - System/custom label tabs (`STARRED`, `SENT`, `DRAFT`, etc.) filter by `[label_id]` with no `q`.
-    /// - Query-only tabs without `label_id` use `query` and empty `label_ids`.
+    /// - When `query` is non-empty, prefer `q=<query>` (matching Gmail Web's exact
+    ///   `in:inbox category:primary` behavior across all account types).
+    /// - Only fall back to `labelIds` when `query` is empty and `label_id` is set.
+    ///   (`label_id` is still retained on `TabConfig` for label mutations/routing.)
     pub fn api_filter(&self) -> (Option<&str>, Vec<&str>) {
+        let q = self.query.trim();
+        if !q.is_empty() {
+            return (Some(q), Vec::new());
+        }
         if let Some(ref label) = self.label_id {
             let trimmed = label.trim();
             if !trimmed.is_empty() {
@@ -140,12 +145,7 @@ impl TabConfig {
                 return (None, vec![trimmed]);
             }
         }
-        let q = self.query.trim();
-        if q.is_empty() {
-            (None, Vec::new())
-        } else {
-            (Some(q), Vec::new())
-        }
+        (None, Vec::new())
     }
 }
 
@@ -390,29 +390,36 @@ mod tests {
     }
 
     #[test]
-    fn tab_config_api_filter_uses_strict_label_ids() {
+    fn tab_config_api_filter_prefers_query_with_label_fallback() {
         let tabs = default_tabs();
-        // Primary -> INBOX + CATEGORY_PERSONAL, no q
+        // Default tabs have non-empty query -> prefer `q=` so Gmail Web classification matches
         assert_eq!(
             tabs[0].api_filter(),
-            (None, vec!["INBOX", "CATEGORY_PERSONAL"])
+            (Some("in:inbox category:primary"), Vec::new())
         );
-        // Updates -> INBOX + CATEGORY_UPDATES, no q
         assert_eq!(
             tabs[1].api_filter(),
-            (None, vec!["INBOX", "CATEGORY_UPDATES"])
+            (Some("in:inbox category:updates"), Vec::new())
         );
-        // Starred -> STARRED, no q
-        assert_eq!(tabs[5].api_filter(), (None, vec!["STARRED"]));
-        // Custom query tab without label_id -> q only
-        let custom = TabConfig {
-            name: "Invoices".to_string(),
-            query: "has:attachment filename:pdf".to_string(),
-            label_id: None,
+        assert_eq!(tabs[5].api_filter(), (Some("is:starred"), Vec::new()));
+
+        // Empty query with CATEGORY_* label_id -> falls back to INBOX + label_id
+        let label_only_cat = TabConfig {
+            name: "Updates".to_string(),
+            query: "   ".to_string(),
+            label_id: Some("CATEGORY_UPDATES".to_string()),
         };
         assert_eq!(
-            custom.api_filter(),
-            (Some("has:attachment filename:pdf"), Vec::new())
+            label_only_cat.api_filter(),
+            (None, vec!["INBOX", "CATEGORY_UPDATES"])
         );
+
+        // Empty query with system/custom label_id -> falls back to [label_id]
+        let label_only_sys = TabConfig {
+            name: "Starred".to_string(),
+            query: String::new(),
+            label_id: Some("STARRED".to_string()),
+        };
+        assert_eq!(label_only_sys.api_filter(), (None, vec!["STARRED"]));
     }
 }

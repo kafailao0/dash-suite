@@ -20,7 +20,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::gmail::{Label, Thread};
-use crate::people::parse_email_addresses;
+use crate::people::{parse_email_addresses, Contact, ContactDirectory};
 
 /// Date grouping bucket for Inbox list dividers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,6 +493,11 @@ pub enum SearchModalAction {
 pub struct SearchModal {
     pub open: bool,
     pub input: ViInput,
+    pub history_idx: Option<usize>,
+    pub draft_before_history: String,
+    pub autocomplete: Vec<Contact>,
+    pub autocomplete_idx: usize,
+    pub autocomplete_active: bool,
 }
 
 impl Default for SearchModal {
@@ -501,6 +506,11 @@ impl Default for SearchModal {
             open: false,
             input: ViInput::single_line()
                 .with_placeholder("from:alice has:attachment newer_than:7d"),
+            history_idx: None,
+            draft_before_history: String::new(),
+            autocomplete: Vec::new(),
+            autocomplete_idx: 0,
+            autocomplete_active: false,
         }
     }
 }
@@ -509,17 +519,130 @@ impl SearchModal {
     pub fn open_with(&mut self, initial: &str) {
         self.input.set_text(initial);
         self.input.set_mode(ViMode::Insert);
+        self.history_idx = None;
+        self.draft_before_history = initial.to_string();
+        self.autocomplete.clear();
+        self.autocomplete_idx = 0;
+        self.autocomplete_active = false;
         self.open = true;
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> SearchModalAction {
+    pub fn refresh_autocomplete(&mut self, contacts: &ContactDirectory) {
+        let text = self.input.text();
+        if let Some((_, query)) = extract_search_operator_token(&text) {
+            let matches: Vec<Contact> = contacts.search(query, 6).into_iter().cloned().collect();
+            self.autocomplete_active = !matches.is_empty();
+            self.autocomplete = matches;
+            self.autocomplete_idx = 0;
+        } else {
+            self.autocomplete_active = false;
+            self.autocomplete.clear();
+        }
+    }
+
+    fn accept_autocomplete(&mut self) {
+        let Some(contact) = self.autocomplete.get(self.autocomplete_idx).cloned() else {
+            self.autocomplete_active = false;
+            return;
+        };
+        let text = self.input.text();
+        if let Some((op_start, _)) = extract_search_operator_token(&text) {
+            let prefix = &text[..op_start];
+            let token = &text[op_start..];
+            if let Some(colon) = token.find(':') {
+                let op = &token[..=colon];
+                let updated = format!("{prefix}{op}{} ", contact.email);
+                self.input.set_text(&updated);
+                self.input.set_mode(ViMode::Insert);
+                let len = updated.chars().count();
+                for _ in 0..len {
+                    let _ = self
+                        .input
+                        .handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+                }
+            }
+        }
+        self.autocomplete_active = false;
+        self.autocomplete.clear();
+    }
+
+    pub fn handle_key(
+        &mut self,
+        key: KeyEvent,
+        history: &[String],
+        contacts: &ContactDirectory,
+    ) -> SearchModalAction {
         if !self.open {
             return SearchModalAction::None;
         }
-        match self.input.handle_key(key) {
+
+        // Autocomplete cycling (`Ctrl-n`/`Ctrl-p`) & accept (`Tab`)
+        if self.autocomplete_active && !self.autocomplete.is_empty() {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
+                self.autocomplete_idx = (self.autocomplete_idx + 1) % self.autocomplete.len();
+                return SearchModalAction::None;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
+                self.autocomplete_idx =
+                    (self.autocomplete_idx + self.autocomplete.len() - 1) % self.autocomplete.len();
+                return SearchModalAction::None;
+            }
+            if key.code == KeyCode::Tab {
+                self.accept_autocomplete();
+                return SearchModalAction::None;
+            }
+        }
+
+        // History navigation (`Up` / `Down`)
+        match key.code {
+            KeyCode::Up if !history.is_empty() => {
+                let next_idx = match self.history_idx {
+                    None => {
+                        self.draft_before_history = self.input.text();
+                        0
+                    }
+                    Some(i) => (i + 1).min(history.len() - 1),
+                };
+                self.history_idx = Some(next_idx);
+                if let Some(entry) = history.get(next_idx) {
+                    self.input.set_text(entry);
+                    self.input.set_mode(ViMode::Insert);
+                }
+                self.autocomplete_active = false;
+                return SearchModalAction::None;
+            }
+            KeyCode::Down if self.history_idx.is_some() => {
+                let cur = self.history_idx.unwrap_or(0);
+                if cur == 0 {
+                    self.history_idx = None;
+                    self.input.set_text(&self.draft_before_history);
+                } else {
+                    let prev = cur - 1;
+                    self.history_idx = Some(prev);
+                    if let Some(entry) = history.get(prev) {
+                        self.input.set_text(entry);
+                    }
+                }
+                self.input.set_mode(ViMode::Insert);
+                self.autocomplete_active = false;
+                return SearchModalAction::None;
+            }
+            _ => {}
+        }
+
+        let before = self.input.text();
+        let action = self.input.handle_key(key);
+        let after = self.input.text();
+        if before != after {
+            self.history_idx = None;
+            self.refresh_autocomplete(contacts);
+        }
+
+        match action {
             ViAction::Submit => {
                 let q = self.input.text().trim().to_string();
                 self.open = false;
+                self.autocomplete_active = false;
                 if q.is_empty() {
                     SearchModalAction::Cancel
                 } else {
@@ -528,6 +651,7 @@ impl SearchModal {
             }
             ViAction::Escape => {
                 self.open = false;
+                self.autocomplete_active = false;
                 SearchModalAction::Cancel
             }
             ViAction::Handled | ViAction::Ignored => SearchModalAction::None,
@@ -538,11 +662,11 @@ impl SearchModal {
         if !self.open || area.width < 24 || area.height < 5 {
             return None;
         }
-        let popup = centered_fixed_rect(68, 5, area);
+        let popup = centered_fixed_rect(72, 5, area);
         Clear.render(popup, buf);
 
         let block = Block::default()
-            .title(" Gmail Server Search (Enter search · Esc cancel) ")
+            .title(" Gmail Server Search (Enter search · ↑/↓ history · Tab contact · Esc cancel) ")
             .borders(Borders::ALL)
             .border_style(theme::focused_border_style())
             .style(theme::modal_bg_style());
@@ -550,8 +674,61 @@ impl SearchModal {
         block.render(popup, buf);
 
         let field_area = Rect::new(inner.x + 1, inner.y + 1, inner.width.saturating_sub(2), 1);
-        self.input.render(field_area, buf, true)
+        let cursor = self.input.render(field_area, buf, true);
+
+        // Render operator contact autocomplete dropdown below modal
+        if self.autocomplete_active && !self.autocomplete.is_empty() {
+            let ac_h = (self.autocomplete.len() as u16 + 2).min(8);
+            let ac_y = (popup.y + popup.height).min(area.y + area.height.saturating_sub(ac_h));
+            if ac_y >= popup.y + popup.height && ac_y + ac_h <= area.y + area.height {
+                let ac_rect = Rect::new(popup.x, ac_y, popup.width, ac_h);
+                Clear.render(ac_rect, buf);
+                let ac_block = Block::default()
+                    .title(" Contacts (Ctrl-n/Ctrl-p cycle · Tab accept) ")
+                    .borders(Borders::ALL)
+                    .border_style(theme::focused_border_style())
+                    .style(theme::modal_bg_style());
+                let ac_inner = ac_block.inner(ac_rect);
+                ac_block.render(ac_rect, buf);
+
+                let lines: Vec<Line<'static>> = self
+                    .autocomplete
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let style = if i == self.autocomplete_idx {
+                            theme::cursor_row_style().add_modifier(Modifier::BOLD)
+                        } else {
+                            theme::modal_bg_style()
+                        };
+                        Line::from(Span::styled(c.display_formatted(), style))
+                    })
+                    .collect();
+                Paragraph::new(lines)
+                    .style(theme::modal_bg_style())
+                    .render(ac_inner, buf);
+            }
+        }
+
+        cursor
     }
+}
+
+/// If the trailing token in `query` starts with a Gmail contact operator (`from:`, `to:`, `cc:`,
+/// `bcc:`, `deliveredto:`), return `(byte_start_of_token, value_after_colon)`.
+fn extract_search_operator_token(query: &str) -> Option<(usize, &str)> {
+    if query.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let start = query.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
+    let token = &query[start..];
+    let lower = token.to_ascii_lowercase();
+    for op in ["from:", "to:", "cc:", "bcc:", "deliveredto:"] {
+        if lower.starts_with(op) {
+            return Some((start, &token[op.len()..]));
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -774,11 +951,12 @@ pub fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("D", "Dismiss focused teaser card"),
                 HelpEntry::new("v", "Cycle layout (1-Row / 2-Row / Card)"),
                 HelpEntry::new("f", "Toggle unread-only filter"),
-                HelpEntry::new("/", "Live local filter"),
-                HelpEntry::new("S", "Gmail server search modal"),
+                HelpEntry::new("/", "Live local body filter (Alt-q / Ctrl-t toggle quotes)"),
+                HelpEntry::new("S", "Gmail server search (↑/↓ history, Tab contact)"),
                 HelpEntry::new("n", "Compose new email"),
+                HelpEntry::new("r", "Quick reply to selected thread"),
                 HelpEntry::new("A", "Archive thread(s)"),
-                HelpEntry::new("c", "Category / label picker"),
+                HelpEntry::new("C", "Full label picker"),
                 HelpEntry::new("#", "Move thread(s) to Trash"),
                 HelpEntry::new("*", "Star / unstar thread(s)"),
                 HelpEntry::new("m", "Toggle read / unread"),
@@ -803,9 +981,9 @@ pub fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("g / G", "Top / bottom of thread"),
                 HelpEntry::new("Ctrl-j / Ctrl-k", "Next / previous thread"),
                 HelpEntry::new("n / p", "Next / previous message (or find match)"),
-                HelpEntry::new("N", "Previous find match"),
-                HelpEntry::new("/", "Find text in thread"),
-                HelpEntry::new("o / E", "Fold/unfold focused / all messages"),
+                HelpEntry::new("N", "Previous find match (or Calendar RSVP Decline)"),
+                HelpEntry::new("/", "Find text in thread (auto-expands matches)"),
+                HelpEntry::new("o / Enter / E", "Fold/unfold focused / all messages"),
                 HelpEntry::new("Z", "Toggle folded quoted history"),
                 HelpEntry::new("h / l", "Pan wide data tables horizontally"),
                 HelpEntry::new("[ / ]", "Narrow / widen body reading width"),
@@ -814,7 +992,7 @@ pub fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("Y / M / N", "Calendar invite RSVP (Yes / Maybe / No)"),
                 HelpEntry::new("r / D (Docs)", "Reply to / Resolve Google Docs comment"),
                 HelpEntry::new("i", "Download & preview attachment / image"),
-                HelpEntry::new("A / c / * / #", "Archive / Labels / Star / Trash"),
+                HelpEntry::new("A / C / * / #", "Archive / Labels / Star / Trash"),
                 HelpEntry::new("U", "Undo last Archive / Trash / Read action"),
                 HelpEntry::new("m", "Mark unread & return to Inbox"),
                 HelpEntry::new("O / y / R", "Link picker / Copy message ID / Refresh"),

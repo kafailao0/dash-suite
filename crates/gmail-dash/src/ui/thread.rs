@@ -18,7 +18,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::docs_card::{parse_docs_card, DocsCommentCard};
 use crate::gmail::{AttachmentMeta, Label, Message, Thread};
 use crate::ics::{parse_ics_event, IcsEvent, PartStat};
-use crate::parse::{parse_message_body, ContentBlock, DataTable, ParsedMessage, StyledSpan};
+use crate::parse::{
+    highlight_code_line, parse_message_body, CodeTokenKind, ContentBlock, DataTable, ParsedMessage,
+    StyledSpan,
+};
 use crate::ui::{format_bytes, format_smart_timestamp, friendly_label_name, truncate_width};
 
 /// Cached parsed representation of a single Gmail message.
@@ -277,6 +280,26 @@ pub fn render_thread(
     // Left-align reading column with a clean 1-cell margin (eliminates fake empty left sidebar on wide terminals)
     let body_width = usize::from(ctx.reading_width.min(body_area.width.saturating_sub(4))).max(24);
     let left_pad = 1usize;
+
+    // Auto-expand any collapsed message that matches the active `/` find query
+    let find_needle = ctx.state.find_query.trim().to_ascii_lowercase();
+    if !find_needle.is_empty() {
+        for (idx, msg) in ctx.thread.messages.iter().enumerate() {
+            if ctx.state.expanded_msgs.contains(&idx) {
+                continue;
+            }
+            let header_hit = msg.from().to_ascii_lowercase().contains(&find_needle)
+                || msg.subject().to_ascii_lowercase().contains(&find_needle)
+                || msg.snippet.to_ascii_lowercase().contains(&find_needle);
+            let body_hit = ctx
+                .parsed_cache
+                .get(&msg.id)
+                .is_some_and(|c| c.plain_text.to_ascii_lowercase().contains(&find_needle));
+            if header_hit || body_hit {
+                ctx.state.expanded_msgs.insert(idx);
+            }
+        }
+    }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut msg_offsets: Vec<usize> = Vec::with_capacity(ctx.thread.messages.len());
@@ -984,13 +1007,43 @@ fn render_content_block(
                 ]));
             }
             for cl in content.lines() {
-                lines.push(Line::from(vec![
+                let truncated = truncate_width(cl, eff_w.saturating_sub(2));
+                let tokens = highlight_code_line(&truncated, language.as_deref());
+                let mut row_spans = vec![
                     Span::styled(rail, rail_style),
-                    Span::styled(
-                        format!("  {}", truncate_width(cl, eff_w.saturating_sub(2))),
-                        theme::code_style(),
-                    ),
-                ]));
+                    Span::styled("  ", Style::default().bg(theme::MOCHA_SURFACE0)),
+                ];
+                for (tok, kind) in tokens {
+                    let style = match kind {
+                        CodeTokenKind::Keyword => Style::default()
+                            .fg(theme::MOCHA_MAUVE)
+                            .bg(theme::MOCHA_SURFACE0),
+                        CodeTokenKind::String => Style::default()
+                            .fg(theme::MOCHA_GREEN)
+                            .bg(theme::MOCHA_SURFACE0),
+                        CodeTokenKind::Comment => Style::default()
+                            .fg(theme::MOCHA_OVERLAY1)
+                            .bg(theme::MOCHA_SURFACE0)
+                            .add_modifier(Modifier::ITALIC),
+                        CodeTokenKind::Number => Style::default()
+                            .fg(theme::MOCHA_PEACH)
+                            .bg(theme::MOCHA_SURFACE0),
+                        CodeTokenKind::Type => Style::default()
+                            .fg(theme::MOCHA_YELLOW)
+                            .bg(theme::MOCHA_SURFACE0),
+                        CodeTokenKind::Macro => Style::default()
+                            .fg(theme::MOCHA_SKY)
+                            .bg(theme::MOCHA_SURFACE0),
+                        CodeTokenKind::Punctuation => Style::default()
+                            .fg(theme::MOCHA_SUBTEXT0)
+                            .bg(theme::MOCHA_SURFACE0),
+                        CodeTokenKind::Plain => Style::default()
+                            .fg(theme::MOCHA_TEXT)
+                            .bg(theme::MOCHA_SURFACE0),
+                    };
+                    row_spans.push(Span::styled(tok, style));
+                }
+                lines.push(Line::from(row_spans));
             }
             lines.push(Line::from(Span::styled(rail, rail_style)));
         }
@@ -1394,5 +1447,99 @@ mod tests {
         render_thread(buf.area, &mut buf, &mut ctx);
 
         assert!(buffer_text(&buf).contains("No text content"));
+    }
+
+    #[test]
+    fn code_block_renders_syntax_highlighted_tokens() {
+        let mut msg = make_test_message("m3", "Code Review", "fn main");
+        let code_parsed = ParsedMessage {
+            blocks: vec![ContentBlock::CodeBlock {
+                language: Some("rust".to_string()),
+                content: "fn main() { let x = \"hi\"; // ok\n}".to_string(),
+            }],
+            links: Vec::new(),
+        };
+        msg.payload = None;
+        let thread = Thread {
+            id: "t1".to_string(),
+            history_id: None,
+            messages: vec![msg.clone()],
+        };
+        let mut parsed_cache = HashMap::new();
+        parsed_cache.insert(
+            msg.id.clone(),
+            ParsedMsgCache {
+                parsed: code_parsed,
+                ics: None,
+                docs: None,
+                attachments: Vec::new(),
+                plain_text: String::new(),
+            },
+        );
+        let mut state = ThreadViewState::default();
+        state.open_thread(&thread);
+        let mut hyperlinks = HyperlinkRegistry::new();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 14));
+        let mut ctx = ThreadRenderContext {
+            thread: &thread,
+            labels: &[],
+            reading_width: 88,
+            parsed_cache: &parsed_cache,
+            hyperlinks: &mut hyperlinks,
+            state: &mut state,
+        };
+        render_thread(buf.area, &mut buf, &mut ctx);
+
+        // Verify keyword `fn` was colored Mauve and string `"hi"` was colored Green
+        let mut saw_mauve_fn = false;
+        let mut saw_green_str = false;
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                if c.symbol() == "f" && c.fg == theme::MOCHA_MAUVE {
+                    saw_mauve_fn = true;
+                }
+                if c.symbol() == "\"" && c.fg == theme::MOCHA_GREEN {
+                    saw_green_str = true;
+                }
+            }
+        }
+        assert!(saw_mauve_fn);
+        assert!(saw_green_str);
+    }
+
+    #[test]
+    fn thread_find_auto_expands_collapsed_matching_message() {
+        let m1 = make_test_message("m1", "Thread", "secret_needle_42 inside older msg");
+        let m2 = make_test_message("m2", "Thread", "latest message");
+        let thread = Thread {
+            id: "t1".to_string(),
+            history_id: None,
+            messages: vec![m1.clone(), m2.clone()],
+        };
+        let mut parsed_cache = HashMap::new();
+        parsed_cache.insert(m1.id.clone(), ParsedMsgCache::from_message(&m1));
+        parsed_cache.insert(m2.id.clone(), ParsedMsgCache::from_message(&m2));
+
+        let mut state = ThreadViewState::default();
+        state.open_thread(&thread);
+        // m1 (index 0) is older & read, so initially collapsed
+        assert!(!state.expanded_msgs.contains(&0));
+
+        state.find_query = "secret_needle_42".to_string();
+        let mut hyperlinks = HyperlinkRegistry::new();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 20));
+        let mut ctx = ThreadRenderContext {
+            thread: &thread,
+            labels: &[],
+            reading_width: 88,
+            parsed_cache: &parsed_cache,
+            hyperlinks: &mut hyperlinks,
+            state: &mut state,
+        };
+        render_thread(buf.area, &mut buf, &mut ctx);
+
+        assert!(state.expanded_msgs.contains(&0));
+        assert!(!state.find_match_lines.is_empty());
     }
 }

@@ -1151,6 +1151,513 @@ fn linkify_plain_text(text: &str) -> Vec<StyledSpan> {
     normalize_spans(spans)
 }
 
+/// Unflow RFC 3676 `text/plain; format=flowed` content.
+///
+/// - Removes RFC 3676 space-stuffing (a single leading space after optional quote markers).
+/// - Joins soft-wrapped lines ending with `' '` when the next line shares the same quote depth
+///   (stripping the trailing space when `delsp == true`).
+/// - Preserves the `-- ` signature delimiter as a fixed line and keeps quote-level boundaries intact.
+pub fn unflow_rfc3676(text: &str, delsp: bool) -> String {
+    let normalized = text.replace("\r\n", "\n");
+    let raw_lines: Vec<&str> = normalized.split('\n').collect();
+    let mut out_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
+
+    // Keep track of an in-progress flowed paragraph: (quote_depth, accumulated_body)
+    let mut current: Option<(usize, String)> = None;
+
+    for raw in raw_lines {
+        let quote_depth = raw.bytes().take_while(|&b| b == b'>').count();
+        let after_quotes = &raw[quote_depth..];
+        // Space-stuffing removal: strip a single leading space if present.
+        let unstuffed = after_quotes.strip_prefix(' ').unwrap_or(after_quotes);
+
+        let is_sig_delimiter = unstuffed == "-- ";
+        let is_flowed = !is_sig_delimiter && unstuffed.ends_with(' ');
+
+        if let Some((cur_depth, mut acc)) = current.take() {
+            if cur_depth == quote_depth && !is_sig_delimiter {
+                if is_flowed {
+                    let piece = if delsp {
+                        &unstuffed[..unstuffed.len() - 1]
+                    } else {
+                        unstuffed
+                    };
+                    acc.push_str(piece);
+                    current = Some((cur_depth, acc));
+                } else {
+                    acc.push_str(unstuffed);
+                    out_lines.push(format_rfc3676_line(cur_depth, &acc));
+                }
+                continue;
+            } else {
+                // Quote depth changed or signature delimiter started -> flush previous paragraph
+                out_lines.push(format_rfc3676_line(cur_depth, &acc));
+            }
+        }
+
+        if is_flowed {
+            let piece = if delsp {
+                &unstuffed[..unstuffed.len() - 1]
+            } else {
+                unstuffed
+            };
+            current = Some((quote_depth, piece.to_string()));
+        } else {
+            out_lines.push(format_rfc3676_line(quote_depth, unstuffed));
+        }
+    }
+
+    if let Some((cur_depth, acc)) = current {
+        out_lines.push(format_rfc3676_line(cur_depth, &acc));
+    }
+
+    // Preserve absence of trailing blank line if input ended with a single '\n'
+    if normalized.ends_with('\n') && out_lines.last().is_some_and(|l| l.is_empty()) {
+        out_lines.pop();
+    }
+
+    out_lines.join("\n")
+}
+
+fn format_rfc3676_line(quote_depth: usize, content: &str) -> String {
+    if quote_depth == 0 {
+        content.to_string()
+    } else if content.is_empty() {
+        ">".repeat(quote_depth)
+    } else {
+        format!("{} {content}", ">".repeat(quote_depth))
+    }
+}
+
+/// Syntax token category for `highlight_code_line`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeTokenKind {
+    Keyword,
+    String,
+    Comment,
+    Number,
+    Type,
+    Macro,
+    Punctuation,
+    Plain,
+}
+
+/// Language-aware single-line syntax tokenizer for code blocks.
+///
+/// Concatenating the returned token strings always reproduces `line` losslessly.
+pub fn highlight_code_line(line: &str, lang: Option<&str>) -> Vec<(String, CodeTokenKind)> {
+    let lang_lc = lang
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let hash_comments = matches!(
+        lang_lc.as_str(),
+        "" | "py" | "python" | "sh" | "bash" | "zsh" | "shell" | "toml" | "yaml" | "yml" | "rb"
+    );
+    let slash_comments = !matches!(lang_lc.as_str(), "py" | "python" | "toml" | "yaml" | "yml");
+    let dash_comments = matches!(lang_lc.as_str(), "sql" | "lua" | "haskell" | "hs");
+
+    let mut tokens: Vec<(String, CodeTokenKind)> = Vec::new();
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut i = 0;
+
+    let push_tok = |tokens: &mut Vec<(String, CodeTokenKind)>, s: &str, kind: CodeTokenKind| {
+        if s.is_empty() {
+            return;
+        }
+        if let Some((last_s, last_k)) = tokens.last_mut() {
+            if *last_k == kind && kind == CodeTokenKind::Plain {
+                last_s.push_str(s);
+                return;
+            }
+        }
+        tokens.push((s.to_string(), kind));
+    };
+
+    while i < chars.len() {
+        let (byte_idx, ch) = chars[i];
+        let rest = &line[byte_idx..];
+
+        // Line comments
+        if (slash_comments && rest.starts_with("//"))
+            || (dash_comments && rest.starts_with("--"))
+            || (hash_comments && ch == '#' && !rest.starts_with("#[") && !rest.starts_with("#!["))
+        {
+            push_tok(&mut tokens, rest, CodeTokenKind::Comment);
+            break;
+        }
+
+        // Whitespace
+        if ch.is_whitespace() {
+            let start = byte_idx;
+            i += 1;
+            while i < chars.len() && chars[i].1.is_whitespace() {
+                i += 1;
+            }
+            let end = chars.get(i).map(|(b, _)| *b).unwrap_or(line.len());
+            push_tok(&mut tokens, &line[start..end], CodeTokenKind::Plain);
+            continue;
+        }
+
+        // Strings: "...", '...', `...` (avoid mistaking Rust lifetime `'a` for a string)
+        if ch == '"' || ch == '`' || (ch == '\'' && looks_like_quoted_literal(rest)) {
+            let quote = ch;
+            let start = byte_idx;
+            i += 1;
+            let mut escaped = false;
+            while i < chars.len() {
+                let c = chars[i].1;
+                i += 1;
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && quote != '`' {
+                    escaped = true;
+                } else if c == quote {
+                    break;
+                }
+            }
+            let end = chars.get(i).map(|(b, _)| *b).unwrap_or(line.len());
+            push_tok(&mut tokens, &line[start..end], CodeTokenKind::String);
+            continue;
+        }
+
+        // Numbers
+        if ch.is_ascii_digit() {
+            let start = byte_idx;
+            i += 1;
+            while i < chars.len() {
+                let c = chars[i].1;
+                if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let end = chars.get(i).map(|(b, _)| *b).unwrap_or(line.len());
+            push_tok(&mut tokens, &line[start..end], CodeTokenKind::Number);
+            continue;
+        }
+
+        // Identifiers, keywords, types, macros
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = byte_idx;
+            i += 1;
+            while i < chars.len() && (chars[i].1.is_ascii_alphanumeric() || chars[i].1 == '_') {
+                i += 1;
+            }
+            // Check for Rust-style macro invocation `ident!`
+            if i < chars.len() && chars[i].1 == '!' {
+                i += 1;
+                let end = chars.get(i).map(|(b, _)| *b).unwrap_or(line.len());
+                push_tok(&mut tokens, &line[start..end], CodeTokenKind::Macro);
+                continue;
+            }
+            let end = chars.get(i).map(|(b, _)| *b).unwrap_or(line.len());
+            let word = &line[start..end];
+            let kind = classify_identifier(word, &lang_lc);
+            push_tok(&mut tokens, word, kind);
+            continue;
+        }
+
+        // Punctuation
+        if ch.is_ascii_punctuation() {
+            let start = byte_idx;
+            i += 1;
+            let end = chars.get(i).map(|(b, _)| *b).unwrap_or(line.len());
+            push_tok(&mut tokens, &line[start..end], CodeTokenKind::Punctuation);
+            continue;
+        }
+
+        let start = byte_idx;
+        i += 1;
+        let end = chars.get(i).map(|(b, _)| *b).unwrap_or(line.len());
+        push_tok(&mut tokens, &line[start..end], CodeTokenKind::Plain);
+    }
+
+    tokens
+}
+
+fn looks_like_quoted_literal(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    let Some('\'') = chars.next() else {
+        return false;
+    };
+    let mut escaped = false;
+    for ch in chars {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_identifier(word: &str, lang: &str) -> CodeTokenKind {
+    let is_kw = match lang {
+        "sql" => matches!(
+            word.to_ascii_uppercase().as_str(),
+            "SELECT"
+                | "FROM"
+                | "WHERE"
+                | "INSERT"
+                | "INTO"
+                | "UPDATE"
+                | "DELETE"
+                | "JOIN"
+                | "LEFT"
+                | "RIGHT"
+                | "INNER"
+                | "ON"
+                | "GROUP"
+                | "ORDER"
+                | "BY"
+                | "LIMIT"
+                | "AS"
+                | "AND"
+                | "OR"
+                | "NOT"
+                | "NULL"
+                | "CREATE"
+                | "TABLE"
+                | "VALUES"
+        ),
+        _ => matches!(
+            word,
+            "fn" | "let"
+                | "mut"
+                | "pub"
+                | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "use"
+                | "mod"
+                | "match"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "loop"
+                | "in"
+                | "return"
+                | "break"
+                | "continue"
+                | "async"
+                | "await"
+                | "move"
+                | "ref"
+                | "where"
+                | "const"
+                | "static"
+                | "type"
+                | "unsafe"
+                | "extern"
+                | "crate"
+                | "self"
+                | "Self"
+                | "super"
+                | "true"
+                | "false"
+                | "def"
+                | "class"
+                | "import"
+                | "from"
+                | "as"
+                | "pass"
+                | "None"
+                | "True"
+                | "False"
+                | "with"
+                | "try"
+                | "except"
+                | "finally"
+                | "raise"
+                | "yield"
+                | "lambda"
+                | "elif"
+                | "function"
+                | "var"
+                | "export"
+                | "default"
+                | "interface"
+                | "extends"
+                | "implements"
+                | "new"
+                | "this"
+                | "null"
+                | "undefined"
+                | "func"
+                | "package"
+                | "defer"
+                | "go"
+                | "chan"
+                | "select"
+                | "case"
+                | "switch"
+                | "nil"
+                | "fi"
+                | "then"
+                | "do"
+                | "done"
+                | "esac"
+        ),
+    };
+    if is_kw {
+        return CodeTokenKind::Keyword;
+    }
+
+    let is_primitive_type = matches!(
+        word,
+        "bool"
+            | "char"
+            | "str"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+            | "int"
+            | "float"
+            | "void"
+            | "string"
+            | "number"
+            | "boolean"
+            | "any"
+    );
+    if is_primitive_type {
+        return CodeTokenKind::Type;
+    }
+
+    // CamelCase type names (starts with uppercase ASCII and has at least one lowercase char)
+    if word.starts_with(|c: char| c.is_ascii_uppercase())
+        && word.chars().any(|c| c.is_ascii_lowercase())
+    {
+        return CodeTokenKind::Type;
+    }
+
+    CodeTokenKind::Plain
+}
+
+/// Case-insensitive local search across a thread's subject, senders, snippet, and (when full
+/// bodies are hydrated) decoded message bodies.
+///
+/// When `include_quotes` is `false`, `ContentBlock::FoldableQuote` blocks (and `> ...` quoted
+/// history) are excluded from body matching. Gracefully falls back to metadata/snippet matching
+/// when a thread only has metadata loaded.
+pub fn thread_matches_body_query(
+    thread: &crate::gmail::Thread,
+    query: &str,
+    include_quotes: bool,
+) -> bool {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+
+    if thread.subject().to_ascii_lowercase().contains(&needle)
+        || thread.snippet().to_ascii_lowercase().contains(&needle)
+    {
+        return true;
+    }
+
+    for msg in &thread.messages {
+        if msg.subject().to_ascii_lowercase().contains(&needle)
+            || msg.from().to_ascii_lowercase().contains(&needle)
+            || msg.to().to_ascii_lowercase().contains(&needle)
+            || msg.cc().to_ascii_lowercase().contains(&needle)
+            || msg.snippet.to_ascii_lowercase().contains(&needle)
+        {
+            return true;
+        }
+    }
+
+    if !thread.has_full_bodies() {
+        return false;
+    }
+
+    for msg in &thread.messages {
+        let bodies = msg.extract_bodies();
+        let parsed = parse_message_body(bodies.html.as_deref(), bodies.plain.as_deref());
+        if blocks_contain_query(&parsed.blocks, &needle, include_quotes) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn blocks_contain_query(blocks: &[ContentBlock], needle: &str, include_quotes: bool) -> bool {
+    for block in blocks {
+        match block {
+            ContentBlock::Heading { spans, .. }
+            | ContentBlock::Paragraph(spans)
+            | ContentBlock::ListItem { spans, .. } => {
+                if spans_to_plain_text(spans)
+                    .to_ascii_lowercase()
+                    .contains(needle)
+                {
+                    return true;
+                }
+            }
+            ContentBlock::CodeBlock { content, .. } => {
+                if content.to_ascii_lowercase().contains(needle) {
+                    return true;
+                }
+            }
+            ContentBlock::Table(t) => {
+                if t.headers
+                    .iter()
+                    .any(|h| h.to_ascii_lowercase().contains(needle))
+                    || t.rows
+                        .iter()
+                        .any(|r| r.iter().any(|c| c.to_ascii_lowercase().contains(needle)))
+                {
+                    return true;
+                }
+            }
+            ContentBlock::BlockQuote(inner) => {
+                if blocks_contain_query(inner, needle, include_quotes) {
+                    return true;
+                }
+            }
+            ContentBlock::FoldableQuote { header, lines, .. } => {
+                if include_quotes
+                    && (header
+                        .as_deref()
+                        .is_some_and(|h| h.to_ascii_lowercase().contains(needle))
+                        || lines
+                            .iter()
+                            .any(|l| l.to_ascii_lowercase().contains(needle)))
+                {
+                    return true;
+                }
+            }
+            ContentBlock::Image { alt, .. } => {
+                if alt.to_ascii_lowercase().contains(needle) {
+                    return true;
+                }
+            }
+            ContentBlock::HorizontalRule => {}
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1351,5 +1858,149 @@ mod tests {
             b,
             ContentBlock::Paragraph(spans) if spans_to_plain_text(spans).contains("forwarded agenda")
         )));
+    }
+
+    #[test]
+    fn unflow_rfc3676_handles_delsp_space_stuffing_quotes_and_signature() {
+        // delsp = false: trailing space kept as word separator
+        let flowed_no_delsp = "This is a \r\nflowed paragraph.\r\n >space-stuffed\r\n>Quoted \r\n>continued\r\n-- \r\nAlice\r\n";
+        let out_no = unflow_rfc3676(flowed_no_delsp, false);
+        assert_eq!(
+            out_no,
+            "This is a flowed paragraph.\n>space-stuffed\n> Quoted continued\n-- \nAlice"
+        );
+
+        // delsp = true: trailing space deleted before joining
+        let flowed_delsp = "supercali \nfragilistic\n";
+        assert_eq!(unflow_rfc3676(flowed_delsp, true), "supercalifragilistic");
+    }
+
+    #[test]
+    fn highlight_code_line_classifies_tokens_losslessly() {
+        let line = r#"pub fn count(items: Vec<String>) -> usize { println!("n={}", 42); // ok }"#;
+        let tokens = highlight_code_line(line, Some("rust"));
+        let reconstructed: String = tokens.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(reconstructed, line);
+
+        assert!(tokens
+            .iter()
+            .any(|(s, k)| s == "pub" && *k == CodeTokenKind::Keyword));
+        assert!(tokens
+            .iter()
+            .any(|(s, k)| s == "Vec" && *k == CodeTokenKind::Type));
+        assert!(tokens
+            .iter()
+            .any(|(s, k)| s == "usize" && *k == CodeTokenKind::Type));
+        assert!(tokens
+            .iter()
+            .any(|(s, k)| s == "println!" && *k == CodeTokenKind::Macro));
+        assert!(tokens
+            .iter()
+            .any(|(s, k)| s == "\"n={}\"" && *k == CodeTokenKind::String));
+        assert!(tokens
+            .iter()
+            .any(|(s, k)| s == "42" && *k == CodeTokenKind::Number));
+        assert!(tokens
+            .iter()
+            .any(|(s, k)| s.starts_with("//") && *k == CodeTokenKind::Comment));
+
+        let py = "def greet(name): # say hi";
+        let py_tokens = highlight_code_line(py, Some("python"));
+        assert!(py_tokens
+            .iter()
+            .any(|(s, k)| s == "def" && *k == CodeTokenKind::Keyword));
+        assert!(py_tokens
+            .iter()
+            .any(|(s, k)| s == "# say hi" && *k == CodeTokenKind::Comment));
+    }
+
+    #[test]
+    fn thread_matches_body_query_respects_quote_toggle_and_unhydrated_fallback() {
+        use crate::gmail::{Header, Message, MessagePart, MessagePartBody, Thread};
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+
+        let body_plain =
+            "Fresh reply about deployment.\n\nOn Mon, Bob wrote:\n> SecretQuotedKeyword\n";
+        let encoded = URL_SAFE_NO_PAD.encode(body_plain.as_bytes());
+        let full_thread = Thread {
+            id: "t1".to_string(),
+            history_id: None,
+            messages: vec![Message {
+                id: "m1".to_string(),
+                thread_id: "t1".to_string(),
+                label_ids: Vec::new(),
+                snippet: "Fresh reply".to_string(),
+                history_id: None,
+                internal_date: Some("1000".to_string()),
+                payload: Some(MessagePart {
+                    part_id: Some("0".to_string()),
+                    mime_type: Some("text/plain".to_string()),
+                    filename: None,
+                    headers: vec![
+                        Header {
+                            name: "Subject".to_string(),
+                            value: "Release Notes".to_string(),
+                        },
+                        Header {
+                            name: "From".to_string(),
+                            value: "Alice <alice@example.com>".to_string(),
+                        },
+                    ],
+                    body: Some(MessagePartBody {
+                        attachment_id: None,
+                        size: body_plain.len() as u64,
+                        data: Some(encoded),
+                    }),
+                    parts: Vec::new(),
+                }),
+                size_estimate: None,
+            }],
+        };
+
+        assert!(thread_matches_body_query(&full_thread, "deployment", false));
+        assert!(!thread_matches_body_query(
+            &full_thread,
+            "secretquotedkeyword",
+            false
+        ));
+        assert!(thread_matches_body_query(
+            &full_thread,
+            "secretquotedkeyword",
+            true
+        ));
+
+        // Unhydrated metadata-only thread falls back to headers/snippet cleanly
+        let meta_thread = Thread {
+            id: "t2".to_string(),
+            history_id: None,
+            messages: vec![Message {
+                id: "m2".to_string(),
+                thread_id: "t2".to_string(),
+                label_ids: Vec::new(),
+                snippet: "Invoice #9988 ready".to_string(),
+                history_id: None,
+                internal_date: Some("1000".to_string()),
+                payload: Some(MessagePart {
+                    part_id: None,
+                    mime_type: Some("text/plain".to_string()),
+                    filename: None,
+                    headers: vec![Header {
+                        name: "Subject".to_string(),
+                        value: "Billing".to_string(),
+                    }],
+                    body: None,
+                    parts: Vec::new(),
+                }),
+                size_estimate: None,
+            }],
+        };
+        assert!(!meta_thread.has_full_bodies());
+        assert!(thread_matches_body_query(&meta_thread, "9988", false));
+        assert!(!thread_matches_body_query(
+            &meta_thread,
+            "nonexistent",
+            true
+        ));
     }
 }

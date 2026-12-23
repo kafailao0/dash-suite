@@ -57,6 +57,10 @@ struct Cli {
     /// Browse cached threads offline without OAuth login or live Gmail API calls
     #[arg(long)]
     offline: bool,
+
+    /// Background sync polling interval in seconds while focused (0 disables periodic polling)
+    #[arg(long = "poll-interval", default_value_t = 60)]
+    poll_interval: u64,
 }
 
 #[tokio::main]
@@ -108,7 +112,14 @@ async fn real_main() -> Result<i32> {
     let mut terminal = Terminal::new(backend)?;
 
     let run_result = {
-        let mut app = App::new(config, config_path, paths, cli.thread, cli.offline)?;
+        let mut app = App::new(
+            config,
+            config_path,
+            paths,
+            cli.thread,
+            cli.offline,
+            cli.poll_interval,
+        )?;
         app.run(&mut terminal, should_exit).await
     };
 

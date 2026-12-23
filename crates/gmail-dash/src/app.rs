@@ -11,6 +11,7 @@ use anyhow::Result;
 use crossterm::cursor::MoveTo;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
+use dash_ui::focus::{should_sync_on_focus_gain, FocusState};
 use dash_ui::footer::{DynamicFooter, FooterModel, Toast};
 use dash_ui::modals::{
     open_url, DiscardAction, DiscardModal, ExitAction, ExitModal, HelpModal, LinkPickerAction,
@@ -37,9 +38,11 @@ use crate::calendar::{CalendarClient, RsvpStatus};
 use crate::config::{AppPaths, Config};
 use crate::drive::{DriveActionResult, DriveClient};
 use crate::gmail::{
-    Draft, GmailClient, HistorySyncResult, Label, Message, Profile, Thread, ThreadFormat,
+    sort_thread_ids_by_date, Draft, GmailClient, HistorySyncResult, Label, Message, Profile,
+    Thread, ThreadFormat,
 };
 use crate::mime::build_gmail_raw;
+use crate::parse::thread_matches_body_query;
 use crate::people::{Contact, ContactDirectory, PeopleClient};
 use crate::state::AppState;
 use crate::ui::composer::{ComposerAction, ComposerState};
@@ -96,6 +99,8 @@ pub enum AppEvent {
         tab_name: String,
         thread_ids: Vec<String>,
         threads: Vec<Thread>,
+        next_page_token: Option<String>,
+        append: bool,
         is_search: bool,
     },
     TabSyncFailed {
@@ -190,7 +195,12 @@ pub struct App {
 
     pub pending_syncs: usize,
     pub syncing_tabs: HashSet<String>,
+    pub loading_more_tabs: HashSet<String>,
+    pub tab_next_page_tokens: HashMap<String, Option<String>>,
     pub offline: bool,
+    pub poll_interval_secs: u64,
+    pub focus: FocusState,
+    pub last_sync_at: Option<Instant>,
     pub last_badge_unread: Option<usize>,
     pub last_cursor_mode: Option<ViMode>,
     pub exit_requested: Option<AppExit>,
@@ -198,7 +208,6 @@ pub struct App {
 
     event_tx: mpsc::UnboundedSender<AppEvent>,
     event_rx: mpsc::UnboundedReceiver<AppEvent>,
-    last_auto_sync: Instant,
 }
 
 impl App {
@@ -208,6 +217,7 @@ impl App {
         paths: AppPaths,
         initial_thread: Option<String>,
         offline: bool,
+        poll_interval_secs: u64,
     ) -> Result<Self> {
         paths.ensure_dirs()?;
         let mut state = AppState::load(&paths.state_file).unwrap_or_default();
@@ -275,14 +285,18 @@ impl App {
             kitty_supported: is_kitty(),
             pending_syncs: 0,
             syncing_tabs: HashSet::new(),
+            loading_more_tabs: HashSet::new(),
+            tab_next_page_tokens: HashMap::new(),
             offline,
+            poll_interval_secs,
+            focus: FocusState::new(),
+            last_sync_at: None,
             last_badge_unread: None,
             last_cursor_mode: None,
             exit_requested: None,
             needs_full_redraw: false,
             event_tx,
             event_rx,
-            last_auto_sync: Instant::now(),
         };
 
         if let Some(tid) = initial_thread {
@@ -395,13 +409,17 @@ impl App {
                 self.handle_app_event(ev);
             }
 
-            // Periodic incremental sync every 60s
-            if !self.offline
-                && self.last_auto_sync.elapsed() >= Duration::from_secs(60)
-                && self.pending_syncs == 0
-            {
-                self.last_auto_sync = Instant::now();
-                self.spawn_incremental_or_full_sync();
+            // Focus-aware adaptive background sync
+            self.focus.tick();
+            if !self.offline && self.poll_interval_secs > 0 && self.pending_syncs == 0 {
+                let focused_active = Duration::from_secs(self.poll_interval_secs);
+                let unfocused_idle =
+                    Duration::from_secs(self.poll_interval_secs.saturating_mul(5).max(300));
+                let interval = self.focus.sync_interval(focused_active, unfocused_idle);
+                if self.last_sync_at.is_none_or(|t| t.elapsed() >= interval) {
+                    self.last_sync_at = Some(Instant::now());
+                    self.spawn_incremental_or_full_sync();
+                }
             }
 
             // Poll theme file and update spinner/toast state
@@ -481,10 +499,26 @@ impl App {
             if event::poll(tick_rate)? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        self.focus.on_key_interaction();
                         self.handle_key(key);
                     }
                     Event::Paste(text) => {
+                        self.focus.on_key_interaction();
                         self.handle_paste(&text);
+                    }
+                    Event::FocusGained => {
+                        self.focus.on_focus_gained();
+                        if !self.offline
+                            && self.poll_interval_secs > 0
+                            && self.pending_syncs == 0
+                            && should_sync_on_focus_gain(self.last_sync_at, Duration::from_secs(15))
+                        {
+                            self.last_sync_at = Some(Instant::now());
+                            self.spawn_incremental_or_full_sync();
+                        }
+                    }
+                    Event::FocusLost => {
+                        self.focus.on_focus_lost();
                     }
                     _ => {}
                 }
@@ -585,6 +619,12 @@ impl App {
                     )
                 };
 
+                let active_tab_key = if self.inbox.server_search_query.is_some() {
+                    "__search__"
+                } else {
+                    active_tab_name
+                };
+                let loading_more = self.loading_more_tabs.contains(active_tab_key);
                 let mut ctx = InboxRenderContext {
                     tabs: &self.config.tabs,
                     active_tab: self.state.active_tab,
@@ -594,6 +634,7 @@ impl App {
                     layout: self.state.layout,
                     unread_only: self.state.unread_only,
                     syncing: self.pending_syncs > 0,
+                    loading_more,
                     state: &mut self.inbox,
                 };
                 if let Some(c) = render_inbox(main_area, buf, &mut ctx) {
@@ -723,12 +764,20 @@ impl App {
     fn visible_inbox_items(&self) -> Vec<InboxItem> {
         let mut items = Vec::new();
 
-        // Dismissible teaser cards at top of Primary for Updates & Forums
+        // Dismissible teaser cards at top of Primary for category tabs (deduplicated against Primary)
         if self.inbox.server_search_query.is_none()
             && self.inbox.local_filter_query.is_empty()
             && self.active_tab_name().eq_ignore_ascii_case("Primary")
         {
-            for target_tab in ["Updates", "Forums"] {
+            let primary_ids: HashSet<&str> = self
+                .cache
+                .data
+                .tab_thread_ids
+                .get("Primary")
+                .map(|ids| ids.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+
+            for target_tab in ["Updates", "Forums", "Social", "Promotions"] {
                 let teaser_id = format!("teaser:{}", target_tab.to_ascii_lowercase());
                 if self.state.is_teaser_dismissed(&teaser_id) {
                     continue;
@@ -736,18 +785,20 @@ impl App {
                 if let Some(tids) = self.cache.data.tab_thread_ids.get(target_tab) {
                     let mut unread_threads: Vec<&Thread> = tids
                         .iter()
+                        .filter(|id| !primary_ids.contains(id.as_str()))
                         .filter_map(|id| self.cache.data.threads.get(id))
                         .filter(|t| t.is_unread())
                         .collect();
                     if !unread_threads.is_empty() {
-                        unread_threads.sort_by_key(|t| std::cmp::Reverse(t.internal_date_ms()));
+                        unread_threads
+                            .sort_by_key(|t| std::cmp::Reverse(t.latest_internal_date_ms()));
                         let previews: Vec<TeaserPreview> = unread_threads
                             .iter()
                             .take(3)
                             .map(|t| TeaserPreview {
                                 sender: format_participants(t),
                                 subject: t.subject().to_string(),
-                                internal_date_ms: t.internal_date_ms(),
+                                internal_date_ms: t.latest_internal_date_ms(),
                             })
                             .collect();
                         items.push(InboxItem::Teaser {
@@ -772,7 +823,8 @@ impl App {
                 .unwrap_or_default()
         };
 
-        let needle = self.inbox.local_filter_query.to_ascii_lowercase();
+        let needle = self.inbox.local_filter_query.trim();
+        let include_quotes = self.inbox.local_filter_include_quotes;
         let mut thread_ids: Vec<String> = source_ids
             .into_iter()
             .filter(|tid| {
@@ -782,36 +834,14 @@ impl App {
                 if self.state.unread_only && !t.is_unread() {
                     return false;
                 }
-                if !needle.is_empty() {
-                    let subj = t.subject().to_ascii_lowercase();
-                    let snip = t.snippet().to_ascii_lowercase();
-                    let senders = format_participants(t).to_ascii_lowercase();
-                    if !subj.contains(&needle)
-                        && !snip.contains(&needle)
-                        && !senders.contains(&needle)
-                    {
-                        return false;
-                    }
+                if !needle.is_empty() && !thread_matches_body_query(t, needle, include_quotes) {
+                    return false;
                 }
                 true
             })
             .collect();
 
-        thread_ids.sort_by(|a, b| {
-            let ta = self
-                .cache
-                .data
-                .threads
-                .get(a)
-                .map_or(0, Thread::internal_date_ms);
-            let tb = self
-                .cache
-                .data
-                .threads
-                .get(b)
-                .map_or(0, Thread::internal_date_ms);
-            tb.cmp(&ta)
-        });
+        sort_thread_ids_by_date(&mut thread_ids, &self.cache.data.threads);
 
         for tid in thread_ids {
             items.push(InboxItem::Thread(tid));
@@ -913,8 +943,8 @@ impl App {
             self.apply_mark_read(vec![tid.clone()], true);
         }
 
-        // Refresh full thread in background if payload is missing
-        if !self.offline && thread.messages.iter().any(|m| m.payload.is_none()) {
+        // Lazy-hydrate full thread bodies if only metadata is cached
+        if !self.offline && !thread.has_full_bodies() {
             self.spawn_fetch_thread(tid);
         }
     }
@@ -1009,9 +1039,15 @@ impl App {
             return;
         }
         if self.search_modal.open {
-            if let SearchModalAction::Submit(query) = self.search_modal.handle_key(key) {
+            if let SearchModalAction::Submit(query) =
+                self.search_modal
+                    .handle_key(key, &self.state.search_history, &self.contacts)
+            {
+                self.state.push_search_history(&query);
+                self.save_state();
                 self.inbox.server_search_query = Some(query.clone());
                 self.inbox.server_search_thread_ids.clear();
+                self.tab_next_page_tokens.remove("__search__");
                 self.inbox.cursor = 0;
                 self.inbox.scroll = 0;
                 self.screen = Screen::Inbox;
@@ -1079,6 +1115,15 @@ impl App {
 
     fn handle_inbox_key(&mut self, key: KeyEvent) {
         if self.inbox.local_filter_active {
+            // Alt-q or Ctrl-t toggles searching inside quoted text
+            if (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('q'))
+                || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t'))
+            {
+                self.inbox.local_filter_include_quotes = !self.inbox.local_filter_include_quotes;
+                self.inbox.cursor = 0;
+                self.inbox.scroll = 0;
+                return;
+            }
             match self.inbox.local_filter_input.handle_key(key) {
                 ViAction::Submit => {
                     self.inbox.local_filter_query = self.inbox.local_filter_input.text();
@@ -1119,26 +1164,29 @@ impl App {
                 if len > 0 && self.inbox.cursor + 1 < len {
                     self.inbox.cursor += 1;
                 }
+                self.maybe_load_older_threads(len);
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.inbox.cursor = self.inbox.cursor.saturating_sub(1);
             }
-            KeyCode::Char('d') => {
+            KeyCode::Char('d') | KeyCode::PageDown => {
                 if len > 0 {
                     self.inbox.cursor = (self.inbox.cursor + 10).min(len - 1);
                 }
+                self.maybe_load_older_threads(len);
             }
-            KeyCode::Char('u') => {
+            KeyCode::Char('u') | KeyCode::PageUp => {
                 self.inbox.cursor = self.inbox.cursor.saturating_sub(10);
             }
-            KeyCode::Char('g') => {
+            KeyCode::Char('g') | KeyCode::Home => {
                 self.inbox.cursor = 0;
                 self.inbox.scroll = 0;
             }
-            KeyCode::Char('G') => {
+            KeyCode::Char('G') | KeyCode::End => {
                 if len > 0 {
                     self.inbox.cursor = len - 1;
                 }
+                self.maybe_load_older_threads(len);
             }
             KeyCode::Char('.') => {
                 // Jump to next unread thread
@@ -1233,6 +1281,23 @@ impl App {
             KeyCode::Char('n') => {
                 self.composer.open_new();
             }
+            KeyCode::Char('r') => {
+                if let Some(InboxItem::Thread(tid)) = items.get(self.inbox.cursor) {
+                    if let Some(t) = self.cache.data.threads.get(tid).cloned() {
+                        if !self.offline && !t.has_full_bodies() {
+                            self.spawn_fetch_thread(t.id.clone());
+                        }
+                        if let Some(latest) = t.latest_message() {
+                            self.composer.open_reply(
+                                &t.id,
+                                latest,
+                                false,
+                                self.cache.data.profile_email.as_deref(),
+                            );
+                        }
+                    }
+                }
+            }
             KeyCode::Char('x') => {
                 if let Some(InboxItem::Thread(tid)) = items.get(self.inbox.cursor) {
                     if !self.inbox.selected_threads.remove(tid) {
@@ -1284,7 +1349,7 @@ impl App {
                     self.apply_mark_read(targets, any_unread);
                 }
             }
-            KeyCode::Char('c') => {
+            KeyCode::Char('C') => {
                 let targets = self.target_inbox_thread_ids(&items);
                 if let Some(first) = targets.first() {
                     let current = self
@@ -1468,7 +1533,7 @@ impl App {
                         .jump_to_message(self.thread_view.focused_msg - 1);
                 }
             }
-            KeyCode::Char('o') => self.thread_view.toggle_focused_message(),
+            KeyCode::Char('o') | KeyCode::Enter => self.thread_view.toggle_focused_message(),
             KeyCode::Char('E') => self.thread_view.toggle_all_messages(msg_count),
             KeyCode::Char('Z') => self.thread_view.toggle_focused_quote(),
             KeyCode::Char('l') | KeyCode::Right => {
@@ -1620,7 +1685,7 @@ impl App {
                     self.apply_star(vec![t.id.clone()], !t.is_starred());
                 }
             }
-            KeyCode::Char('c') => {
+            KeyCode::Char('C') => {
                 if let Some(ref t) = thread {
                     self.label_picker.open_for_threads(
                         vec![t.id.clone()],
@@ -1720,7 +1785,15 @@ impl App {
                     let query_owned = query.map(ToOwned::to_owned);
                     let labels_owned: Vec<String> =
                         labels.into_iter().map(ToOwned::to_owned).collect();
-                    self.spawn_sync_tab(tab.name, query_owned, labels_owned, 35, false);
+                    self.spawn_sync_tab(
+                        tab.name,
+                        query_owned,
+                        labels_owned,
+                        35,
+                        None,
+                        false,
+                        false,
+                    );
                 }
             }
         }
@@ -2088,43 +2161,16 @@ impl App {
         let Some(gmail) = self.gmail.clone() else {
             return;
         };
+        self.last_sync_at = Some(Instant::now());
         let tx = self.event_tx.clone();
         self.pending_syncs += 1;
         tokio::spawn(async move {
-            match gmail.list_history(&start_history_id, None).await {
+            match gmail.list_history_all(&start_history_id).await {
                 Ok(HistorySyncResult::Expired) => {
                     let _ = tx.send(AppEvent::HistoryExpired);
                 }
                 Ok(HistorySyncResult::Updated(resp)) => {
-                    let mut changed_tids = HashSet::new();
-                    let mut deleted_tids = HashSet::new();
-                    for rec in &resp.history {
-                        for m in &rec.messages {
-                            if !m.thread_id.is_empty() {
-                                changed_tids.insert(m.thread_id.clone());
-                            }
-                        }
-                        for c in &rec.messages_added {
-                            if !c.message.thread_id.is_empty() {
-                                changed_tids.insert(c.message.thread_id.clone());
-                            }
-                        }
-                        for c in &rec.messages_deleted {
-                            if !c.message.thread_id.is_empty() {
-                                deleted_tids.insert(c.message.thread_id.clone());
-                            }
-                        }
-                        for c in &rec.labels_added {
-                            if !c.message.thread_id.is_empty() {
-                                changed_tids.insert(c.message.thread_id.clone());
-                            }
-                        }
-                        for c in &rec.labels_removed {
-                            if !c.message.thread_id.is_empty() {
-                                changed_tids.insert(c.message.thread_id.clone());
-                            }
-                        }
-                    }
+                    let (changed_tids, deleted_tids) = resp.collect_thread_changes();
                     let mut updated_threads = Vec::new();
                     let mut still_deleted = Vec::new();
                     for tid in &changed_tids {
@@ -2133,7 +2179,7 @@ impl App {
                         }
                     }
                     for tid in deleted_tids {
-                        if !changed_tids.contains(&tid) {
+                        if !changed_tids.iter().any(|c| c == &tid) {
                             match gmail.get_thread(&tid, ThreadFormat::Full).await {
                                 Ok(t) => updated_threads.push(t),
                                 Err(_) => still_deleted.push(tid),
@@ -2155,19 +2201,40 @@ impl App {
     }
 
     fn spawn_full_sync(&mut self) {
-        // Sync ONLY the active tab with full results (35) to avoid multi-tab burst quota spikes.
+        self.last_sync_at = Some(Instant::now());
+        // Refresh profile (keeps history_id current on manual `R` sync)
+        if let Some(gmail) = self.gmail.clone() {
+            let tx = self.event_tx.clone();
+            self.pending_syncs += 1;
+            tokio::spawn(async move {
+                if let Ok(profile) = gmail.get_profile().await {
+                    let _ = tx.send(AppEvent::ProfileLoaded(profile));
+                }
+                let _ = tx.send(AppEvent::SyncTaskDone);
+            });
+        }
+
+        // Force-refresh the active tab (page 1, Full hydration)
         let mut active_name = String::new();
         if let Some(active) = self.config.tabs.get(self.state.active_tab).cloned() {
             active_name = active.name.clone();
             let (query, labels) = active.api_filter();
             let query_owned = query.map(ToOwned::to_owned);
             let labels_owned: Vec<String> = labels.into_iter().map(ToOwned::to_owned).collect();
-            self.spawn_sync_tab(active.name, query_owned, labels_owned, 35, false);
+            self.spawn_sync_tab(
+                active.name,
+                query_owned,
+                labels_owned,
+                35,
+                None,
+                false,
+                false,
+            );
         }
 
-        // Lightly populate Updates/Forums teaser counts (max_results = 10) only if not dismissed and not already cached.
+        // Refresh un-dismissed category teaser tabs even if already in cache (unchanged threads skipped)
         if active_name.eq_ignore_ascii_case("Primary") {
-            for name in ["Updates", "Forums"] {
+            for name in ["Updates", "Forums", "Social", "Promotions"] {
                 let teaser_id = format!("teaser:{}", name.to_ascii_lowercase());
                 if self.state.is_teaser_dismissed(&teaser_id) {
                     continue;
@@ -2179,42 +2246,109 @@ impl App {
                     .find(|t| t.name.eq_ignore_ascii_case(name))
                     .cloned()
                 {
-                    if !self.cache.data.tab_thread_ids.contains_key(&tab.name) {
-                        let (query, labels) = tab.api_filter();
-                        let query_owned = query.map(ToOwned::to_owned);
-                        let labels_owned: Vec<String> =
-                            labels.into_iter().map(ToOwned::to_owned).collect();
-                        self.spawn_sync_tab(tab.name, query_owned, labels_owned, 10, false);
-                    }
+                    let (query, labels) = tab.api_filter();
+                    let query_owned = query.map(ToOwned::to_owned);
+                    let labels_owned: Vec<String> =
+                        labels.into_iter().map(ToOwned::to_owned).collect();
+                    self.spawn_sync_tab(
+                        tab.name,
+                        query_owned,
+                        labels_owned,
+                        10,
+                        None,
+                        false,
+                        false,
+                    );
                 }
             }
         }
     }
 
+    fn maybe_load_older_threads(&mut self, visible_len: usize) {
+        if self.offline || visible_len == 0 {
+            return;
+        }
+        if self.inbox.cursor + 5 >= visible_len {
+            self.spawn_load_older_threads();
+        }
+    }
+
+    fn spawn_load_older_threads(&mut self) {
+        if self.offline {
+            return;
+        }
+        let (tab_name, query, label_ids, is_search) =
+            if let Some(ref sq) = self.inbox.server_search_query {
+                ("__search__".to_string(), Some(sq.clone()), Vec::new(), true)
+            } else if let Some(tab) = self.config.tabs.get(self.state.active_tab).cloned() {
+                let (q, labels) = tab.api_filter();
+                let q_owned = q.map(ToOwned::to_owned);
+                let labels_owned: Vec<String> = labels.into_iter().map(ToOwned::to_owned).collect();
+                (tab.name, q_owned, labels_owned, false)
+            } else {
+                return;
+            };
+
+        let Some(Some(page_token)) = self.tab_next_page_tokens.get(&tab_name).cloned() else {
+            return;
+        };
+        if self.loading_more_tabs.contains(&tab_name) || self.syncing_tabs.contains(&tab_name) {
+            return;
+        }
+        self.spawn_sync_tab(
+            tab_name,
+            query,
+            label_ids,
+            35,
+            Some(page_token),
+            true,
+            is_search,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn spawn_sync_tab(
         &mut self,
         tab_name: String,
         query: Option<String>,
         label_ids: Vec<String>,
         max_results: u32,
+        page_token: Option<String>,
+        append: bool,
         is_search: bool,
     ) {
         let Some(gmail) = self.gmail.clone() else {
             return;
         };
         // Deduplicate in-flight syncs for the same tab
-        if !is_search && !self.syncing_tabs.insert(tab_name.clone()) {
+        if append {
+            if !self.loading_more_tabs.insert(tab_name.clone()) {
+                return;
+            }
+        } else if !is_search && !self.syncing_tabs.insert(tab_name.clone()) {
             return;
         }
 
-        // Snapshot cached thread history IDs so unchanged threads skip `threads.get(Full)`
+        // Page 1 fetches Full bodies eagerly; paginated older pages fetch Metadata first and
+        // lazy-hydrate Full bodies on open.
+        let format = if append {
+            ThreadFormat::Metadata
+        } else {
+            ThreadFormat::Full
+        };
+
+        // Snapshot cached thread history IDs so unchanged threads skip `threads.get`
         let known_history: HashMap<String, Option<String>> = self
             .cache
             .data
             .threads
             .iter()
             .filter(|(_, t)| {
-                !t.messages.is_empty() && t.messages.iter().all(|m| m.payload.is_some())
+                if append {
+                    !t.messages.is_empty()
+                } else {
+                    t.has_full_bodies()
+                }
             })
             .map(|(id, t)| (id.clone(), t.history_id.clone()))
             .collect();
@@ -2224,15 +2358,20 @@ impl App {
         tokio::spawn(async move {
             let label_refs: Vec<&str> = label_ids.iter().map(String::as_str).collect();
             match gmail
-                .list_threads_with_labels(query.as_deref(), &label_refs, max_results, None)
+                .list_threads_with_labels(
+                    query.as_deref(),
+                    &label_refs,
+                    max_results,
+                    page_token.as_deref(),
+                )
                 .await
             {
                 Ok(list) => {
                     let thread_ids: Vec<String> =
                         list.threads.iter().map(|s| s.id.clone()).collect();
+                    let next_page_token = list.next_page_token;
                     let mut handles = Vec::new();
                     for stub in list.threads {
-                        // Skip re-fetching threads already cached with identical history_id
                         if stub.history_id.is_some()
                             && known_history.get(&stub.id) == Some(&stub.history_id)
                         {
@@ -2240,7 +2379,7 @@ impl App {
                         }
                         let client = gmail.clone();
                         handles.push(tokio::spawn(async move {
-                            client.get_thread(&stub.id, ThreadFormat::Full).await.ok()
+                            client.get_thread(&stub.id, format).await.ok()
                         }));
                     }
                     let mut threads = Vec::new();
@@ -2253,6 +2392,8 @@ impl App {
                         tab_name,
                         thread_ids,
                         threads,
+                        next_page_token,
+                        append,
                         is_search,
                     });
                 }
@@ -2268,7 +2409,15 @@ impl App {
     }
 
     fn spawn_search_threads(&mut self, query: String) {
-        self.spawn_sync_tab("__search__".to_string(), Some(query), Vec::new(), 35, true);
+        self.spawn_sync_tab(
+            "__search__".to_string(),
+            Some(query),
+            Vec::new(),
+            35,
+            None,
+            false,
+            true,
+        );
     }
 
     fn spawn_fetch_thread(&mut self, thread_id: String) {
@@ -2532,6 +2681,8 @@ impl App {
                 tab_name,
                 thread_ids,
                 threads,
+                next_page_token,
+                append,
                 is_search,
             } => {
                 self.contacts.ingest_threads(&threads);
@@ -2541,17 +2692,39 @@ impl App {
                     }
                     self.cache.data.threads.insert(t.id.clone(), t);
                 }
+                self.syncing_tabs.remove(&tab_name);
+                self.loading_more_tabs.remove(&tab_name);
+                self.tab_next_page_tokens
+                    .insert(tab_name.clone(), next_page_token);
                 if is_search {
-                    self.inbox.server_search_thread_ids = thread_ids;
+                    if append {
+                        for id in thread_ids {
+                            if !self.inbox.server_search_thread_ids.contains(&id) {
+                                self.inbox.server_search_thread_ids.push(id);
+                            }
+                        }
+                    } else {
+                        self.inbox.server_search_thread_ids = thread_ids;
+                    }
+                } else if append {
+                    let entry = self.cache.data.tab_thread_ids.entry(tab_name).or_default();
+                    for id in thread_ids {
+                        if !entry.contains(&id) {
+                            entry.push(id);
+                        }
+                    }
+                    sort_thread_ids_by_date(entry, &self.cache.data.threads);
                 } else {
-                    self.syncing_tabs.remove(&tab_name);
-                    self.cache.data.tab_thread_ids.insert(tab_name, thread_ids);
+                    let mut sorted = thread_ids;
+                    sort_thread_ids_by_date(&mut sorted, &self.cache.data.threads);
+                    self.cache.data.tab_thread_ids.insert(tab_name, sorted);
                 }
                 self.publish_badges(false);
                 self.save_cache();
             }
             AppEvent::TabSyncFailed { tab_name, message } => {
                 self.syncing_tabs.remove(&tab_name);
+                self.loading_more_tabs.remove(&tab_name);
                 self.footer.toast = Some(Toast::error(message));
             }
             AppEvent::ThreadLoaded(thread) => {
@@ -2568,6 +2741,7 @@ impl App {
                     self.ensure_current_thread_parsed();
                 }
                 self.publish_badges(false);
+                self.save_cache();
             }
             AppEvent::HistorySynced {
                 updated_threads,
@@ -2577,6 +2751,7 @@ impl App {
                 if let Some(hid) = new_history_id {
                     self.cache.data.history_id = Some(hid);
                 }
+                let had_changes = !updated_threads.is_empty() || !deleted_thread_ids.is_empty();
                 if !deleted_thread_ids.is_empty() {
                     for tid in &deleted_thread_ids {
                         self.cache.data.threads.remove(tid);
@@ -2595,12 +2770,15 @@ impl App {
                         let t_labels = t.all_label_ids();
                         let is_trashed_or_spam =
                             t_labels.iter().any(|l| l == "TRASH" || l == "SPAM");
-                        // Update tab_thread_ids in-place without triggering a full re-sync burst
                         for tab in &self.config.tabs {
-                            let (_, req_labels) = tab.api_filter();
-                            if req_labels.is_empty() {
+                            let Some(ref req_label) = tab.label_id else {
                                 continue;
-                            }
+                            };
+                            let req_labels: Vec<&str> = if req_label.starts_with("CATEGORY_") {
+                                vec!["INBOX", req_label.as_str()]
+                            } else {
+                                vec![req_label.as_str()]
+                            };
                             if let Some(list) = self.cache.data.tab_thread_ids.get_mut(&tab.name) {
                                 let matches = !is_trashed_or_spam
                                     && req_labels
@@ -2617,7 +2795,31 @@ impl App {
                         }
                         self.cache.data.threads.insert(tid, t);
                     }
+                    for list in self.cache.data.tab_thread_ids.values_mut() {
+                        sort_thread_ids_by_date(list, &self.cache.data.threads);
+                    }
                     self.save_cache();
+                }
+                // Refresh active query-based tab (e.g. Primary `in:inbox category:primary`) so
+                // Gmail's server-side category classification stays exact.
+                if had_changes {
+                    if let Some(active) = self.config.tabs.get(self.state.active_tab).cloned() {
+                        let (query, labels) = active.api_filter();
+                        let query_owned = query.map(ToOwned::to_owned);
+                        let labels_owned: Vec<String> =
+                            labels.into_iter().map(ToOwned::to_owned).collect();
+                        if query_owned.is_some() {
+                            self.spawn_sync_tab(
+                                active.name,
+                                query_owned,
+                                labels_owned,
+                                35,
+                                None,
+                                false,
+                                false,
+                            );
+                        }
+                    }
                 }
                 self.publish_badges(false);
             }
@@ -2912,5 +3114,153 @@ mod tests {
         let three = format_window_title(3);
         assert_eq!(three, "gmail-dash·3");
         assert!(re.is_match(&three));
+    }
+
+    fn make_offline_test_app() -> App {
+        let base = std::env::temp_dir().join(format!(
+            "gmail_dash_app_test_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let paths = AppPaths::from_roots(
+            base.join("cfg"),
+            base.join("data"),
+            base.join("cache"),
+            None,
+        );
+        App::new(
+            Config::default(),
+            paths.config_file.clone(),
+            paths,
+            None,
+            true,
+            60,
+        )
+        .expect("offline test app")
+    }
+
+    #[test]
+    fn pagination_append_updates_tokens_and_deduplicates_threads() {
+        let mut app = make_offline_test_app();
+        app.loading_more_tabs.insert("Primary".to_string());
+
+        let t1 = Thread {
+            id: "t1".to_string(),
+            history_id: Some("10".to_string()),
+            messages: vec![Message {
+                id: "m1".to_string(),
+                thread_id: "t1".to_string(),
+                label_ids: vec!["INBOX".to_string()],
+                snippet: "first".to_string(),
+                history_id: None,
+                internal_date: Some("2000".to_string()),
+                payload: None,
+                size_estimate: None,
+            }],
+        };
+        let t2 = Thread {
+            id: "t2".to_string(),
+            history_id: Some("11".to_string()),
+            messages: vec![Message {
+                id: "m2".to_string(),
+                thread_id: "t2".to_string(),
+                label_ids: vec!["INBOX".to_string()],
+                snippet: "older".to_string(),
+                history_id: None,
+                internal_date: Some("1000".to_string()),
+                payload: None,
+                size_estimate: None,
+            }],
+        };
+
+        app.handle_app_event(AppEvent::TabThreadsLoaded {
+            tab_name: "Primary".to_string(),
+            thread_ids: vec!["t1".to_string()],
+            threads: vec![t1],
+            next_page_token: Some("page-2".to_string()),
+            append: false,
+            is_search: false,
+        });
+        assert_eq!(
+            app.tab_next_page_tokens.get("Primary"),
+            Some(&Some("page-2".to_string()))
+        );
+
+        app.loading_more_tabs.insert("Primary".to_string());
+        app.handle_app_event(AppEvent::TabThreadsLoaded {
+            tab_name: "Primary".to_string(),
+            thread_ids: vec!["t1".to_string(), "t2".to_string()],
+            threads: vec![t2],
+            next_page_token: None,
+            append: true,
+            is_search: false,
+        });
+        assert!(!app.loading_more_tabs.contains("Primary"));
+        assert_eq!(app.tab_next_page_tokens.get("Primary"), Some(&None));
+        assert_eq!(
+            app.cache.data.tab_thread_ids.get("Primary"),
+            Some(&vec!["t1".to_string(), "t2".to_string()])
+        );
+    }
+
+    #[test]
+    fn thread_shift_n_jumps_prev_find_match_or_triggers_rsvp_decline() {
+        let mut app = make_offline_test_app();
+        app.screen = Screen::ThreadDetail;
+        app.thread_view.thread_id = "t1".to_string();
+        app.thread_view.find_query = "hello".to_string();
+        app.thread_view.find_match_lines = vec![5, 12, 20];
+        app.thread_view.find_match_idx = 2;
+
+        // With active find matches, `N` jumps to previous find match
+        app.handle_thread_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT));
+        assert_eq!(app.thread_view.find_match_idx, 1);
+        assert_eq!(app.thread_view.scroll, 12);
+
+        // Without active find, `N` triggers Calendar RSVP Decline (showing disabled toast)
+        app.thread_view.find_query.clear();
+        app.thread_view.find_match_lines.clear();
+        let msg = Message {
+            id: "m_ics".to_string(),
+            thread_id: "t1".to_string(),
+            label_ids: vec!["INBOX".to_string()],
+            snippet: "invite".to_string(),
+            history_id: None,
+            internal_date: None,
+            payload: None,
+            size_estimate: None,
+        };
+        app.cache.data.threads.insert(
+            "t1".to_string(),
+            Thread {
+                id: "t1".to_string(),
+                history_id: None,
+                messages: vec![msg],
+            },
+        );
+        app.parsed_cache.insert(
+            "m_ics".to_string(),
+            ParsedMsgCache {
+                parsed: Default::default(),
+                ics: Some(crate::ics::IcsEvent {
+                    uid: "ev-1".to_string(),
+                    summary: "Standup".to_string(),
+                    ..Default::default()
+                }),
+                docs: None,
+                attachments: Vec::new(),
+                plain_text: String::new(),
+            },
+        );
+        app.thread_view.focused_msg = 0;
+
+        app.handle_thread_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT));
+        let toast_msg = app
+            .footer
+            .toast
+            .as_ref()
+            .map(|t| t.message.as_str())
+            .unwrap_or("");
+        assert!(toast_msg.contains("Calendar RSVP disabled"));
     }
 }

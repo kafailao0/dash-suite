@@ -5,6 +5,7 @@ use rand::Rng;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -135,9 +136,30 @@ impl Thread {
     }
 
     pub fn internal_date_ms(&self) -> i64 {
-        self.latest_message()
-            .and_then(|m| m.internal_date_ms())
+        self.latest_internal_date_ms()
+    }
+
+    /// Return the newest `internalDate` (epoch milliseconds) across all messages in the thread.
+    pub fn latest_internal_date_ms(&self) -> i64 {
+        self.messages
+            .iter()
+            .filter_map(Message::internal_date_ms)
+            .max()
             .unwrap_or(0)
+    }
+
+    /// Returns `true` when at least one message in the thread has full MIME body/parts loaded
+    /// (distinguishing `ThreadFormat::Full` from `ThreadFormat::Metadata` for lazy hydration).
+    pub fn has_full_bodies(&self) -> bool {
+        self.messages.iter().any(|msg| {
+            msg.payload.as_ref().is_some_and(|p| {
+                !p.parts.is_empty()
+                    || p.body
+                        .as_ref()
+                        .and_then(|b| b.data.as_deref())
+                        .is_some_and(|d| !d.is_empty())
+            })
+        })
     }
 
     pub fn all_label_ids(&self) -> Vec<String> {
@@ -324,7 +346,19 @@ fn collect_parts(part: &MessagePart, out: &mut ExtractedBodies) {
         }
     } else if mime == "text/plain" && filename.is_none() {
         if let Some(bytes) = decoded_bytes {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let raw_text = String::from_utf8_lossy(&bytes).into_owned();
+            let content_type = part
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case("Content-Type"))
+                .map(|h| h.value.as_str())
+                .unwrap_or("");
+            let (is_flowed, delsp) = parse_flowed_params(content_type);
+            let text = if is_flowed {
+                crate::parse::unflow_rfc3676(&raw_text, delsp)
+            } else {
+                raw_text
+            };
             match &mut out.plain {
                 Some(existing) => {
                     existing.push('\n');
@@ -513,6 +547,38 @@ pub fn decode_gmail_base64(input: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
+/// Sort thread IDs descending by newest message `internalDate`, breaking ties deterministically.
+pub fn sort_thread_ids_by_date(ids: &mut [String], threads: &HashMap<String, Thread>) {
+    ids.sort_by(|a, b| {
+        let da = threads
+            .get(a)
+            .map(Thread::latest_internal_date_ms)
+            .unwrap_or(0);
+        let db = threads
+            .get(b)
+            .map(Thread::latest_internal_date_ms)
+            .unwrap_or(0);
+        db.cmp(&da).then_with(|| b.cmp(a))
+    });
+}
+
+fn parse_flowed_params(content_type: &str) -> (bool, bool) {
+    let mut is_flowed = false;
+    let mut delsp = false;
+    for part in content_type.split(';').skip(1) {
+        if let Some((k, v)) = part.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().trim_matches('"').to_ascii_lowercase();
+            if key == "format" && val == "flowed" {
+                is_flowed = true;
+            } else if key == "delsp" && val == "yes" {
+                delsp = true;
+            }
+        }
+    }
+    (is_flowed, delsp)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryListResponse {
@@ -522,6 +588,53 @@ pub struct HistoryListResponse {
     pub next_page_token: Option<String>,
     #[serde(default)]
     pub history_id: Option<String>,
+}
+
+impl HistoryListResponse {
+    /// Extract deduplicated `(changed_thread_ids, deleted_thread_ids)` from all history records.
+    pub fn collect_thread_changes(&self) -> (Vec<String>, Vec<String>) {
+        let mut changed_seen = HashSet::new();
+        let mut deleted_seen = HashSet::new();
+        let mut changed = Vec::new();
+        let mut deleted = Vec::new();
+
+        for rec in &self.history {
+            for m in &rec.messages {
+                if !m.thread_id.is_empty() && changed_seen.insert(m.thread_id.clone()) {
+                    changed.push(m.thread_id.clone());
+                }
+            }
+            for added in &rec.messages_added {
+                if !added.message.thread_id.is_empty()
+                    && changed_seen.insert(added.message.thread_id.clone())
+                {
+                    changed.push(added.message.thread_id.clone());
+                }
+            }
+            for la in &rec.labels_added {
+                if !la.message.thread_id.is_empty()
+                    && changed_seen.insert(la.message.thread_id.clone())
+                {
+                    changed.push(la.message.thread_id.clone());
+                }
+            }
+            for lr in &rec.labels_removed {
+                if !lr.message.thread_id.is_empty()
+                    && changed_seen.insert(lr.message.thread_id.clone())
+                {
+                    changed.push(lr.message.thread_id.clone());
+                }
+            }
+            for del in &rec.messages_deleted {
+                if !del.message.thread_id.is_empty()
+                    && deleted_seen.insert(del.message.thread_id.clone())
+                {
+                    deleted.push(del.message.thread_id.clone());
+                }
+            }
+        }
+        (changed, deleted)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -807,6 +920,39 @@ impl GmailClient {
         Ok(HistorySyncResult::Updated(parsed))
     }
 
+    /// Paginated incremental sync via `history.list`, following `nextPageToken` across all pages
+    /// until exhausted and returning merged history records + final `history_id` (or `Expired` on 404).
+    pub async fn list_history_all(&self, start_history_id: &str) -> Result<HistorySyncResult> {
+        let mut all_history = Vec::new();
+        let mut final_history_id: Option<String> = None;
+        let mut page_token: Option<String> = None;
+
+        for _ in 0..50 {
+            match self
+                .list_history(start_history_id, page_token.as_deref())
+                .await?
+            {
+                HistorySyncResult::Expired => return Ok(HistorySyncResult::Expired),
+                HistorySyncResult::Updated(resp) => {
+                    all_history.extend(resp.history);
+                    if resp.history_id.is_some() {
+                        final_history_id = resp.history_id;
+                    }
+                    page_token = resp.next_page_token;
+                    if page_token.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(HistorySyncResult::Updated(HistoryListResponse {
+            history: all_history,
+            next_page_token: None,
+            history_id: final_history_id,
+        }))
+    }
+
     pub async fn modify_thread_labels(
         &self,
         thread_id: &str,
@@ -1015,5 +1161,110 @@ mod tests {
         }))
         .expect("deserialize message");
         assert_eq!(msg.snippet, "Alice's update — ready now");
+    }
+
+    #[test]
+    fn sort_thread_ids_by_date_orders_descending_with_deterministic_tiebreak() {
+        let make_thread = |id: &str, ts: &str| Thread {
+            id: id.to_string(),
+            history_id: None,
+            messages: vec![Message {
+                id: format!("m-{id}"),
+                thread_id: id.to_string(),
+                label_ids: Vec::new(),
+                snippet: String::new(),
+                history_id: None,
+                internal_date: Some(ts.to_string()),
+                payload: None,
+                size_estimate: None,
+            }],
+        };
+
+        let mut threads = HashMap::new();
+        threads.insert("t1".to_string(), make_thread("t1", "1000"));
+        threads.insert("t2".to_string(), make_thread("t2", "3000"));
+        threads.insert("t3".to_string(), make_thread("t3", "2000"));
+        threads.insert("t4".to_string(), make_thread("t4", "2000"));
+
+        let mut ids = vec![
+            "t1".to_string(),
+            "t3".to_string(),
+            "t2".to_string(),
+            "t4".to_string(),
+        ];
+        sort_thread_ids_by_date(&mut ids, &threads);
+        assert_eq!(ids, vec!["t2", "t4", "t3", "t1"]);
+    }
+
+    #[test]
+    fn extract_bodies_unflows_rfc3676_text_plain_and_detects_full_bodies() {
+        let flowed_raw = "Hello \r\nworld \r\nfrom flowed.\r\n-- \r\nSig\r\n";
+        let encoded = URL_SAFE_NO_PAD.encode(flowed_raw.as_bytes());
+        let msg = Message {
+            id: "m1".to_string(),
+            thread_id: "t1".to_string(),
+            label_ids: Vec::new(),
+            snippet: String::new(),
+            history_id: None,
+            internal_date: Some("1000".to_string()),
+            payload: Some(MessagePart {
+                part_id: Some("0".to_string()),
+                mime_type: Some("text/plain".to_string()),
+                filename: None,
+                headers: vec![Header {
+                    name: "Content-Type".to_string(),
+                    value: "text/plain; charset=\"UTF-8\"; format=flowed; delsp=no".to_string(),
+                }],
+                body: Some(MessagePartBody {
+                    attachment_id: None,
+                    size: flowed_raw.len() as u64,
+                    data: Some(encoded),
+                }),
+                parts: Vec::new(),
+            }),
+            size_estimate: None,
+        };
+        let bodies = msg.extract_bodies();
+        assert_eq!(
+            bodies.plain.as_deref(),
+            Some("Hello world from flowed.\n-- \nSig")
+        );
+
+        let full_thread = Thread {
+            id: "t1".to_string(),
+            history_id: None,
+            messages: vec![msg],
+        };
+        assert!(full_thread.has_full_bodies());
+
+        let meta_thread = Thread {
+            id: "t2".to_string(),
+            history_id: None,
+            messages: vec![Message {
+                id: "m2".to_string(),
+                thread_id: "t2".to_string(),
+                label_ids: Vec::new(),
+                snippet: "preview".to_string(),
+                history_id: None,
+                internal_date: Some("1000".to_string()),
+                payload: Some(MessagePart {
+                    part_id: None,
+                    mime_type: Some("multipart/alternative".to_string()),
+                    filename: None,
+                    headers: vec![Header {
+                        name: "Subject".to_string(),
+                        value: "Hello".to_string(),
+                    }],
+                    body: Some(MessagePartBody {
+                        attachment_id: None,
+                        size: 0,
+                        data: None,
+                    }),
+                    parts: Vec::new(),
+                }),
+                size_estimate: None,
+            }],
+        };
+        assert!(!meta_thread.has_full_bodies());
     }
 }

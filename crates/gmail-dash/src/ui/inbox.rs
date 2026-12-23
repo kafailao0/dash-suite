@@ -49,6 +49,7 @@ pub struct InboxViewState {
     pub local_filter_active: bool,
     pub local_filter_input: ViInput,
     pub local_filter_query: String,
+    pub local_filter_include_quotes: bool,
     pub server_search_query: Option<String>,
     pub server_search_thread_ids: Vec<String>,
 }
@@ -61,8 +62,9 @@ impl Default for InboxViewState {
             selected_threads: HashSet::new(),
             local_filter_active: false,
             local_filter_input: ViInput::single_line()
-                .with_placeholder("Filter sender, subject, snippet..."),
+                .with_placeholder("Filter sender, subject, body... (Alt-q toggle quotes)"),
             local_filter_query: String::new(),
+            local_filter_include_quotes: false,
             server_search_query: None,
             server_search_thread_ids: Vec::new(),
         }
@@ -78,6 +80,7 @@ pub struct InboxRenderContext<'a> {
     pub layout: LayoutMode,
     pub unread_only: bool,
     pub syncing: bool,
+    pub loading_more: bool,
     pub state: &'a mut InboxViewState,
 }
 
@@ -105,10 +108,11 @@ pub fn inbox_footer_hints(
         ),
         KeyHint::new("D", "Dismiss", is_teaser),
         KeyHint::enabled("n", "Compose"),
+        KeyHint::new("r", "Reply", is_thread),
         KeyHint::new("A", "Archive", is_thread || selected_count > 0),
         KeyHint::new("*", "Star", is_thread || selected_count > 0),
         KeyHint::new("m", "Read/Unread", is_thread || selected_count > 0),
-        KeyHint::new("c", "Labels", is_thread || selected_count > 0),
+        KeyHint::new("C", "Labels", is_thread || selected_count > 0),
         KeyHint::new("#", "Trash", is_thread || selected_count > 0),
         KeyHint::new("U", "Undo", can_undo),
         KeyHint::enabled("v", layout.label()),
@@ -151,13 +155,27 @@ pub fn render_inbox(
             &Line::from(Span::styled(prompt, theme::key_hint_style())),
             prompt.len() as u16,
         );
+        let qbadge = if ctx.state.local_filter_include_quotes {
+            " [+quotes] "
+        } else {
+            " [no-quotes] "
+        };
+        let qb_w = qbadge.len() as u16;
         let input_area = Rect::new(
             bar.x + prompt.len() as u16,
             bar.y,
-            bar.width.saturating_sub(prompt.len() as u16),
+            bar.width.saturating_sub(prompt.len() as u16 + qb_w),
             1,
         );
         cursor_pos = ctx.state.local_filter_input.render(input_area, buf, true);
+        if qb_w < bar.width {
+            buf.set_line(
+                bar.x + bar.width - qb_w,
+                bar.y,
+                &Line::from(Span::styled(qbadge, theme::muted_style())),
+                qb_w,
+            );
+        }
     }
 
     render_list(chunks[2], buf, ctx);
@@ -397,9 +415,64 @@ fn render_list(area: Rect, buf: &mut Buffer, ctx: &mut InboxRenderContext<'_>) {
                         render_thread_card(row_rect, buf, thread, focused, selected, now);
                     }
                 }
+                if !ctx.state.local_filter_query.trim().is_empty() {
+                    highlight_query_in_rect(buf, row_rect, ctx.state.local_filter_query.trim());
+                }
             }
         }
         y = y.saturating_add(rh);
+    }
+
+    if ctx.loading_more && y < area.y + area.height {
+        buf.set_line(
+            area.x + 2,
+            y,
+            &Line::from(Span::styled(
+                "Loading older threads...",
+                theme::info_style().add_modifier(Modifier::ITALIC),
+            )),
+            area.width.saturating_sub(4),
+        );
+    }
+}
+
+fn highlight_query_in_rect(buf: &mut Buffer, rect: Rect, query: &str) {
+    let needle = query.to_ascii_lowercase();
+    if needle.is_empty() {
+        return;
+    }
+    let needle_chars: Vec<char> = needle.chars().collect();
+    let nlen = needle_chars.len();
+
+    for y in rect.y..rect.y + rect.height {
+        let mut row_cells: Vec<(u16, char)> = Vec::new();
+        for x in rect.x..rect.x + rect.width {
+            let sym = buf[(x, y)].symbol();
+            if let Some(ch) = sym.chars().next() {
+                row_cells.push((x, ch.to_ascii_lowercase()));
+            }
+        }
+        if row_cells.len() < nlen {
+            continue;
+        }
+        let mut i = 0;
+        while i + nlen <= row_cells.len() {
+            if row_cells[i..i + nlen]
+                .iter()
+                .zip(needle_chars.iter())
+                .all(|((_, a), b)| a == b)
+            {
+                for &(cx, _) in &row_cells[i..i + nlen] {
+                    let cell = &mut buf[(cx, y)];
+                    cell.set_bg(theme::TINT_HIGHLIGHT_BG);
+                    cell.set_fg(theme::MOCHA_YELLOW);
+                    cell.modifier.insert(Modifier::BOLD);
+                }
+                i += nlen;
+            } else {
+                i += 1;
+            }
+        }
     }
 }
 

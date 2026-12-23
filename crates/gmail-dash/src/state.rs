@@ -46,6 +46,8 @@ pub struct AppState {
     pub reading_width: u16,
     #[serde(default)]
     pub active_tab: usize,
+    #[serde(default)]
+    pub search_history: Vec<String>,
 }
 
 fn default_reading_width() -> u16 {
@@ -60,6 +62,7 @@ impl Default for AppState {
             unread_only: false,
             reading_width: default_reading_width(),
             active_tab: 0,
+            search_history: Vec::new(),
         }
     }
 }
@@ -101,6 +104,18 @@ impl AppState {
             self.dismissed_teasers.push(id);
         }
     }
+
+    /// Record a server search query in persistent history (trimmed, deduplicated, most-recent
+    /// first, capped at 50 entries).
+    pub fn push_search_history(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.search_history.retain(|q| q != trimmed);
+        self.search_history.insert(0, trimmed.to_string());
+        self.search_history.truncate(50);
+    }
 }
 
 #[cfg(test)]
@@ -119,5 +134,27 @@ mod tests {
         state.dismiss_teaser("calendar");
         assert!(state.is_teaser_dismissed("calendar"));
         assert_eq!(state.dismissed_teasers.len(), 1);
+    }
+
+    #[test]
+    fn search_history_deduplicates_trims_and_caps_at_50() {
+        let mut state = AppState::default();
+        state.push_search_history("   ");
+        assert!(state.search_history.is_empty());
+
+        state.push_search_history("  from:alice  ");
+        state.push_search_history("has:attachment");
+        state.push_search_history("from:alice");
+        assert_eq!(
+            state.search_history,
+            vec!["from:alice".to_string(), "has:attachment".to_string()]
+        );
+
+        for i in 0..60 {
+            state.push_search_history(&format!("query-{i}"));
+        }
+        assert_eq!(state.search_history.len(), 50);
+        assert_eq!(state.search_history[0], "query-59");
+        assert_eq!(state.search_history[49], "query-10");
     }
 }
