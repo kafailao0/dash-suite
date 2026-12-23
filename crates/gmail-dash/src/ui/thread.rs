@@ -1,0 +1,1260 @@
+//! Screen 2 — Full-Width Thread Detail with collapsible messages, rich blocks,
+//! box-drawn pannable tables, OSC 8 hyperlinks, Calendar/Docs/Draft/Attachment cards.
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::Local;
+use dash_ui::footer::KeyHint;
+use dash_ui::modals::LinkItem;
+use dash_ui::terminal::HyperlinkRegistry;
+use dash_ui::theme;
+use dash_ui::vi_input::ViInput;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::docs_card::{parse_docs_card, DocsCommentCard};
+use crate::gmail::{AttachmentMeta, Label, Message, Thread};
+use crate::ics::{parse_ics_event, IcsEvent, PartStat};
+use crate::parse::{parse_message_body, ContentBlock, DataTable, ParsedMessage, StyledSpan};
+use crate::ui::{format_bytes, format_smart_timestamp, friendly_label_name, truncate_width};
+
+/// Cached parsed representation of a single Gmail message.
+#[derive(Debug, Clone)]
+pub struct ParsedMsgCache {
+    pub parsed: ParsedMessage,
+    pub ics: Option<IcsEvent>,
+    pub docs: Option<DocsCommentCard>,
+    pub attachments: Vec<AttachmentMeta>,
+    pub plain_text: String,
+}
+
+impl ParsedMsgCache {
+    pub fn from_message(msg: &Message) -> Self {
+        let bodies = msg.extract_bodies();
+        let parsed = parse_message_body(bodies.html.as_deref(), bodies.plain.as_deref());
+        let ics = bodies.calendar_ics.as_deref().and_then(parse_ics_event);
+        let docs = parse_docs_card(
+            msg.from(),
+            msg.subject(),
+            bodies.html.as_deref(),
+            bodies.plain.as_deref(),
+        );
+        let plain_text = bodies.plain.unwrap_or_else(|| msg.snippet.clone());
+        Self {
+            parsed,
+            ics,
+            docs,
+            attachments: bodies.attachments,
+            plain_text,
+        }
+    }
+}
+
+/// Interactive state for Screen 2 (Thread Detail).
+#[derive(Debug, Clone, Default)]
+pub struct ThreadViewState {
+    pub thread_id: String,
+    pub scroll: usize,
+    pub total_lines: usize,
+    pub viewport_height: usize,
+    pub focused_msg: usize,
+    pub expanded_msgs: HashSet<usize>,
+    pub expanded_quotes: HashSet<usize>,
+    pub table_pan: usize,
+    pub has_wide_table: bool,
+    pub msg_line_offsets: Vec<usize>,
+    pub find_active: bool,
+    pub find_input: ViInput,
+    pub find_query: String,
+    pub find_match_lines: Vec<usize>,
+    pub find_match_idx: usize,
+}
+
+impl ThreadViewState {
+    pub fn open_thread(&mut self, thread: &Thread) {
+        self.thread_id = thread.id.clone();
+        self.scroll = 0;
+        self.total_lines = 0;
+        self.table_pan = 0;
+        self.has_wide_table = false;
+        self.expanded_msgs.clear();
+        self.expanded_quotes.clear();
+        self.msg_line_offsets.clear();
+        self.find_active = false;
+        self.find_input = ViInput::single_line().with_placeholder("Find in thread...");
+        self.find_query.clear();
+        self.find_match_lines.clear();
+        self.find_match_idx = 0;
+
+        let last_idx = thread.messages.len().saturating_sub(1);
+        for (i, msg) in thread.messages.iter().enumerate() {
+            // Unread and latest messages expand; older read messages collapse
+            if msg.is_unread() || i == last_idx || msg.is_draft() {
+                self.expanded_msgs.insert(i);
+            }
+        }
+        // Focus first unread message, or latest message
+        self.focused_msg = thread
+            .messages
+            .iter()
+            .position(Message::is_unread)
+            .unwrap_or(last_idx);
+    }
+
+    pub fn toggle_focused_message(&mut self) {
+        if self.expanded_msgs.contains(&self.focused_msg) {
+            self.expanded_msgs.remove(&self.focused_msg);
+        } else {
+            self.expanded_msgs.insert(self.focused_msg);
+        }
+    }
+
+    pub fn toggle_all_messages(&mut self, count: usize) {
+        if self.expanded_msgs.len() >= count {
+            self.expanded_msgs.clear();
+            if count > 0 {
+                self.expanded_msgs.insert(count - 1);
+            }
+        } else {
+            for i in 0..count {
+                self.expanded_msgs.insert(i);
+            }
+        }
+    }
+
+    pub fn toggle_focused_quote(&mut self) {
+        if self.expanded_quotes.contains(&self.focused_msg) {
+            self.expanded_quotes.remove(&self.focused_msg);
+        } else {
+            self.expanded_quotes.insert(self.focused_msg);
+        }
+    }
+
+    pub fn jump_to_message(&mut self, idx: usize) {
+        self.focused_msg = idx;
+        if let Some(&line) = self.msg_line_offsets.get(idx) {
+            self.scroll = line;
+        }
+    }
+
+    pub fn scroll_max(&self) -> usize {
+        self.total_lines.saturating_sub(self.viewport_height)
+    }
+
+    pub fn scroll_down(&mut self, n: usize) {
+        self.scroll = (self.scroll + n).min(self.scroll_max());
+    }
+
+    pub fn scroll_up(&mut self, n: usize) {
+        self.scroll = self.scroll.saturating_sub(n);
+    }
+
+    pub fn scroll_percent(&self) -> u16 {
+        let max = self.scroll_max();
+        (self.scroll.min(max) * 100)
+            .checked_div(max)
+            .map_or(100, |p| p as u16)
+    }
+}
+
+/// Extract all deduplicated links from a thread for `O` LinkPickerModal.
+pub fn collect_thread_links(
+    thread: &Thread,
+    cache: &HashMap<String, ParsedMsgCache>,
+) -> Vec<LinkItem> {
+    let mut osc8_links = Vec::new();
+    let mut combined_text = String::new();
+
+    for msg in &thread.messages {
+        if let Some(parsed) = cache.get(&msg.id) {
+            for l in &parsed.parsed.links {
+                osc8_links.push(LinkItem::new(l.label.clone(), l.url.clone()));
+            }
+            if let Some(ref ev) = parsed.ics {
+                if let Some(ref conf) = ev.conference_url {
+                    osc8_links.push(LinkItem::new("Join Meeting", conf.clone()));
+                }
+            }
+            if let Some(ref doc) = parsed.docs {
+                osc8_links.push(LinkItem::new(doc.doc_title.clone(), doc.doc_url.clone()));
+            }
+            combined_text.push_str(&parsed.plain_text);
+            combined_text.push('\n');
+        } else {
+            combined_text.push_str(&msg.snippet);
+            combined_text.push('\n');
+        }
+    }
+
+    dash_ui::modals::LinkPickerModal::extract_links(&combined_text, &osc8_links)
+}
+
+/// Context-sensitive footer hints for Screen 2 (Thread Detail).
+#[allow(clippy::too_many_arguments)]
+pub fn thread_footer_hints(
+    focused_is_draft: bool,
+    focused_has_ics: bool,
+    focused_has_docs: bool,
+    focused_has_attachments: bool,
+    has_wide_table: bool,
+    can_undo: bool,
+    has_find: bool,
+) -> Vec<KeyHint> {
+    vec![
+        KeyHint::enabled("Esc", "Inbox"),
+        KeyHint::enabled("j/k", "Scroll"),
+        KeyHint::enabled("n/p", if has_find { "Match" } else { "Msg" }),
+        KeyHint::new(
+            "r",
+            if focused_has_docs {
+                "Reply Doc"
+            } else {
+                "Reply"
+            },
+            !focused_is_draft,
+        ),
+        KeyHint::new("a", "Reply All", !focused_is_draft),
+        KeyHint::new("f", "Forward", !focused_is_draft),
+        KeyHint::new("e", "Edit Draft", focused_is_draft),
+        KeyHint::new("v", "$EDITOR", focused_is_draft),
+        KeyHint::new("S", "Send Draft", focused_is_draft),
+        KeyHint::new("D", "Discard", focused_is_draft),
+        KeyHint::new("Y/M/N", "RSVP", focused_has_ics),
+        KeyHint::new("D", "Resolve", focused_has_docs && !focused_is_draft),
+        KeyHint::new("i", "Preview", focused_has_attachments),
+        KeyHint::new("h/l", "Pan Table", has_wide_table),
+        KeyHint::enabled("o/E", "Fold"),
+        KeyHint::enabled("Z", "Quotes"),
+        KeyHint::enabled("A", "Archive"),
+        KeyHint::new("U", "Undo", can_undo),
+        KeyHint::enabled("[/]", "Width"),
+        KeyHint::enabled("O", "Links"),
+    ]
+}
+
+pub struct ThreadRenderContext<'a> {
+    pub thread: &'a Thread,
+    pub labels: &'a [Label],
+    pub reading_width: u16,
+    pub parsed_cache: &'a HashMap<String, ParsedMsgCache>,
+    pub hyperlinks: &'a mut HyperlinkRegistry,
+    pub state: &'a mut ThreadViewState,
+}
+
+/// Render Screen 2 (Thread Detail) into `area`. Returns optional cursor `(x, y)` if find bar is active.
+pub fn render_thread(
+    area: Rect,
+    buf: &mut Buffer,
+    ctx: &mut ThreadRenderContext<'_>,
+) -> Option<(u16, u16)> {
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+
+    // Clear area
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            buf[(x, y)].set_symbol(" ").set_style(theme::base_style());
+        }
+    }
+
+    let find_h = if ctx.state.find_active { 1 } else { 0 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(find_h),
+            Constraint::Min(1),
+        ])
+        .split(area);
+
+    let body_area = chunks[2];
+    ctx.state.viewport_height = usize::from(body_area.height);
+
+    // Build all rendered lines for the thread body
+    let body_width = usize::from(ctx.reading_width.min(body_area.width.saturating_sub(4))).max(24);
+    let left_pad = usize::from(body_area.width).saturating_sub(body_width + 2) / 2;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut msg_offsets: Vec<usize> = Vec::with_capacity(ctx.thread.messages.len());
+    let mut has_wide_table = false;
+    let now = Local::now();
+
+    for (idx, msg) in ctx.thread.messages.iter().enumerate() {
+        msg_offsets.push(lines.len());
+        let is_focused = idx == ctx.state.focused_msg;
+        let is_expanded = ctx.state.expanded_msgs.contains(&idx);
+        let is_draft = msg.is_draft();
+        let rail = if is_focused { "┃ " } else { "│ " };
+        let rail_style = if is_draft {
+            Style::default().fg(theme::MOCHA_PEACH)
+        } else if is_focused {
+            Style::default()
+                .fg(theme::MOCHA_LAVENDER)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme::border_style()
+        };
+
+        let ts = msg
+            .internal_date_ms()
+            .map(|ms| format_smart_timestamp(ms, now))
+            .unwrap_or_else(|| msg.date_header().to_string());
+
+        let header_bg = if is_draft {
+            theme::TINT_DRAFT_BG
+        } else if is_focused {
+            theme::MOCHA_SURFACE0
+        } else {
+            Color::Reset
+        };
+
+        if !is_expanded {
+            // 1-line collapsed summary card
+            let summary = format!(
+                "{} — {}",
+                truncate_width(msg.from(), 28),
+                truncate_width(&msg.snippet, body_width.saturating_sub(42))
+            );
+            lines.push(Line::from(vec![
+                Span::styled(rail, rail_style),
+                Span::styled(
+                    "▸ ",
+                    Style::default().fg(theme::MOCHA_OVERLAY1).bg(header_bg),
+                ),
+                Span::styled(
+                    summary,
+                    Style::default().fg(theme::MOCHA_SUBTEXT0).bg(header_bg),
+                ),
+                Span::styled(
+                    format!("  {ts}"),
+                    Style::default().fg(theme::MOCHA_OVERLAY1).bg(header_bg),
+                ),
+            ]));
+            lines.push(Line::default());
+            continue;
+        }
+
+        // Expanded message header
+        let mut hdr_spans = vec![
+            Span::styled(rail, rail_style),
+            Span::styled(
+                if is_draft { "✎ DRAFT  " } else { "▾ " },
+                Style::default()
+                    .fg(if is_draft {
+                        theme::MOCHA_PEACH
+                    } else {
+                        theme::MOCHA_MAUVE
+                    })
+                    .bg(header_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                truncate_width(msg.from(), body_width.saturating_sub(24)),
+                Style::default()
+                    .fg(theme::MOCHA_TEXT)
+                    .bg(header_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {ts}"),
+                Style::default().fg(theme::MOCHA_OVERLAY1).bg(header_bg),
+            ),
+        ];
+        if msg.is_unread() {
+            hdr_spans.push(Span::styled(
+                "  ● UNREAD",
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .bg(header_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(hdr_spans));
+
+        if !msg.to().is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled(rail, rail_style),
+                Span::styled("  To: ", theme::muted_style()),
+                Span::styled(
+                    truncate_width(msg.to(), body_width.saturating_sub(8)),
+                    theme::subtext_style(),
+                ),
+            ]));
+        }
+        if !msg.cc().is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled(rail, rail_style),
+                Span::styled("  Cc: ", theme::muted_style()),
+                Span::styled(
+                    truncate_width(msg.cc(), body_width.saturating_sub(8)),
+                    theme::subtext_style(),
+                ),
+            ]));
+        }
+
+        if is_draft {
+            lines.push(Line::from(vec![
+                Span::styled(rail, rail_style),
+                Span::styled(
+                    "  [e] Edit inline  [v] $EDITOR  [S] Send draft  [D] Discard draft",
+                    Style::default()
+                        .fg(theme::MOCHA_PEACH)
+                        .bg(theme::TINT_DRAFT_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled(
+                "─".repeat(body_width.saturating_sub(2)),
+                theme::border_style(),
+            ),
+        ]));
+
+        if let Some(cached) = ctx.parsed_cache.get(&msg.id) {
+            // Calendar Invite Card
+            if let Some(ref ev) = cached.ics {
+                render_ics_card(&mut lines, ev, rail, rail_style, body_width, ctx.hyperlinks);
+            }
+
+            // Google Docs Comment Card
+            if let Some(ref doc) = cached.docs {
+                render_docs_card(
+                    &mut lines,
+                    doc,
+                    rail,
+                    rail_style,
+                    body_width,
+                    ctx.hyperlinks,
+                );
+            }
+
+            // Rich body blocks
+            let show_quotes = ctx.state.expanded_quotes.contains(&idx);
+            for block in &cached.parsed.blocks {
+                let wide = render_content_block(
+                    &mut lines,
+                    block,
+                    rail,
+                    rail_style,
+                    body_width,
+                    show_quotes,
+                    ctx.state.table_pan,
+                    ctx.hyperlinks,
+                    0,
+                );
+                if wide {
+                    has_wide_table = true;
+                }
+            }
+
+            // Attachment / Image Card
+            if !cached.attachments.is_empty() {
+                render_attachments_card(
+                    &mut lines,
+                    &cached.attachments,
+                    rail,
+                    rail_style,
+                    body_width,
+                );
+            }
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(rail, rail_style),
+                Span::styled(msg.snippet.clone(), theme::text_style()),
+            ]));
+        }
+
+        lines.push(Line::default());
+    }
+
+    // Highlight find-in-thread matches
+    let mut match_lines = Vec::new();
+    let needle = ctx.state.find_query.to_ascii_lowercase();
+    if !needle.is_empty() {
+        for (line_idx, line) in lines.iter_mut().enumerate() {
+            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if plain.to_ascii_lowercase().contains(&needle) {
+                match_lines.push(line_idx);
+                for span in &mut line.spans {
+                    span.style = span.style.bg(theme::TINT_HIGHLIGHT_BG);
+                }
+            }
+        }
+    }
+
+    ctx.state.msg_line_offsets = msg_offsets;
+    ctx.state.has_wide_table = has_wide_table;
+    ctx.state.total_lines = lines.len();
+    ctx.state.find_match_lines = match_lines;
+    if ctx.state.scroll > ctx.state.scroll_max() {
+        ctx.state.scroll = ctx.state.scroll_max();
+    }
+
+    // Render sticky header (now that scroll_percent is up to date)
+    render_sticky_header(chunks[0], buf, ctx);
+
+    // Render optional find bar
+    let mut cursor_pos = None;
+    if ctx.state.find_active {
+        let fbar = chunks[1];
+        let prompt = " Find: ";
+        buf.set_line(
+            fbar.x,
+            fbar.y,
+            &Line::from(Span::styled(prompt, theme::key_hint_style())),
+            prompt.len() as u16,
+        );
+        let match_info = if ctx.state.find_match_lines.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " [{}/{}] ",
+                ctx.state.find_match_idx + 1,
+                ctx.state.find_match_lines.len()
+            )
+        };
+        let info_w = match_info.len() as u16;
+        let input_area = Rect::new(
+            fbar.x + prompt.len() as u16,
+            fbar.y,
+            fbar.width.saturating_sub(prompt.len() as u16 + info_w),
+            1,
+        );
+        cursor_pos = ctx.state.find_input.render(input_area, buf, true);
+        if info_w > 0 {
+            buf.set_line(
+                fbar.x + fbar.width.saturating_sub(info_w),
+                fbar.y,
+                &Line::from(Span::styled(match_info, theme::info_style())),
+                info_w,
+            );
+        }
+    }
+
+    // Render visible lines into body_area
+    let start_x = body_area.x + left_pad as u16;
+    let max_w = body_area.width.saturating_sub(left_pad as u16);
+    for (row, line) in lines
+        .iter()
+        .skip(ctx.state.scroll)
+        .take(usize::from(body_area.height))
+        .enumerate()
+    {
+        buf.set_line(start_x, body_area.y + row as u16, line, max_w);
+    }
+
+    cursor_pos
+}
+
+fn render_sticky_header(area: Rect, buf: &mut Buffer, ctx: &ThreadRenderContext<'_>) {
+    let pct = ctx.state.scroll_percent();
+    let msg_count = ctx.thread.messages.len();
+    let right_meta = format!(
+        " {} msg{} · {}% · W:{} ",
+        msg_count,
+        if msg_count == 1 { "" } else { "s" },
+        pct,
+        ctx.reading_width
+    );
+    let right_w = right_meta.width() as u16;
+
+    let mut row1_spans = vec![
+        Span::styled(
+            if ctx.thread.is_starred() {
+                " ★ "
+            } else {
+                " "
+            },
+            Style::default().fg(theme::MOCHA_YELLOW),
+        ),
+        Span::styled(
+            truncate_width(
+                ctx.thread.subject(),
+                usize::from(area.width).saturating_sub(usize::from(right_w) + 6),
+            ),
+            theme::heading_style(),
+        ),
+    ];
+
+    // Label pills on row 1 (or row 2)
+    let mut pill_spans = vec![Span::raw(" ")];
+    for lid in ctx.thread.all_label_ids() {
+        if let Some(name) = friendly_label_name(&lid, ctx.labels) {
+            pill_spans.push(Span::styled(
+                format!(" {name} "),
+                Style::default()
+                    .bg(theme::TINT_ACTIVE_TAB_BG)
+                    .fg(theme::MOCHA_LAVENDER),
+            ));
+            pill_spans.push(Span::raw(" "));
+        }
+    }
+
+    if pill_spans.len() == 1 {
+        row1_spans.push(Span::raw(""));
+    }
+
+    buf.set_line(
+        area.x,
+        area.y,
+        &Line::from(row1_spans),
+        area.width.saturating_sub(right_w),
+    );
+    if right_w <= area.width {
+        buf.set_line(
+            area.x + area.width - right_w,
+            area.y,
+            &Line::from(Span::styled(right_meta, theme::muted_style())),
+            right_w,
+        );
+    }
+
+    if area.height >= 2 {
+        if pill_spans.len() > 1 {
+            buf.set_line(area.x, area.y + 1, &Line::from(pill_spans), area.width);
+        } else {
+            let div = "─".repeat(usize::from(area.width));
+            buf.set_line(
+                area.x,
+                area.y + 1,
+                &Line::from(Span::styled(div, theme::border_style())),
+                area.width,
+            );
+        }
+    }
+}
+
+fn render_ics_card(
+    lines: &mut Vec<Line<'static>>,
+    ev: &IcsEvent,
+    rail: &'static str,
+    rail_style: Style,
+    width: usize,
+    hyperlinks: &mut HyperlinkRegistry,
+) {
+    let card_bg = theme::TINT_QUOTE_BG;
+    let inner_w = width.saturating_sub(6);
+    let border_top = format!(
+        "╭─ Calendar Invite {}╮",
+        "─".repeat(inner_w.saturating_sub(18))
+    );
+    lines.push(Line::from(vec![
+        Span::styled(rail, rail_style),
+        Span::styled(border_top, Style::default().fg(theme::MOCHA_SKY)),
+    ]));
+
+    lines.push(Line::from(vec![
+        Span::styled(rail, rail_style),
+        Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+        Span::styled(
+            truncate_width(&ev.summary, inner_w),
+            Style::default()
+                .fg(theme::MOCHA_TEXT)
+                .bg(card_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    let when = match (ev.start, ev.end) {
+        (Some(s), Some(_)) if ev.all_day => {
+            format!("{} (All day)", s.format("%a, %b %e %Y"))
+        }
+        (Some(s), Some(e)) => {
+            format!(
+                "{} – {}",
+                s.format("%a, %b %e %Y %H:%M"),
+                e.format("%H:%M %Z")
+            )
+        }
+        (Some(s), None) => s.format("%a, %b %e %Y %H:%M %Z").to_string(),
+        _ => ev.start_raw.clone().unwrap_or_default(),
+    };
+    if !when.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+            Span::styled("When: ", theme::muted_style()),
+            Span::styled(when, theme::text_style()),
+        ]));
+    }
+    if let Some(ref rrule) = ev.rrule {
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+            Span::styled("Repeats: ", theme::muted_style()),
+            Span::styled(
+                truncate_width(rrule, inner_w.saturating_sub(10)),
+                theme::subtext_style(),
+            ),
+        ]));
+    }
+    if let Some(ref loc) = ev.location {
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+            Span::styled("Where: ", theme::muted_style()),
+            Span::styled(
+                truncate_width(loc, inner_w.saturating_sub(8)),
+                theme::text_style(),
+            ),
+        ]));
+    }
+    if let Some(ref conf) = ev.conference_url {
+        let tag = hyperlinks.register(conf.clone());
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+            Span::styled("Meet: ", theme::muted_style()),
+            Span::styled(
+                truncate_width(conf, inner_w.saturating_sub(8)),
+                theme::link_style().underline_color(tag),
+            ),
+        ]));
+    }
+    if let Some(ref org) = ev.organizer {
+        let org_str = org
+            .name
+            .as_deref()
+            .map(|n| format!("{n} <{}>", org.email))
+            .unwrap_or_else(|| org.email.clone());
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+            Span::styled("Organizer: ", theme::muted_style()),
+            Span::styled(
+                truncate_width(&org_str, inner_w.saturating_sub(12)),
+                theme::subtext_style(),
+            ),
+        ]));
+    }
+    if !ev.attendees.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+            Span::styled(
+                format!("Attendees ({}):", ev.attendees.len()),
+                theme::muted_style(),
+            ),
+        ]));
+        for att in ev.attendees.iter().take(12) {
+            let (icon, icon_color) = match att.partstat {
+                PartStat::Accepted => ("✔", theme::MOCHA_GREEN),
+                PartStat::Declined => ("✖", theme::MOCHA_RED),
+                PartStat::Tentative => ("?", theme::MOCHA_YELLOW),
+                PartStat::NeedsAction => ("·", theme::MOCHA_OVERLAY1),
+                PartStat::Delegated => ("↪", theme::MOCHA_SKY),
+                PartStat::Unknown(_) => ("·", theme::MOCHA_OVERLAY1),
+            };
+            let who = att
+                .name
+                .as_deref()
+                .map(|n| format!("{n} <{}>", att.email))
+                .unwrap_or_else(|| att.email.clone());
+            lines.push(Line::from(vec![
+                Span::styled(rail, rail_style),
+                Span::styled("│   ", Style::default().fg(theme::MOCHA_SKY)),
+                Span::styled(format!("{icon} "), Style::default().fg(icon_color)),
+                Span::styled(
+                    truncate_width(&who, inner_w.saturating_sub(6)),
+                    theme::subtext_style(),
+                ),
+            ]));
+        }
+    }
+
+    lines.push(Line::from(vec![
+        Span::styled(rail, rail_style),
+        Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+        Span::styled("RSVP: [Y] Yes  [M] Maybe  [N] No", theme::key_hint_style()),
+    ]));
+
+    let border_bot = format!("╰{}╯", "─".repeat(inner_w));
+    lines.push(Line::from(vec![
+        Span::styled(rail, rail_style),
+        Span::styled(border_bot, Style::default().fg(theme::MOCHA_SKY)),
+    ]));
+    lines.push(Line::from(Span::styled(rail, rail_style)));
+}
+
+fn render_docs_card(
+    lines: &mut Vec<Line<'static>>,
+    doc: &DocsCommentCard,
+    rail: &'static str,
+    rail_style: Style,
+    width: usize,
+    hyperlinks: &mut HyperlinkRegistry,
+) {
+    let inner_w = width.saturating_sub(6);
+    let hdr = format!(" {} ", doc.doc_type.label());
+    let border_top = format!(
+        "╭─{}{}╮",
+        hdr,
+        "─".repeat(inner_w.saturating_sub(hdr.len() + 1))
+    );
+    lines.push(Line::from(vec![
+        Span::styled(rail, rail_style),
+        Span::styled(border_top, Style::default().fg(theme::MOCHA_TEAL)),
+    ]));
+
+    let tag = hyperlinks.register(doc.doc_url.clone());
+    lines.push(Line::from(vec![
+        Span::styled(rail, rail_style),
+        Span::styled("│ ", Style::default().fg(theme::MOCHA_TEAL)),
+        Span::styled(
+            truncate_width(&doc.doc_title, inner_w),
+            theme::link_style()
+                .add_modifier(Modifier::BOLD)
+                .underline_color(tag),
+        ),
+    ]));
+
+    if let Some(ref quote) = doc.quoted_passage {
+        for qline in wrap_plain(quote, inner_w.saturating_sub(4)) {
+            lines.push(Line::from(vec![
+                Span::styled(rail, rail_style),
+                Span::styled("│ ", Style::default().fg(theme::MOCHA_TEAL)),
+                Span::styled(
+                    format!("▎ {qline}"),
+                    Style::default()
+                        .fg(theme::MOCHA_SUBTEXT1)
+                        .bg(theme::TINT_QUOTE_BG)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ]));
+        }
+    }
+
+    for entry in &doc.comments {
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled("│ ", Style::default().fg(theme::MOCHA_TEAL)),
+            Span::styled(
+                format!("{}: ", entry.author),
+                Style::default()
+                    .fg(theme::MOCHA_LAVENDER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                truncate_width(&entry.body, inner_w.saturating_sub(entry.author.len() + 4)),
+                theme::text_style(),
+            ),
+        ]));
+    }
+
+    if !doc.is_share_notification && doc.comment_id.is_some() {
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled("│ ", Style::default().fg(theme::MOCHA_TEAL)),
+            Span::styled(
+                "[r] Reply comment  [D] Resolve  [O] Open doc",
+                theme::key_hint_style(),
+            ),
+        ]));
+    }
+
+    let border_bot = format!("╰{}╯", "─".repeat(inner_w));
+    lines.push(Line::from(vec![
+        Span::styled(rail, rail_style),
+        Span::styled(border_bot, Style::default().fg(theme::MOCHA_TEAL)),
+    ]));
+    lines.push(Line::from(Span::styled(rail, rail_style)));
+}
+
+fn render_attachments_card(
+    lines: &mut Vec<Line<'static>>,
+    attachments: &[AttachmentMeta],
+    rail: &'static str,
+    rail_style: Style,
+    width: usize,
+) {
+    lines.push(Line::from(vec![
+        Span::styled(rail, rail_style),
+        Span::styled(
+            format!(
+                "📎 Attachments ({}) — press [i] to download & preview:",
+                attachments.len()
+            ),
+            theme::info_style().add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    for att in attachments {
+        let info = format!(
+            "  • {} ({}, {})",
+            truncate_width(&att.filename, width.saturating_sub(28)),
+            att.mime_type,
+            format_bytes(att.size)
+        );
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled(info, theme::subtext_style()),
+        ]));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_content_block(
+    lines: &mut Vec<Line<'static>>,
+    block: &ContentBlock,
+    rail: &'static str,
+    rail_style: Style,
+    width: usize,
+    show_quotes: bool,
+    table_pan: usize,
+    hyperlinks: &mut HyperlinkRegistry,
+    quote_depth: usize,
+) -> bool {
+    let mut has_wide_table = false;
+    let q_prefix = "▎ ".repeat(quote_depth);
+    let eff_w = width.saturating_sub(2 + quote_depth * 2).max(16);
+
+    match block {
+        ContentBlock::Heading { level, spans } => {
+            let prefix = "#".repeat(usize::from((*level).clamp(1, 3)));
+            let mut out = vec![
+                Span::styled(rail, rail_style),
+                Span::styled(q_prefix, theme::muted_style()),
+                Span::styled(format!("{prefix} "), theme::heading_style()),
+            ];
+            for s in spans {
+                out.push(styled_span_to_ratatui(
+                    s,
+                    theme::heading_style(),
+                    hyperlinks,
+                ));
+            }
+            lines.push(Line::from(out));
+            lines.push(Line::from(Span::styled(rail, rail_style)));
+        }
+        ContentBlock::Paragraph(spans) => {
+            let wrapped = wrap_styled_spans(spans, eff_w, theme::text_style(), hyperlinks);
+            for wline in wrapped {
+                let mut row_spans = vec![Span::styled(rail, rail_style)];
+                if !q_prefix.is_empty() {
+                    row_spans.push(Span::styled(q_prefix.clone(), theme::muted_style()));
+                }
+                row_spans.extend(wline);
+                lines.push(Line::from(row_spans));
+            }
+            lines.push(Line::from(Span::styled(rail, rail_style)));
+        }
+        ContentBlock::CodeBlock { language, content } => {
+            if let Some(lang) = language {
+                lines.push(Line::from(vec![
+                    Span::styled(rail, rail_style),
+                    Span::styled(format!("```{lang}"), theme::muted_style()),
+                ]));
+            }
+            for cl in content.lines() {
+                lines.push(Line::from(vec![
+                    Span::styled(rail, rail_style),
+                    Span::styled(
+                        format!("  {}", truncate_width(cl, eff_w.saturating_sub(2))),
+                        theme::code_style(),
+                    ),
+                ]));
+            }
+            lines.push(Line::from(Span::styled(rail, rail_style)));
+        }
+        ContentBlock::ListItem {
+            ordered,
+            index,
+            depth,
+            spans,
+        } => {
+            let indent = "  ".repeat(*depth);
+            let bullet = if *ordered {
+                format!("{}. ", index.unwrap_or(1))
+            } else {
+                "• ".to_string()
+            };
+            let wrapped = wrap_styled_spans(
+                spans,
+                eff_w.saturating_sub(indent.len() + bullet.len()),
+                theme::text_style(),
+                hyperlinks,
+            );
+            for (i, wline) in wrapped.into_iter().enumerate() {
+                let mut row_spans = vec![Span::styled(rail, rail_style)];
+                if i == 0 {
+                    row_spans.push(Span::styled(
+                        format!("{indent}{bullet}"),
+                        theme::accent_style(),
+                    ));
+                } else {
+                    row_spans.push(Span::raw(" ".repeat(indent.len() + bullet.len())));
+                }
+                row_spans.extend(wline);
+                lines.push(Line::from(row_spans));
+            }
+        }
+        ContentBlock::Table(table) => {
+            has_wide_table |= render_data_table(lines, table, rail, rail_style, eff_w, table_pan);
+        }
+        ContentBlock::BlockQuote(inner) => {
+            for child in inner {
+                has_wide_table |= render_content_block(
+                    lines,
+                    child,
+                    rail,
+                    rail_style,
+                    width,
+                    show_quotes,
+                    table_pan,
+                    hyperlinks,
+                    quote_depth + 1,
+                );
+            }
+        }
+        ContentBlock::FoldableQuote {
+            header,
+            preview,
+            lines: qlines,
+        } => {
+            if show_quotes {
+                if let Some(h) = header {
+                    lines.push(Line::from(vec![
+                        Span::styled(rail, rail_style),
+                        Span::styled(
+                            format!("▾ {h} (Z to fold)"),
+                            theme::muted_style().add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                }
+                for ql in qlines {
+                    for wl in wrap_plain(ql, eff_w.saturating_sub(2)) {
+                        lines.push(Line::from(vec![
+                            Span::styled(rail, rail_style),
+                            Span::styled(
+                                format!("▎ {wl}"),
+                                Style::default()
+                                    .fg(theme::MOCHA_OVERLAY1)
+                                    .bg(theme::TINT_QUOTE_BG),
+                            ),
+                        ]));
+                    }
+                }
+            } else {
+                let summary = header
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(preview.as_str());
+                lines.push(Line::from(vec![
+                    Span::styled(rail, rail_style),
+                    Span::styled(
+                        format!(
+                            "⋯ {} [{} quoted lines — Z to expand]",
+                            truncate_width(summary, eff_w.saturating_sub(36)),
+                            qlines.len()
+                        ),
+                        Style::default()
+                            .fg(theme::MOCHA_OVERLAY1)
+                            .bg(theme::TINT_QUOTE_BG)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ]));
+            }
+            lines.push(Line::from(Span::styled(rail, rail_style)));
+        }
+        ContentBlock::HorizontalRule => {
+            lines.push(Line::from(vec![
+                Span::styled(rail, rail_style),
+                Span::styled("─".repeat(eff_w), theme::border_style()),
+            ]));
+        }
+        ContentBlock::Image { alt, src } => {
+            let label = if alt.trim().is_empty() {
+                "Image"
+            } else {
+                alt.trim()
+            };
+            let tag = if src.starts_with("http://") || src.starts_with("https://") {
+                Some(hyperlinks.register(src.clone()))
+            } else {
+                None
+            };
+            let style = match tag {
+                Some(c) => theme::link_style().underline_color(c),
+                None => theme::info_style(),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(rail, rail_style),
+                Span::styled(format!("[🖼 {label}]"), style),
+            ]));
+        }
+    }
+
+    has_wide_table
+}
+
+fn render_data_table(
+    lines: &mut Vec<Line<'static>>,
+    table: &DataTable,
+    rail: &'static str,
+    rail_style: Style,
+    max_width: usize,
+    pan: usize,
+) -> bool {
+    let box_lines = table.render_box_lines();
+    if box_lines.is_empty() {
+        return false;
+    }
+    let table_w = box_lines.iter().map(|l| l.width()).max().unwrap_or(0);
+    let is_wide = table_w > max_width;
+
+    if is_wide {
+        let can_left = pan > 0;
+        let can_right = pan + max_width < table_w;
+        let left_ind = if can_left { "◂ " } else { "  " };
+        let right_ind = if can_right { " ▸" } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled(
+                format!("{left_ind}Table (h/l to pan){right_ind}"),
+                theme::info_style(),
+            ),
+        ]));
+    }
+
+    for bl in box_lines {
+        let visible = slice_columns(&bl, pan, max_width);
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled(visible, theme::subtext_style()),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(rail, rail_style)));
+    is_wide
+}
+
+fn slice_columns(s: &str, start_col: usize, max_cols: usize) -> String {
+    let mut col = 0usize;
+    let mut out = String::new();
+    let mut out_w = 0usize;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(1);
+        if col + cw <= start_col {
+            col += cw;
+            continue;
+        }
+        if out_w + cw > max_cols {
+            break;
+        }
+        out.push(ch);
+        out_w += cw;
+        col += cw;
+    }
+    out
+}
+
+fn styled_span_to_ratatui(
+    span: &StyledSpan,
+    base: Style,
+    hyperlinks: &mut HyperlinkRegistry,
+) -> Span<'static> {
+    let mut style = base;
+    if span.bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if span.italic {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    if span.code {
+        style = theme::code_style();
+    }
+    if let Some(ref url) = span.link_url {
+        let tag = hyperlinks.register(url.clone());
+        style = theme::link_style().underline_color(tag);
+        if span.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+    }
+    Span::styled(span.text.clone(), style)
+}
+
+fn wrap_styled_spans(
+    spans: &[StyledSpan],
+    max_width: usize,
+    base: Style,
+    hyperlinks: &mut HyperlinkRegistry,
+) -> Vec<Vec<Span<'static>>> {
+    let max_width = max_width.max(8);
+    let mut result: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut current_line: Vec<Span<'static>> = Vec::new();
+    let mut current_w = 0usize;
+
+    for s in spans {
+        let rspan = styled_span_to_ratatui(s, base, hyperlinks);
+        let style = rspan.style;
+        for word in split_preserving_spaces(&s.text) {
+            let ww = word.width();
+            if current_w > 0 && current_w + ww > max_width {
+                result.push(std::mem::take(&mut current_line));
+                current_w = 0;
+                let trimmed = word.trim_start();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let tw = trimmed.width();
+                current_line.push(Span::styled(trimmed.to_string(), style));
+                current_w += tw;
+            } else {
+                current_line.push(Span::styled(word.to_string(), style));
+                current_w += ww;
+            }
+        }
+    }
+
+    if !current_line.is_empty() || result.is_empty() {
+        result.push(current_line);
+    }
+    result
+}
+
+fn split_preserving_spaces(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_space = false;
+    for (idx, ch) in text.char_indices() {
+        let sp = ch.is_whitespace();
+        if idx > start && sp != in_space {
+            out.push(&text[start..idx]);
+            start = idx;
+        }
+        in_space = sp;
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+fn wrap_plain(text: &str, max_width: usize) -> Vec<String> {
+    let max_width = max_width.max(8);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for word in split_preserving_spaces(text) {
+        let ww = word.width();
+        if cur_w > 0 && cur_w + ww > max_width {
+            out.push(std::mem::take(&mut cur));
+            cur_w = 0;
+            let t = word.trim_start();
+            cur.push_str(t);
+            cur_w += t.width();
+        } else {
+            cur.push_str(word);
+            cur_w += ww;
+        }
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
+}

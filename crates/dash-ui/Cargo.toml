@@ -1,0 +1,18 @@
+[package]
+name = "dash-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared terminal UI components, theming, and graphics helpers for dash-suite"
+
+[dependencies]
+ratatui = { workspace = true, features = ["underline-color"] }
+crossterm.workspace = true
+unicode-width.workspace = true
+base64.workspace = true
+image.workspace = true
+anyhow.workspace = true
+regex.workspace = true
+libc.workspace = true
+signal-hook.workspace = true
+dirs.workspace = true

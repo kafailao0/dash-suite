@@ -1,0 +1,78 @@
+# Example configuration for gmail-dash
+#
+# Copy to ~/.config/gmail-dash/config.toml (or pass --config /path/to/config.toml).
+# Per-account configs live at ~/.config/gmail-dash/accounts/<account>/config.toml
+# when running with `gmail-dash --account <account>`.
+
+# Path to your Google OAuth 2.0 Desktop client credentials JSON downloaded from
+# Google Cloud Console. Leading `~/` is expanded.
+# Default: $XDG_CONFIG_HOME/gmail-dash/client_secret.json
+client_secret_path = "~/.config/gmail-dash/client_secret.json"
+
+# Localhost loopback port for the OAuth 2.0 PKCE redirect during `--login`.
+oauth_port = 8765
+
+# Command used to open URLs and downloaded attachments (optional).
+# When unset, falls back to `xdg-open` (Linux) or `open` (macOS).
+# open_command = "xdg-open"
+
+# External editor used for composing/editing drafts with Ctrl-v / v (optional).
+# Resolution order: `editor` -> $VISUAL -> $EDITOR -> "nvim".
+# editor = "nvim"
+
+# Tab name whose unread count is published to terminal badges (OSC 1337 / title).
+badge_tab = "Primary"
+
+# Optional Google API integrations (require matching scopes during `--login`
+# via `--calendar`, `--drive`, and/or `--contacts`).
+enable_calendar = false
+enable_drive = false
+enable_contacts = false
+
+# Mailbox tabs shown in the top tab bar (switched with 1-8, Tab/Shift-Tab, h/l).
+# If omitted or empty, these 8 default tabs are used.
+
+[[tabs]]
+name = "Primary"
+query = "in:inbox category:primary"
+label_id = "CATEGORY_PERSONAL"
+
+[[tabs]]
+name = "Updates"
+query = "in:inbox category:updates"
+label_id = "CATEGORY_UPDATES"
+
+[[tabs]]
+name = "Forums"
+query = "in:inbox category:forums"
+label_id = "CATEGORY_FORUMS"
+
+[[tabs]]
+name = "Social"
+query = "in:inbox category:social"
+label_id = "CATEGORY_SOCIAL"
+
+[[tabs]]
+name = "Promotions"
+query = "in:inbox category:promotions"
+label_id = "CATEGORY_PROMOTIONS"
+
+[[tabs]]
+name = "Starred"
+query = "is:starred"
+label_id = "STARRED"
+
+[[tabs]]
+name = "Sent"
+query = "in:sent"
+label_id = "SENT"
+
+[[tabs]]
+name = "Drafts"
+query = "in:drafts"
+label_id = "DRAFT"
+
+# Example custom tab (label_id is optional):
+# [[tabs]]
+# name = "Needs Reply"
+# query = "in:inbox is:unread -category:promotions"

@@ -1,0 +1,192 @@
+# dash-suite
+
+A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui](https://ratatui.rs/) and [crossterm](https://github.com/crossterm-rs/crossterm). MIT-licensed, with zero hardcoded user data, secrets, or domains.
+
+## Workspace Layout
+
+- **`crates/dash-ui`** — Shared terminal UI library: Catppuccin Mocha/Latte theming with live `~/.cache/theme-mode` switching, 2-row context-sensitive footer, reusable single/multi-line `ViInput` editor, floating modals (Help, Exit/Restart, Discard, Link Picker), and terminal integrations (OSC 8 hyperlinks, OSC 52 clipboard, OSC 1337 user vars, Kitty graphics inline images, `$EDITOR` round-trip, and signal/panic cleanup).
+- **`crates/gmail-dash`** — Full-width, two-screen terminal Gmail client featuring incremental Gmail History API sync, local caching, three cycleable inbox layouts, structured HTML/Markdown/table rendering, Calendar RSVP & Google Docs comment cards, docked Markdown composer with contact autocomplete, and multi-account XDG isolation.
+
+## Google Cloud Console OAuth 2.0 Setup
+
+`gmail-dash` authenticates directly with Google APIs using your own OAuth 2.0 Desktop App credentials (no third-party relay server):
+
+1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a project.
+2. Enable the **Gmail API** under *APIs & Services → Library*.
+   - Optional APIs (only if you enable those integrations): **Google Calendar API**, **Google Drive API**, and **People API**.
+3. Configure the **OAuth consent screen** (*External* or *Internal*) and add your Google account under *Test users* if the app is in Testing mode.
+4. Go to *APIs & Services → Credentials → Create Credentials → OAuth client ID*, choose **Desktop app**, and copy your **Client ID** / **Client Secret** (or download the JSON file).
+5. Either paste them directly into the in-app OAuth wizard on first launch (which writes `~/.config/gmail-dash/client_secret.json` with `0600` permissions automatically — no `scp` required), or save the file manually with restricted permissions:
+
+```bash
+mkdir -p ~/.config/gmail-dash
+chmod 700 ~/.config/gmail-dash
+cp /path/to/downloaded_client_secret.json ~/.config/gmail-dash/client_secret.json
+chmod 600 ~/.config/gmail-dash/client_secret.json
+```
+
+Tokens are persisted to `~/.config/gmail-dash/token.json` with `0600` permissions (or under `~/.config/gmail-dash/accounts/<name>/token.json` when using `--account`).
+
+## Login & CLI Usage
+
+### Guided In-App OAuth 2.0 Wizard (Recommended)
+
+On first launch (or anytime from the Inbox by pressing `L`), `gmail-dash` opens a 2-step guided OAuth 2.0 wizard:
+
+1. **Step 1 — Google OAuth Credentials**: Paste your **Client ID** and **Client Secret**, or paste the full downloaded `client_secret.json` (`{...}`) directly into the form. `gmail-dash` validates and saves credentials with `0600` permissions automatically — no `scp` or manual file editing needed. Toggle optional Calendar/Drive/Contacts scopes inline (`Alt-1`/`2`/`3`), or press `Ctrl-p` to point to an existing file path. (Auto-skipped when valid credentials already exist; press `Ctrl-b` in Step 2 to return.)
+2. **Step 2 — Authorize & Paste Redirect URL**: Open (`Ctrl-o`) or copy (`Ctrl-y`) the clickable Google Sign-In URL. On a local machine, the loopback callback completes automatically; on a remote/headless SSH host, simply paste the browser's `http://127.0.0.1:...` redirect URL (or raw authorization code) into the input box — no `ssh -L` port forwarding required.
+
+### CLI Login (`--login` + `ssh -L` Alternative)
+
+Alternatively, `gmail-dash --login` runs the OAuth 2.0 PKCE (`S256`) flow from the CLI on a local loopback listener (`127.0.0.1:8765` by default). On a remote/headless server, forward the loopback port over SSH from your local machine before opening the printed authorization URL in your browser:
+
+```bash
+# On your local machine, forward the OAuth callback port:
+ssh -L 8765:127.0.0.1:8765 <host>
+
+# On the remote host, run the login flow:
+gmail-dash --login
+```
+
+Opt in to additional scopes during login as needed:
+
+```bash
+gmail-dash --login --calendar --drive --contacts
+```
+
+### CLI Options
+
+| Flag | Description |
+| --- | --- |
+| `--login` | Run interactive/headless OAuth 2.0 PKCE login and save `token.json` |
+| `--port <u16>` | Override OAuth loopback port (default: `8765` or `oauth_port` in config) |
+| `--account <name>` | Isolate config, token, cache, and state under `accounts/<name>/` |
+| `--calendar` | Enable Google Calendar RSVP scope/integration |
+| `--drive` | Enable Google Drive Docs comment reply/resolve scope/integration |
+| `--contacts` | Enable Google People API contact autocomplete scope/integration |
+| `--client-secret <path>` | Override path to Google OAuth Desktop `client_secret.json` |
+| `--config <path>` | Use a custom `config.toml` path |
+| `--thread <id>` | Open directly to a specific Gmail thread ID on startup |
+
+## Configuration (`config.toml`)
+
+See [examples/gmail-dash-config.toml](examples/gmail-dash-config.toml) for a complete, commented template. By default, configuration is read from `$XDG_CONFIG_HOME/gmail-dash/config.toml` (typically `~/.config/gmail-dash/config.toml`).
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `client_secret_path` | `~/.config/gmail-dash/client_secret.json` | Path to Google OAuth Desktop credentials JSON (`~/` expanded) |
+| `oauth_port` | `8765` | Loopback port for OAuth 2.0 PKCE callback |
+| `open_command` | *(unset)* | Command for opening links/attachments (falls back to `xdg-open`/`open`) |
+| `editor` | *(unset)* | External editor override (falls back to `$VISUAL` → `$EDITOR` → `nvim`) |
+| `badge_tab` | `"Primary"` | Tab whose unread count is published to terminal badges/title |
+| `enable_calendar` | `false` | Enable Calendar invite RSVP actions |
+| `enable_drive` | `false` | Enable Google Docs comment reply/resolve actions |
+| `enable_contacts` | `false` | Enable People API contact syncing |
+| `[[tabs]]` | 8 Gmail tabs | Custom list of tabs (`name`, `query`, optional `label_id`) |
+
+Custom tabs can be added or reordered with `[[tabs]]` entries:
+
+```toml
+[[tabs]]
+name = "Primary"
+query = "in:inbox category:primary"
+label_id = "CATEGORY_PERSONAL"
+
+[[tabs]]
+name = "Needs Reply"
+query = "in:inbox is:unread -category:promotions"
+```
+
+## Keybindings
+
+The 2-row dynamic footer always displays only the keybindings valid in the current context, with `? Help` pinned on the right.
+
+### Screen 1 — Inbox List
+
+| Keys | Action |
+| --- | --- |
+| `j` / `k` | Move cursor down / up |
+| `u` / `d` | Half-page scroll up / down |
+| `g` / `G` | Jump to top / bottom |
+| `.` | Jump to next unread thread |
+| `o` / `Enter` | Open selected thread (or switch tab on a teaser card) |
+| `1`–`8`, `Tab`/`Shift-Tab`, `h`/`l` | Switch tabs |
+| `v` | Cycle inbox layout (`OneRow` → `TwoRow` → `Card`) |
+| `x` / `Ctrl-x` / `X` | Toggle select / select all / clear selection |
+| `A` / `#` / `*` / `m` | Archive / Trash / Star / Toggle read-unread |
+| `U` | Undo last in-session Archive, Trash, or Read/Unread action |
+| `c` | Open category/label picker modal |
+| `D` | Dismiss Updates/Forums teaser card |
+| `n` | Compose new email |
+| `/` / `S` / `f` | Live local filter / Gmail server search / Toggle unread-only |
+| `O` / `y` | Open Link Picker / Copy thread ID (OSC 52) |
+| `R` / `L` | Force sync / Open 2-step OAuth 2.0 Login Wizard |
+| `?` / `Esc` | Help modal / Clear filter or selection, or open Exit/Restart modal |
+
+### Screen 2 — Thread Detail
+
+| Keys | Action |
+| --- | --- |
+| `Esc` | Return to Inbox List |
+| `j` / `k`, `u` / `d`, `g` / `G` | Scroll line / half-page / top & bottom |
+| `Ctrl-j` / `Ctrl-k` | Next / previous thread |
+| `n` / `p` (or `N`) | Next / previous message (or find match when `/` search is active) |
+| `/` | Find text within thread |
+| `o` / `E` / `Z` | Fold/unfold focused message / all messages / quoted history |
+| `h` / `l` | Pan wide data tables horizontally |
+| `[` / `]` | Narrow / widen reading column (persisted in `state.json`) |
+| `r` / `a` / `f` | Reply / Reply All / Forward |
+| `e` / `v` / `S` / `D` | On focused draft card: edit inline / edit in `$EDITOR` / send / discard |
+| `Y` / `M` / `N` | Calendar invite RSVP: Yes / Maybe / No |
+| `r` / `D` | On Google Docs card: reply / resolve comment |
+| `A` / `c` / `*` / `#` / `U` / `m` | Archive / Label / Star / Trash / Undo / Mark unread & return |
+| `O` / `y` / `i` / `R` | Link Picker / Copy message ID / Preview image or attachment / Refresh |
+
+### Docked Composer
+
+| Keys | Action |
+| --- | --- |
+| `Tab` / `Shift-Tab` | Switch between `To`, `Cc`, `Bcc`, `Subject`, and Markdown body (`ViInput`) |
+| `Ctrl-s` | Send message (`multipart/alternative` plain + HTML via Markdown) |
+| `Ctrl-o` | Save as Gmail draft |
+| `Ctrl-v` | Open message headers + Markdown body in external `$EDITOR` |
+| `Ctrl-z` | Toggle quoted text |
+| `Esc` | Cancel (prompts to discard if modified) |
+
+## Intentionally Omitted in v1
+
+- **Snooze** and **Emoji Reactions**: The official Gmail REST API v1 does not expose native Snooze or emoji reaction endpoints. Both are intentionally omitted rather than emulated against undocumented or fragile APIs.
+
+## Terminal Integration
+
+- **Theme Auto-Switching**: Uses Catppuccin Mocha by default (with transparent terminal background `Color::Reset`) and polls `~/.cache/theme-mode` (stat-guarded on inode + mtime). When Light mode is active, buffers are remapped to Catppuccin Latte while preserving unknown RGBs and `underline_color` tags.
+- **OSC 8 Hyperlinks**: Clickable links rendered cleanly in supporting terminals alongside the keyboard Link Picker (`O`).
+- **OSC 52 Clipboard**: Copies URLs and IDs directly to the host clipboard, automatically wrapping with DCS passthrough (`\x1bPtmux;...`) when `$TMUX` is set.
+- **OSC 1337 Badges (`kitty-mux` / Kitty)**: Publishes unread counts for `badge_tab` via ST-terminated `SetUserVar` (`pin_badge`, `tab_badge`, `pin_icon`, `tab_name`, `notify_priority`) plus OSC 2 window title, and clears them cleanly on exit.
+- **Kitty Graphics Protocol**: Lazily downloads and previews inline images/attachments (`i`) inside Kitty, falling back to saving/opening via `open_command` on other terminals.
+- **`$EDITOR` Round-Trip**: Cleanly suspends raw mode and alternate screen to edit drafts in `$EDITOR` (default `nvim`), then restores the TUI and reloads changes.
+
+## Build & Install
+
+```bash
+cargo build --release -p gmail-dash
+install -m 755 target/release/gmail-dash ~/.local/bin/gmail-dash
+```
+
+### Optional Restart Wrapper (Exit Code `75`)
+
+Choosing **Restart** (`r`) in the Exit modal exits cleanly with code `75`. To have your shell automatically relaunch `gmail-dash` (for example after rebuilding or changing configuration), wrap it in a small function:
+
+```bash
+gmail-dash-loop() {
+  while true; do
+    gmail-dash "$@"
+    rc=$?
+    [ "$rc" -eq 75 ] || return "$rc"
+  done
+}
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

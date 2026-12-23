@@ -1,0 +1,418 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const APP_NAME: &str = "gmail-dash";
+pub const DEFAULT_OAUTH_PORT: u16 = 8765;
+pub const DEFAULT_BADGE_TAB: &str = "Primary";
+
+/// Resolved XDG Base Directory paths for `gmail-dash`, optionally isolated per account.
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub account: Option<String>,
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub config_file: PathBuf,
+    pub token_file: PathBuf,
+    pub state_file: PathBuf,
+    pub cache_file: PathBuf,
+    pub attachments_dir: PathBuf,
+}
+
+impl AppPaths {
+    /// Resolve XDG paths using `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`
+    /// with `~/.config`, `~/.local/share`, and `~/.cache` fallbacks.
+    pub fn resolve(account: Option<&str>) -> Result<Self> {
+        let home = dirs::home_dir().context("could not determine home directory")?;
+
+        let xdg_config = env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let xdg_data = env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("share"));
+        let xdg_cache = env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".cache"));
+
+        Ok(Self::from_roots(xdg_config, xdg_data, xdg_cache, account))
+    }
+
+    /// Construct `AppPaths` from explicit XDG base directories (useful for testing).
+    pub fn from_roots(
+        xdg_config: PathBuf,
+        xdg_data: PathBuf,
+        xdg_cache: PathBuf,
+        account: Option<&str>,
+    ) -> Self {
+        let clean_account = account
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            .map(sanitize_account_name);
+
+        let (config_dir, data_dir, cache_dir) = match &clean_account {
+            Some(acct) => (
+                xdg_config.join(APP_NAME).join("accounts").join(acct),
+                xdg_data.join(APP_NAME).join("accounts").join(acct),
+                xdg_cache.join(APP_NAME).join("accounts").join(acct),
+            ),
+            None => (
+                xdg_config.join(APP_NAME),
+                xdg_data.join(APP_NAME),
+                xdg_cache.join(APP_NAME),
+            ),
+        };
+
+        let config_file = config_dir.join("config.toml");
+        let token_file = config_dir.join("token.json");
+        let state_file = data_dir.join("state.json");
+        let cache_file = cache_dir.join("cache.json");
+        let attachments_dir = cache_dir.join("attachments");
+
+        Self {
+            account: clean_account,
+            config_dir,
+            data_dir,
+            cache_dir,
+            config_file,
+            token_file,
+            state_file,
+            cache_file,
+            attachments_dir,
+        }
+    }
+
+    /// Create all required application directories if they do not exist.
+    pub fn ensure_dirs(&self) -> Result<()> {
+        for dir in [
+            &self.config_dir,
+            &self.data_dir,
+            &self.cache_dir,
+            &self.attachments_dir,
+        ] {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create directory {}", dir.display()))?;
+        }
+        Ok(())
+    }
+}
+
+fn sanitize_account_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Configuration for a single Gmail tab/view.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TabConfig {
+    pub name: String,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_id: Option<String>,
+}
+
+impl TabConfig {
+    /// Return `(query, label_ids)` for strict Gmail API `threads.list` filtering.
+    ///
+    /// - Inbox category tabs (`CATEGORY_*`) filter strictly by `["INBOX", label_id]` with no `q`.
+    /// - System/custom label tabs (`STARRED`, `SENT`, `DRAFT`, etc.) filter by `[label_id]` with no `q`.
+    /// - Query-only tabs without `label_id` use `query` and empty `label_ids`.
+    pub fn api_filter(&self) -> (Option<&str>, Vec<&str>) {
+        if let Some(ref label) = self.label_id {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                if trimmed.starts_with("CATEGORY_") {
+                    return (None, vec!["INBOX", trimmed]);
+                }
+                return (None, vec![trimmed]);
+            }
+        }
+        let q = self.query.trim();
+        if q.is_empty() {
+            (None, Vec::new())
+        } else {
+            (Some(q), Vec::new())
+        }
+    }
+}
+
+/// User configuration loaded from `config.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub client_secret_path: Option<PathBuf>,
+    #[serde(default = "default_oauth_port")]
+    pub oauth_port: u16,
+    #[serde(default)]
+    pub open_command: Option<String>,
+    #[serde(default)]
+    pub editor: Option<String>,
+    #[serde(default = "default_badge_tab")]
+    pub badge_tab: String,
+    #[serde(default)]
+    pub enable_calendar: bool,
+    #[serde(default)]
+    pub enable_drive: bool,
+    #[serde(default)]
+    pub enable_contacts: bool,
+    #[serde(default = "default_tabs")]
+    pub tabs: Vec<TabConfig>,
+}
+
+fn default_oauth_port() -> u16 {
+    DEFAULT_OAUTH_PORT
+}
+
+fn default_badge_tab() -> String {
+    DEFAULT_BADGE_TAB.to_string()
+}
+
+pub fn default_tabs() -> Vec<TabConfig> {
+    vec![
+        TabConfig {
+            name: "Primary".to_string(),
+            query: "in:inbox category:primary".to_string(),
+            label_id: Some("CATEGORY_PERSONAL".to_string()),
+        },
+        TabConfig {
+            name: "Updates".to_string(),
+            query: "in:inbox category:updates".to_string(),
+            label_id: Some("CATEGORY_UPDATES".to_string()),
+        },
+        TabConfig {
+            name: "Forums".to_string(),
+            query: "in:inbox category:forums".to_string(),
+            label_id: Some("CATEGORY_FORUMS".to_string()),
+        },
+        TabConfig {
+            name: "Social".to_string(),
+            query: "in:inbox category:social".to_string(),
+            label_id: Some("CATEGORY_SOCIAL".to_string()),
+        },
+        TabConfig {
+            name: "Promotions".to_string(),
+            query: "in:inbox category:promotions".to_string(),
+            label_id: Some("CATEGORY_PROMOTIONS".to_string()),
+        },
+        TabConfig {
+            name: "Starred".to_string(),
+            query: "is:starred".to_string(),
+            label_id: Some("STARRED".to_string()),
+        },
+        TabConfig {
+            name: "Sent".to_string(),
+            query: "in:sent".to_string(),
+            label_id: Some("SENT".to_string()),
+        },
+        TabConfig {
+            name: "Drafts".to_string(),
+            query: "in:drafts".to_string(),
+            label_id: Some("DRAFT".to_string()),
+        },
+    ]
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            client_secret_path: None,
+            oauth_port: default_oauth_port(),
+            open_command: None,
+            editor: None,
+            badge_tab: default_badge_tab(),
+            enable_calendar: false,
+            enable_drive: false,
+            enable_contacts: false,
+            tabs: default_tabs(),
+        }
+    }
+}
+
+impl Config {
+    /// Load configuration from `path`. Returns `Config::default()` if the file does not exist.
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        let mut cfg: Config = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
+        if cfg.tabs.is_empty() {
+            cfg.tabs = default_tabs();
+        }
+        Ok(cfg)
+    }
+
+    /// Persist configuration to `path` as TOML.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let serialized = toml::to_string_pretty(self).context("failed to serialize config")?;
+        fs::write(path, serialized)
+            .with_context(|| format!("failed to write config file {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Resolve `client_secret_path`, expanding leading `~/` and falling back to
+    /// `$XDG_CONFIG_HOME/gmail-dash/client_secret.json`.
+    pub fn resolved_client_secret_path(&self, paths: &AppPaths) -> PathBuf {
+        match &self.client_secret_path {
+            Some(p) => expand_tilde(p),
+            None => paths.config_dir.join("client_secret.json"),
+        }
+    }
+
+    /// Resolve the effective external editor (`config.editor` -> `$VISUAL` -> `$EDITOR` -> `"nvim"`).
+    pub fn effective_editor(&self) -> String {
+        if let Some(ed) = &self.editor {
+            if !ed.trim().is_empty() {
+                return ed.clone();
+            }
+        }
+        for var in ["VISUAL", "EDITOR"] {
+            if let Ok(val) = env::var(var) {
+                if !val.trim().is_empty() {
+                    return val;
+                }
+            }
+        }
+        "nvim".to_string()
+    }
+
+    /// Return the OAuth scopes required for the enabled features.
+    pub fn required_scopes(&self) -> Vec<String> {
+        let mut scopes = vec![crate::auth::SCOPE_GMAIL_MODIFY.to_string()];
+        if self.enable_calendar {
+            scopes.push(crate::auth::SCOPE_CALENDAR_EVENTS.to_string());
+        }
+        if self.enable_drive {
+            scopes.push(crate::auth::SCOPE_DRIVE.to_string());
+        }
+        if self.enable_contacts {
+            scopes.push(crate::auth::SCOPE_CONTACTS_READONLY.to_string());
+            scopes.push(crate::auth::SCOPE_CONTACTS_OTHER_READONLY.to_string());
+        }
+        scopes
+    }
+}
+
+fn expand_tilde(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix("~/") {
+            if let Some(home) = dirs::home_dir() {
+                return home.join(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_has_eight_expected_tabs() {
+        let cfg = Config::default();
+        assert_eq!(cfg.oauth_port, 8765);
+        assert_eq!(cfg.badge_tab, "Primary");
+        assert!(!cfg.enable_calendar);
+        assert!(!cfg.enable_drive);
+        assert!(!cfg.enable_contacts);
+        assert_eq!(cfg.tabs.len(), 8);
+        assert_eq!(cfg.tabs[0].name, "Primary");
+        assert_eq!(cfg.tabs[0].query, "in:inbox category:primary");
+        assert_eq!(cfg.tabs[7].name, "Drafts");
+        assert_eq!(cfg.tabs[7].query, "in:drafts");
+    }
+
+    #[test]
+    fn account_isolation_separates_xdg_dirs() {
+        let base_cfg = PathBuf::from("/tmp/xdg-cfg");
+        let base_data = PathBuf::from("/tmp/xdg-data");
+        let base_cache = PathBuf::from("/tmp/xdg-cache");
+
+        let default_paths = AppPaths::from_roots(
+            base_cfg.clone(),
+            base_data.clone(),
+            base_cache.clone(),
+            None,
+        );
+        let work_paths = AppPaths::from_roots(base_cfg, base_data, base_cache, Some("work"));
+
+        assert_eq!(
+            default_paths.config_dir,
+            PathBuf::from("/tmp/xdg-cfg/gmail-dash")
+        );
+        assert_eq!(
+            work_paths.config_dir,
+            PathBuf::from("/tmp/xdg-cfg/gmail-dash/accounts/work")
+        );
+        assert_eq!(
+            work_paths.state_file,
+            PathBuf::from("/tmp/xdg-data/gmail-dash/accounts/work/state.json")
+        );
+        assert_eq!(
+            work_paths.cache_file,
+            PathBuf::from("/tmp/xdg-cache/gmail-dash/accounts/work/cache.json")
+        );
+    }
+
+    #[test]
+    fn required_scopes_reflect_feature_flags() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.required_scopes(), vec![crate::auth::SCOPE_GMAIL_MODIFY]);
+
+        cfg.enable_calendar = true;
+        cfg.enable_drive = true;
+        cfg.enable_contacts = true;
+        let scopes = cfg.required_scopes();
+        assert_eq!(scopes.len(), 5);
+        assert!(scopes.contains(&crate::auth::SCOPE_CALENDAR_EVENTS.to_string()));
+        assert!(scopes.contains(&crate::auth::SCOPE_DRIVE.to_string()));
+        assert!(scopes.contains(&crate::auth::SCOPE_CONTACTS_READONLY.to_string()));
+        assert!(scopes.contains(&crate::auth::SCOPE_CONTACTS_OTHER_READONLY.to_string()));
+    }
+
+    #[test]
+    fn tab_config_api_filter_uses_strict_label_ids() {
+        let tabs = default_tabs();
+        // Primary -> INBOX + CATEGORY_PERSONAL, no q
+        assert_eq!(
+            tabs[0].api_filter(),
+            (None, vec!["INBOX", "CATEGORY_PERSONAL"])
+        );
+        // Updates -> INBOX + CATEGORY_UPDATES, no q
+        assert_eq!(
+            tabs[1].api_filter(),
+            (None, vec!["INBOX", "CATEGORY_UPDATES"])
+        );
+        // Starred -> STARRED, no q
+        assert_eq!(tabs[5].api_filter(), (None, vec!["STARRED"]));
+        // Custom query tab without label_id -> q only
+        let custom = TabConfig {
+            name: "Invoices".to_string(),
+            query: "has:attachment filename:pdf".to_string(),
+            label_id: None,
+        };
+        assert_eq!(
+            custom.api_filter(),
+            (Some("has:attachment filename:pdf"), Vec::new())
+        );
+    }
+}

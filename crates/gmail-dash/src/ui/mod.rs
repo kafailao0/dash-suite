@@ -1,0 +1,839 @@
+//! UI rendering, modals, and shared formatting helpers for `gmail-dash`.
+
+pub mod composer;
+pub mod inbox;
+pub mod login;
+pub mod thread;
+
+use std::path::PathBuf;
+
+use chrono::{DateTime, Datelike, Local, TimeZone};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use dash_ui::modals::{centered_fixed_rect, centered_rect, HelpEntry, HelpSection};
+use dash_ui::theme;
+use dash_ui::vi_input::{ViAction, ViInput, ViMode};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::gmail::{Label, Thread};
+use crate::people::parse_email_addresses;
+
+/// Date grouping bucket for Inbox list dividers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateGroup {
+    Today,
+    Yesterday,
+    ThisWeek,
+    Older,
+}
+
+impl DateGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Yesterday => "Yesterday",
+            Self::ThisWeek => "This Week",
+            Self::Older => "Older",
+        }
+    }
+}
+
+/// Convert epoch milliseconds to a local `DateTime<Local>`.
+pub fn ms_to_local(ms: i64) -> Option<DateTime<Local>> {
+    Local.timestamp_millis_opt(ms).single()
+}
+
+/// Classify a thread timestamp into Today / Yesterday / This Week / Older.
+pub fn date_group_for_ms(ms: i64, now: DateTime<Local>) -> DateGroup {
+    let Some(dt) = ms_to_local(ms) else {
+        return DateGroup::Older;
+    };
+    let today = now.date_naive();
+    let d = dt.date_naive();
+    if d == today {
+        DateGroup::Today
+    } else if today.pred_opt() == Some(d) {
+        DateGroup::Yesterday
+    } else if (today - d).num_days() <= 7 && d <= today {
+        DateGroup::ThisWeek
+    } else {
+        DateGroup::Older
+    }
+}
+
+/// Format a smart local timestamp (HH:MM today, Mon/Tue this week, MMM DD this year, YYYY-MM-DD older).
+pub fn format_smart_timestamp(ms: i64, now: DateTime<Local>) -> String {
+    let Some(dt) = ms_to_local(ms) else {
+        return String::new();
+    };
+    let today = now.date_naive();
+    let d = dt.date_naive();
+    if d == today {
+        dt.format("%H:%M").to_string()
+    } else if (today - d).num_days() < 7 && d < today {
+        dt.format("%a %H:%M").to_string()
+    } else if dt.year() == now.year() {
+        dt.format("%b %e").to_string()
+    } else {
+        dt.format("%Y-%m-%d").to_string()
+    }
+}
+
+/// Format a short participant summary for a thread (e.g. "Alice, Bob").
+pub fn format_participants(thread: &Thread) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for msg in &thread.messages {
+        let from = msg.from();
+        if from.trim().is_empty() {
+            continue;
+        }
+        let parsed = parse_email_addresses(from);
+        let display = if let Some((name, email)) = parsed.into_iter().next() {
+            match name {
+                Some(n) if !n.trim().is_empty() => {
+                    // Use first name or concise display name
+                    n.trim().to_string()
+                }
+                _ => email.split('@').next().unwrap_or(&email).to_string(),
+            }
+        } else {
+            from.trim().to_string()
+        };
+        if !display.is_empty() && !names.iter().any(|existing| existing == &display) {
+            names.push(display);
+        }
+    }
+    if names.is_empty() {
+        "(unknown)".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// Truncate or pad a string to an exact terminal column width.
+pub fn fit_width(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let w = s.width();
+    if w <= max_width {
+        return format!("{s}{}", " ".repeat(max_width - w));
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let target = max_width - 1;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw > target {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    if used + 1 < max_width {
+        out.push_str(&" ".repeat(max_width - used - 1));
+    }
+    out
+}
+
+/// Truncate a string to at most `max_width` columns without trailing padding.
+pub fn truncate_width(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if s.width() <= max_width {
+        return s.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let target = max_width - 1;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw > target {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// Friendly human-readable label name for Gmail system/category/user labels.
+pub fn friendly_label_name(label_id: &str, labels: &[Label]) -> Option<String> {
+    if let Some(l) = labels.iter().find(|l| l.id == label_id) {
+        if l.label_type.as_deref() == Some("user") {
+            return Some(l.name.clone());
+        }
+    }
+    match label_id {
+        "CATEGORY_PERSONAL" => Some("Primary".to_string()),
+        "CATEGORY_UPDATES" => Some("Updates".to_string()),
+        "CATEGORY_FORUMS" => Some("Forums".to_string()),
+        "CATEGORY_SOCIAL" => Some("Social".to_string()),
+        "CATEGORY_PROMOTIONS" => Some("Promotions".to_string()),
+        "STARRED" => Some("Starred".to_string()),
+        "DRAFT" => Some("Draft".to_string()),
+        "IMPORTANT" => Some("Important".to_string()),
+        "INBOX" | "UNREAD" | "SENT" | "TRASH" | "SPAM" => None,
+        other => labels
+            .iter()
+            .find(|l| l.id == other)
+            .map(|l| l.name.clone()),
+    }
+}
+
+/// Format byte sizes in human-readable form.
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Label / Category Picker Modal (`c`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct LabelChoice {
+    pub id: String,
+    pub name: String,
+    pub is_category: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum LabelPickerAction {
+    None,
+    Close,
+    Apply {
+        thread_ids: Vec<String>,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LabelPickerModal {
+    pub open: bool,
+    pub thread_ids: Vec<String>,
+    pub choices: Vec<LabelChoice>,
+    pub initial_active: Vec<bool>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub filter: String,
+    pub filtering: bool,
+}
+
+impl LabelPickerModal {
+    pub fn open_for_threads(
+        &mut self,
+        thread_ids: Vec<String>,
+        current_labels: &[String],
+        all_labels: &[Label],
+    ) {
+        let mut choices = Vec::new();
+        let categories = [
+            ("CATEGORY_PERSONAL", "Category: Primary"),
+            ("CATEGORY_UPDATES", "Category: Updates"),
+            ("CATEGORY_FORUMS", "Category: Forums"),
+            ("CATEGORY_SOCIAL", "Category: Social"),
+            ("CATEGORY_PROMOTIONS", "Category: Promotions"),
+        ];
+        for (id, name) in categories {
+            choices.push(LabelChoice {
+                id: id.to_string(),
+                name: name.to_string(),
+                is_category: true,
+                active: current_labels.iter().any(|l| l == id),
+            });
+        }
+        let mut user_labels: Vec<&Label> = all_labels
+            .iter()
+            .filter(|l| l.label_type.as_deref() == Some("user"))
+            .collect();
+        user_labels.sort_by_key(|a| a.name.to_lowercase());
+        for l in user_labels {
+            choices.push(LabelChoice {
+                id: l.id.clone(),
+                name: l.name.clone(),
+                is_category: false,
+                active: current_labels.iter().any(|cid| cid == &l.id),
+            });
+        }
+
+        self.initial_active = choices.iter().map(|c| c.active).collect();
+        self.choices = choices;
+        self.thread_ids = thread_ids;
+        self.selected = 0;
+        self.scroll = 0;
+        self.filter.clear();
+        self.filtering = false;
+        self.open = true;
+    }
+
+    fn visible_indices(&self) -> Vec<usize> {
+        let needle = self.filter.to_ascii_lowercase();
+        self.choices
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| needle.is_empty() || c.name.to_ascii_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> LabelPickerAction {
+        if !self.open {
+            return LabelPickerAction::None;
+        }
+        if self.filtering {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filter.clear();
+                    self.filtering = false;
+                    self.selected = 0;
+                }
+                KeyCode::Enter => {
+                    self.filtering = false;
+                }
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                    self.selected = 0;
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    self.filter.push(c);
+                    self.selected = 0;
+                }
+                _ => {}
+            }
+            return LabelPickerAction::None;
+        }
+
+        let vis = self.visible_indices();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.open = false;
+                LabelPickerAction::Close
+            }
+            KeyCode::Char('/') => {
+                self.filtering = true;
+                LabelPickerAction::None
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !vis.is_empty() && self.selected + 1 < vis.len() {
+                    self.selected += 1;
+                }
+                LabelPickerAction::None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected = self.selected.saturating_sub(1);
+                LabelPickerAction::None
+            }
+            KeyCode::Char(' ') => {
+                if let Some(&idx) = vis.get(self.selected) {
+                    let is_cat = self.choices[idx].is_category;
+                    let new_state = !self.choices[idx].active;
+                    if is_cat && new_state {
+                        // Categories are mutually exclusive
+                        for c in &mut self.choices {
+                            if c.is_category {
+                                c.active = false;
+                            }
+                        }
+                    }
+                    self.choices[idx].active = new_state;
+                }
+                LabelPickerAction::None
+            }
+            KeyCode::Enter => {
+                let mut add = Vec::new();
+                let mut remove = Vec::new();
+                for (i, choice) in self.choices.iter().enumerate() {
+                    let was = self.initial_active.get(i).copied().unwrap_or(false);
+                    if choice.active && !was {
+                        add.push(choice.id.clone());
+                    } else if !choice.active && was {
+                        remove.push(choice.id.clone());
+                    }
+                }
+                // If user pressed Enter without toggling anything, toggle the highlighted item and apply
+                if add.is_empty() && remove.is_empty() {
+                    if let Some(&idx) = vis.get(self.selected) {
+                        let choice = &self.choices[idx];
+                        if choice.active {
+                            remove.push(choice.id.clone());
+                        } else {
+                            if choice.is_category {
+                                for c in &self.choices {
+                                    if c.is_category && c.active {
+                                        remove.push(c.id.clone());
+                                    }
+                                }
+                            }
+                            add.push(choice.id.clone());
+                        }
+                    }
+                }
+                self.open = false;
+                if add.is_empty() && remove.is_empty() {
+                    LabelPickerAction::Close
+                } else {
+                    LabelPickerAction::Apply {
+                        thread_ids: self.thread_ids.clone(),
+                        add,
+                        remove,
+                    }
+                }
+            }
+            _ => LabelPickerAction::None,
+        }
+    }
+
+    pub fn render(&mut self, area: Rect, buf: &mut Buffer) {
+        if !self.open || area.width < 24 || area.height < 8 {
+            return;
+        }
+        let popup = centered_rect(54, 65, area);
+        Clear.render(popup, buf);
+
+        let title = if self.filtering {
+            format!(" Labels / Categories — Filter: {}▏ ", self.filter)
+        } else {
+            " Labels / Categories (Space toggle · Enter apply · / filter · Esc cancel) ".to_string()
+        };
+
+        let block = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(theme::focused_border_style())
+            .style(theme::modal_bg_style());
+        let inner = block.inner(popup);
+        block.render(popup, buf);
+
+        let vis = self.visible_indices();
+        if vis.is_empty() {
+            Paragraph::new("No matching labels.")
+                .style(theme::muted_style())
+                .render(inner, buf);
+            return;
+        }
+
+        let visible_rows = usize::from(inner.height);
+        if self.selected >= vis.len() {
+            self.selected = vis.len().saturating_sub(1);
+        }
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + visible_rows {
+            self.scroll = self.selected + 1 - visible_rows;
+        }
+
+        let lines: Vec<Line<'static>> = vis
+            .iter()
+            .enumerate()
+            .skip(self.scroll)
+            .take(visible_rows)
+            .map(|(v_idx, &c_idx)| {
+                let c = &self.choices[c_idx];
+                let mark = if c.active { "[x] " } else { "[ ] " };
+                let row_style = if v_idx == self.selected {
+                    theme::cursor_row_style()
+                } else {
+                    theme::modal_bg_style()
+                };
+                let mark_style = if c.active {
+                    theme::success_style().add_modifier(Modifier::BOLD)
+                } else {
+                    theme::muted_style()
+                };
+                Line::from(vec![
+                    Span::styled(mark, mark_style),
+                    Span::styled(c.name.clone(), row_style),
+                ])
+                .style(row_style)
+            })
+            .collect();
+
+        Paragraph::new(lines)
+            .style(theme::modal_bg_style())
+            .render(inner, buf);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gmail Server Search Modal (`S`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum SearchModalAction {
+    None,
+    Cancel,
+    Submit(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchModal {
+    pub open: bool,
+    pub input: ViInput,
+}
+
+impl Default for SearchModal {
+    fn default() -> Self {
+        Self {
+            open: false,
+            input: ViInput::single_line()
+                .with_placeholder("from:alice has:attachment newer_than:7d"),
+        }
+    }
+}
+
+impl SearchModal {
+    pub fn open_with(&mut self, initial: &str) {
+        self.input.set_text(initial);
+        self.input.set_mode(ViMode::Insert);
+        self.open = true;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> SearchModalAction {
+        if !self.open {
+            return SearchModalAction::None;
+        }
+        match self.input.handle_key(key) {
+            ViAction::Submit => {
+                let q = self.input.text().trim().to_string();
+                self.open = false;
+                if q.is_empty() {
+                    SearchModalAction::Cancel
+                } else {
+                    SearchModalAction::Submit(q)
+                }
+            }
+            ViAction::Escape => {
+                self.open = false;
+                SearchModalAction::Cancel
+            }
+            ViAction::Handled | ViAction::Ignored => SearchModalAction::None,
+        }
+    }
+
+    pub fn render(&mut self, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
+        if !self.open || area.width < 24 || area.height < 5 {
+            return None;
+        }
+        let popup = centered_fixed_rect(68, 5, area);
+        Clear.render(popup, buf);
+
+        let block = Block::default()
+            .title(" Gmail Server Search (Enter search · Esc cancel) ")
+            .borders(Borders::ALL)
+            .border_style(theme::focused_border_style())
+            .style(theme::modal_bg_style());
+        let inner = block.inner(popup);
+        block.render(popup, buf);
+
+        let field_area = Rect::new(inner.x + 1, inner.y + 1, inner.width.saturating_sub(2), 1);
+        self.input.render(field_area, buf, true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Google Docs Comment Reply Modal (`r` on Docs card)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum DocsReplyAction {
+    None,
+    Cancel,
+    Submit {
+        file_id: String,
+        comment_id: String,
+        content: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct DocsReplyModal {
+    pub open: bool,
+    pub file_id: String,
+    pub comment_id: String,
+    pub doc_title: String,
+    pub input: ViInput,
+}
+
+impl Default for DocsReplyModal {
+    fn default() -> Self {
+        Self {
+            open: false,
+            file_id: String::new(),
+            comment_id: String::new(),
+            doc_title: String::new(),
+            input: ViInput::single_line()
+                .with_placeholder("Write a reply to this Google Docs comment..."),
+        }
+    }
+}
+
+impl DocsReplyModal {
+    pub fn open_for(&mut self, file_id: String, comment_id: String, doc_title: String) {
+        self.file_id = file_id;
+        self.comment_id = comment_id;
+        self.doc_title = doc_title;
+        self.input.clear();
+        self.input.set_mode(ViMode::Insert);
+        self.open = true;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> DocsReplyAction {
+        if !self.open {
+            return DocsReplyAction::None;
+        }
+        match self.input.handle_key(key) {
+            ViAction::Submit => {
+                let text = self.input.text().trim().to_string();
+                self.open = false;
+                if text.is_empty() {
+                    DocsReplyAction::Cancel
+                } else {
+                    DocsReplyAction::Submit {
+                        file_id: self.file_id.clone(),
+                        comment_id: self.comment_id.clone(),
+                        content: text,
+                    }
+                }
+            }
+            ViAction::Escape => {
+                self.open = false;
+                DocsReplyAction::Cancel
+            }
+            ViAction::Handled | ViAction::Ignored => DocsReplyAction::None,
+        }
+    }
+
+    pub fn render(&mut self, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
+        if !self.open || area.width < 28 || area.height < 6 {
+            return None;
+        }
+        let popup = centered_fixed_rect(68, 6, area);
+        Clear.render(popup, buf);
+
+        let title = format!(
+            " Reply to Docs Comment: {} ",
+            truncate_width(&self.doc_title, 36)
+        );
+        let block = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(theme::focused_border_style())
+            .style(theme::modal_bg_style());
+        let inner = block.inner(popup);
+        block.render(popup, buf);
+
+        let hint = Line::from(Span::styled(
+            "Enter to post reply · Esc to cancel",
+            theme::muted_style(),
+        ));
+        buf.set_line(inner.x + 1, inner.y, &hint, inner.width.saturating_sub(2));
+
+        let field_area = Rect::new(inner.x + 1, inner.y + 2, inner.width.saturating_sub(2), 1);
+        self.input.render(field_area, buf, true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Image / Attachment Preview Overlay (`i`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct ImagePreviewOverlay {
+    pub open: bool,
+    pub filename: String,
+    pub mime_type: String,
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+    pub is_image: bool,
+    pub last_rect: Option<Rect>,
+    pub kitty_rendered: bool,
+}
+
+impl ImagePreviewOverlay {
+    pub fn open_attachment(
+        &mut self,
+        filename: String,
+        mime_type: String,
+        path: PathBuf,
+        bytes: Vec<u8>,
+    ) {
+        let lower_name = filename.to_ascii_lowercase();
+        let is_image = mime_type.starts_with("image/")
+            || lower_name.ends_with(".png")
+            || lower_name.ends_with(".jpg")
+            || lower_name.ends_with(".jpeg")
+            || lower_name.ends_with(".gif")
+            || lower_name.ends_with(".webp");
+        self.filename = filename;
+        self.mime_type = mime_type;
+        self.path = path;
+        self.bytes = bytes;
+        self.is_image = is_image;
+        self.kitty_rendered = false;
+        self.open = true;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.kitty_rendered = false;
+        self.last_rect = None;
+    }
+
+    pub fn render(&mut self, area: Rect, buf: &mut Buffer, kitty_supported: bool) {
+        if !self.open || area.width < 24 || area.height < 8 {
+            return;
+        }
+        let popup = centered_rect(76, 76, area);
+        Clear.render(popup, buf);
+
+        let title = format!(
+            " Attachment: {} ({}) — [o] Open · [Esc] Close ",
+            truncate_width(&self.filename, 32),
+            format_bytes(self.bytes.len() as u64)
+        );
+        let block = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(theme::focused_border_style())
+            .style(theme::modal_bg_style());
+        let inner = block.inner(popup);
+        block.render(popup, buf);
+        self.last_rect = Some(inner);
+
+        if !(self.is_image && kitty_supported) {
+            let mut lines = vec![
+                Line::default(),
+                Line::from(Span::styled(
+                    format!("Saved to: {}", self.path.display()),
+                    theme::text_style(),
+                )),
+                Line::from(Span::styled(
+                    format!("MIME type: {}", self.mime_type),
+                    theme::subtext_style(),
+                )),
+                Line::default(),
+            ];
+            if self.is_image {
+                lines.push(Line::from(Span::styled(
+                    "Inline Kitty graphics preview is unavailable in this terminal.",
+                    theme::warning_style(),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "Press [o] to open externally or [Esc] to close.",
+                theme::info_style(),
+            )));
+            Paragraph::new(lines)
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: false })
+                .style(theme::modal_bg_style())
+                .render(inner, buf);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Help Modal Sections
+// ---------------------------------------------------------------------------
+
+pub fn build_help_sections() -> Vec<HelpSection> {
+    vec![
+        HelpSection::new(
+            "Screen 1 — Inbox List",
+            vec![
+                HelpEntry::new("j / k", "Move cursor down / up"),
+                HelpEntry::new("u / d", "Half-page scroll up / down"),
+                HelpEntry::new("g / G", "Jump to top / bottom"),
+                HelpEntry::new(".", "Jump to next unread thread"),
+                HelpEntry::new("o / Enter", "Open thread (or teaser tab)"),
+                HelpEntry::new("1-8 / Tab / h,l", "Switch inbox tabs"),
+                HelpEntry::new("D", "Dismiss focused teaser card"),
+                HelpEntry::new("v", "Cycle layout (1-Row / 2-Row / Card)"),
+                HelpEntry::new("f", "Toggle unread-only filter"),
+                HelpEntry::new("/", "Live local filter"),
+                HelpEntry::new("S", "Gmail server search modal"),
+                HelpEntry::new("n", "Compose new email"),
+                HelpEntry::new("A", "Archive thread(s)"),
+                HelpEntry::new("c", "Category / label picker"),
+                HelpEntry::new("#", "Move thread(s) to Trash"),
+                HelpEntry::new("*", "Star / unstar thread(s)"),
+                HelpEntry::new("m", "Toggle read / unread"),
+                HelpEntry::new("U", "Undo last Archive / Trash / Read action"),
+                HelpEntry::new(
+                    "x / Ctrl-x / X",
+                    "Toggle select / select all / clear selection",
+                ),
+                HelpEntry::new("O", "Open link picker modal"),
+                HelpEntry::new("y", "Copy thread ID to clipboard (OSC 52)"),
+                HelpEntry::new("R", "Force sync"),
+                HelpEntry::new("L", "Open in-app OAuth Login modal"),
+                HelpEntry::new("Esc", "Clear filter/selection or open Exit modal"),
+            ],
+        ),
+        HelpSection::new(
+            "Screen 2 — Thread Detail",
+            vec![
+                HelpEntry::new("Esc", "Back to Inbox"),
+                HelpEntry::new("j / k", "Scroll down / up"),
+                HelpEntry::new("u / d", "Half-page scroll up / down"),
+                HelpEntry::new("g / G", "Top / bottom of thread"),
+                HelpEntry::new("Ctrl-j / Ctrl-k", "Next / previous thread"),
+                HelpEntry::new("n / p", "Next / previous message (or find match)"),
+                HelpEntry::new("N", "Previous find match"),
+                HelpEntry::new("/", "Find text in thread"),
+                HelpEntry::new("o / E", "Fold/unfold focused / all messages"),
+                HelpEntry::new("Z", "Toggle folded quoted history"),
+                HelpEntry::new("h / l", "Pan wide data tables horizontally"),
+                HelpEntry::new("[ / ]", "Narrow / widen body reading width"),
+                HelpEntry::new("r / a / f", "Reply / Reply All / Forward"),
+                HelpEntry::new("e / v / S / D", "Draft: edit / $EDITOR / send / discard"),
+                HelpEntry::new("Y / M / N", "Calendar invite RSVP (Yes / Maybe / No)"),
+                HelpEntry::new("r / D (Docs)", "Reply to / Resolve Google Docs comment"),
+                HelpEntry::new("i", "Download & preview attachment / image"),
+                HelpEntry::new("A / c / * / #", "Archive / Labels / Star / Trash"),
+                HelpEntry::new("U", "Undo last Archive / Trash / Read action"),
+                HelpEntry::new("m", "Mark unread & return to Inbox"),
+                HelpEntry::new("O / y / R", "Link picker / Copy message ID / Refresh"),
+            ],
+        ),
+        HelpSection::new(
+            "Docked Composer",
+            vec![
+                HelpEntry::new(
+                    "Tab / Shift-Tab",
+                    "Switch fields (To / Cc / Subject / Body)",
+                ),
+                HelpEntry::new("Ctrl-s", "Send email"),
+                HelpEntry::new("Ctrl-o", "Save Gmail draft"),
+                HelpEntry::new("Ctrl-v", "Edit in external $EDITOR"),
+                HelpEntry::new("Ctrl-z", "Toggle quoted reply text"),
+                HelpEntry::new("Ctrl-b", "Toggle Bcc field"),
+                HelpEntry::new("Esc", "Close composer (prompts if modified)"),
+            ],
+        ),
+    ]
+}

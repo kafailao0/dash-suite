@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Environment and secrets
+.env*
+*token*.json
+*client_secret*.json
+*credentials*.json
+*.local.toml
+
+# Local state and cache
+state.json
+cache/
+
+# OS metadata
+.DS_Store

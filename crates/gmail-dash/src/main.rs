@@ -1,0 +1,121 @@
+//! `gmail-dash` CLI entry point and terminal lifecycle.
+
+use std::io;
+use std::path::PathBuf;
+use std::process;
+
+use anyhow::Result;
+use clap::Parser;
+use dash_ui::terminal::{enter_terminal, install_signal_handlers};
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+
+use gmail_dash::app::{cleanup_terminal_on_exit, exit_code_for, App, AppExit};
+use gmail_dash::auth::run_login_flow;
+use gmail_dash::config::{AppPaths, Config};
+
+/// Fast terminal dashboard for Gmail built on `dash-ui`.
+#[derive(Debug, Parser)]
+#[command(name = "gmail-dash", version, about)]
+struct Cli {
+    /// Run headless OAuth 2.0 PKCE login flow (prints authorization URL and `ssh -L` command)
+    #[arg(long)]
+    login: bool,
+
+    /// Opt-in to Google Calendar API scope (for RSVP updates)
+    #[arg(long)]
+    calendar: bool,
+
+    /// Opt-in to Google Drive API scope (for Google Docs comment reply/resolve)
+    #[arg(long)]
+    drive: bool,
+
+    /// Opt-in to Google People API scope (for Google Contacts autocomplete)
+    #[arg(long)]
+    contacts: bool,
+
+    /// Override OAuth loopback listener port (default from config: 8765)
+    #[arg(long)]
+    port: Option<u16>,
+
+    /// Override OAuth client secret JSON path
+    #[arg(long = "client-secret")]
+    client_secret: Option<PathBuf>,
+
+    /// Isolate token, cache, and UI state for a named account
+    #[arg(long)]
+    account: Option<String>,
+
+    /// Open directly to a specific Gmail thread ID on startup
+    #[arg(long)]
+    thread: Option<String>,
+
+    /// Path to a custom config.toml file
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
+#[tokio::main]
+async fn main() {
+    let code = match real_main().await {
+        Ok(c) => c,
+        Err(err) => {
+            cleanup_terminal_on_exit(AppExit::Quit);
+            eprintln!("gmail-dash error: {err:#}");
+            1
+        }
+    };
+    if code != 0 {
+        process::exit(code);
+    }
+}
+
+async fn real_main() -> Result<i32> {
+    let cli = Cli::parse();
+    let paths = AppPaths::resolve(cli.account.as_deref())?;
+    let config_path = cli.config.unwrap_or_else(|| paths.config_file.clone());
+    let mut config = Config::load(&config_path)?;
+
+    if cli.calendar {
+        config.enable_calendar = true;
+    }
+    if cli.drive {
+        config.enable_drive = true;
+    }
+    if cli.contacts {
+        config.enable_contacts = true;
+    }
+    if let Some(port) = cli.port {
+        config.oauth_port = port;
+    }
+    if let Some(secret) = cli.client_secret {
+        config.client_secret_path = Some(secret);
+    }
+
+    if cli.login {
+        run_login_flow(&config, &paths).await?;
+        return Ok(0);
+    }
+
+    let should_exit = install_signal_handlers()?;
+    enter_terminal()?;
+
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+
+    let run_result = {
+        let mut app = App::new(config, config_path, paths, cli.thread)?;
+        app.run(&mut terminal, should_exit).await
+    };
+
+    match run_result {
+        Ok(exit) => {
+            cleanup_terminal_on_exit(exit);
+            Ok(exit_code_for(exit))
+        }
+        Err(err) => {
+            cleanup_terminal_on_exit(AppExit::Quit);
+            Err(err)
+        }
+    }
+}
