@@ -17,7 +17,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::docs_card::{parse_docs_card, DocsCommentCard};
 use crate::gmail::{AttachmentMeta, Label, Message, Thread};
-use crate::ics::{parse_ics_event, IcsEvent, PartStat};
+use crate::ics::{
+    is_calendar_event_ended, parse_calendar_notification, CalendarEventKind, IcsEvent, PartStat,
+};
 use crate::parse::{
     highlight_code_line, parse_message_body, CodeTokenKind, ContentBlock, DataTable, ParsedMessage,
     StyledSpan,
@@ -38,7 +40,12 @@ impl ParsedMsgCache {
     pub fn from_message(msg: &Message) -> Self {
         let bodies = msg.extract_bodies();
         let parsed = parse_message_body(bodies.html.as_deref(), bodies.plain.as_deref());
-        let ics = bodies.calendar_ics.as_deref().and_then(parse_ics_event);
+        let ics = parse_calendar_notification(
+            msg.subject(),
+            bodies.html.as_deref(),
+            bodies.plain.as_deref(),
+            bodies.calendar_ics.as_deref(),
+        );
         let docs = parse_docs_card(
             msg.from(),
             msg.subject(),
@@ -179,6 +186,9 @@ pub fn collect_thread_links(
             if let Some(ref ev) = parsed.ics {
                 if let Some(ref conf) = ev.conference_url {
                     osc8_links.push(LinkItem::new("Join Meeting", conf.clone()));
+                }
+                if let Some(ref cal_url) = ev.calendar_url {
+                    osc8_links.push(LinkItem::new("Open in Google Calendar", cal_url.clone()));
                 }
             }
             if let Some(ref doc) = parsed.docs {
@@ -694,27 +704,66 @@ fn render_ics_card(
     width: usize,
     hyperlinks: &mut HyperlinkRegistry,
 ) {
-    let card_bg = theme::TINT_QUOTE_BG;
+    let ended = is_calendar_event_ended(ev, Local::now());
+    let (kind_label, base_accent) = match ev.kind {
+        CalendarEventKind::Invite => ("Calendar Invite", theme::MOCHA_SAPPHIRE),
+        CalendarEventKind::Updated => ("Updated Event", theme::MOCHA_YELLOW),
+        CalendarEventKind::Canceled => ("Canceled Event", theme::MOCHA_RED),
+    };
+    let accent = if ended {
+        theme::MOCHA_OVERLAY0
+    } else {
+        base_accent
+    };
+    let border_style = Style::default().fg(accent);
+    let text_style = if ended {
+        theme::muted_style()
+    } else {
+        theme::text_style()
+    };
+    let sub_style = if ended {
+        theme::dim_style()
+    } else {
+        theme::subtext_style()
+    };
+    let card_bg = if ended {
+        Color::Reset
+    } else {
+        theme::TINT_QUOTE_BG
+    };
+
+    let title_text = if ended {
+        format!(" {kind_label} (Ended) ")
+    } else {
+        format!(" {kind_label} ")
+    };
     let inner_w = width.saturating_sub(6);
     let border_top = format!(
-        "╭─ Calendar Invite {}╮",
-        "─".repeat(inner_w.saturating_sub(18))
+        "╭─{}{}╮",
+        title_text,
+        "─".repeat(inner_w.saturating_sub(title_text.width() + 1))
     );
     lines.push(Line::from(vec![
         Span::styled(rail, rail_style),
-        Span::styled(border_top, Style::default().fg(theme::MOCHA_SKY)),
+        Span::styled(border_top, border_style),
     ]));
+
+    let mut summary_style = Style::default()
+        .fg(if ended {
+            theme::MOCHA_OVERLAY1
+        } else {
+            theme::MOCHA_TEXT
+        })
+        .bg(card_bg)
+        .add_modifier(Modifier::BOLD);
+    if ev.kind == CalendarEventKind::Canceled {
+        summary_style = summary_style.add_modifier(Modifier::CROSSED_OUT);
+    }
 
     lines.push(Line::from(vec![
         Span::styled(rail, rail_style),
-        Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
-        Span::styled(
-            truncate_width(&ev.summary, inner_w),
-            Style::default()
-                .fg(theme::MOCHA_TEXT)
-                .bg(card_bg)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("│ ", border_style),
+        Span::styled(truncate_width(&ev.summary, inner_w), summary_style),
     ]));
 
     let when = match (ev.start, ev.end) {
@@ -734,38 +783,57 @@ fn render_ics_card(
     if !when.is_empty() {
         lines.push(Line::from(vec![
             Span::styled(rail, rail_style),
-            Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+            Span::styled("│ ", border_style),
             Span::styled("When: ", theme::muted_style()),
-            Span::styled(when, theme::text_style()),
+            Span::styled(when, text_style),
         ]));
+    }
+    for change in &ev.changes {
+        let mut spans = vec![
+            Span::styled(rail, rail_style),
+            Span::styled("│ ", border_style),
+            Span::styled(format!("{}: ", change.field), theme::muted_style()),
+        ];
+        if let Some(ref prev) = change.previous {
+            spans.push(Span::styled(
+                truncate_width(prev, inner_w / 3),
+                theme::muted_style().add_modifier(Modifier::CROSSED_OUT),
+            ));
+            spans.push(Span::styled(" → ", theme::muted_style()));
+        }
+        spans.push(Span::styled(
+            truncate_width(&change.current, inner_w.saturating_sub(14)),
+            Style::default()
+                .fg(if ended {
+                    theme::MOCHA_OVERLAY1
+                } else {
+                    theme::MOCHA_YELLOW
+                })
+                .add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::from(spans));
     }
     if let Some(ref rrule) = ev.rrule {
         lines.push(Line::from(vec![
             Span::styled(rail, rail_style),
-            Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+            Span::styled("│ ", border_style),
             Span::styled("Repeats: ", theme::muted_style()),
-            Span::styled(
-                truncate_width(rrule, inner_w.saturating_sub(10)),
-                theme::subtext_style(),
-            ),
+            Span::styled(truncate_width(rrule, inner_w.saturating_sub(10)), sub_style),
         ]));
     }
     if let Some(ref loc) = ev.location {
         lines.push(Line::from(vec![
             Span::styled(rail, rail_style),
-            Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+            Span::styled("│ ", border_style),
             Span::styled("Where: ", theme::muted_style()),
-            Span::styled(
-                truncate_width(loc, inner_w.saturating_sub(8)),
-                theme::text_style(),
-            ),
+            Span::styled(truncate_width(loc, inner_w.saturating_sub(8)), text_style),
         ]));
     }
     if let Some(ref conf) = ev.conference_url {
         let tag = hyperlinks.register(conf.clone());
         lines.push(Line::from(vec![
             Span::styled(rail, rail_style),
-            Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+            Span::styled("│ ", border_style),
             Span::styled("Meet: ", theme::muted_style()),
             Span::styled(
                 truncate_width(conf, inner_w.saturating_sub(8)),
@@ -781,18 +849,18 @@ fn render_ics_card(
             .unwrap_or_else(|| org.email.clone());
         lines.push(Line::from(vec![
             Span::styled(rail, rail_style),
-            Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+            Span::styled("│ ", border_style),
             Span::styled("Organizer: ", theme::muted_style()),
             Span::styled(
                 truncate_width(&org_str, inner_w.saturating_sub(12)),
-                theme::subtext_style(),
+                sub_style,
             ),
         ]));
     }
     if !ev.attendees.is_empty() {
         lines.push(Line::from(vec![
             Span::styled(rail, rail_style),
-            Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
+            Span::styled("│ ", border_style),
             Span::styled(
                 format!("Attendees ({}):", ev.attendees.len()),
                 theme::muted_style(),
@@ -814,26 +882,39 @@ fn render_ics_card(
                 .unwrap_or_else(|| att.email.clone());
             lines.push(Line::from(vec![
                 Span::styled(rail, rail_style),
-                Span::styled("│   ", Style::default().fg(theme::MOCHA_SKY)),
-                Span::styled(format!("{icon} "), Style::default().fg(icon_color)),
+                Span::styled("│   ", border_style),
                 Span::styled(
-                    truncate_width(&who, inner_w.saturating_sub(6)),
-                    theme::subtext_style(),
+                    format!("{icon} "),
+                    Style::default().fg(if ended {
+                        theme::MOCHA_OVERLAY0
+                    } else {
+                        icon_color
+                    }),
                 ),
+                Span::styled(truncate_width(&who, inner_w.saturating_sub(6)), sub_style),
             ]));
         }
     }
 
-    lines.push(Line::from(vec![
-        Span::styled(rail, rail_style),
-        Span::styled("│ ", Style::default().fg(theme::MOCHA_SKY)),
-        Span::styled("RSVP: [Y] Yes  [M] Maybe  [N] No", theme::key_hint_style()),
-    ]));
+    if ev.kind != CalendarEventKind::Canceled {
+        lines.push(Line::from(vec![
+            Span::styled(rail, rail_style),
+            Span::styled("│ ", border_style),
+            Span::styled(
+                "RSVP: [Y] Yes  [M] Maybe  [N] No",
+                if ended {
+                    theme::muted_style()
+                } else {
+                    theme::key_hint_style()
+                },
+            ),
+        ]));
+    }
 
     let border_bot = format!("╰{}╯", "─".repeat(inner_w));
     lines.push(Line::from(vec![
         Span::styled(rail, rail_style),
-        Span::styled(border_bot, Style::default().fg(theme::MOCHA_SKY)),
+        Span::styled(border_bot, border_style),
     ]));
     lines.push(Line::from(Span::styled(rail, rail_style)));
 }
@@ -1541,5 +1622,77 @@ mod tests {
 
         assert!(state.expanded_msgs.contains(&0));
         assert!(!state.find_match_lines.is_empty());
+    }
+
+    #[test]
+    fn calendar_card_renders_updated_diff_canceled_and_ended_dimming() {
+        let mut reg = HyperlinkRegistry::new();
+        let past = Local::now() - chrono::Duration::hours(3);
+
+        // 1. Updated + ended event with field diff
+        let updated_ev = IcsEvent {
+            uid: "u1".to_string(),
+            summary: "Architecture Sync".to_string(),
+            kind: CalendarEventKind::Updated,
+            end: Some(past),
+            changes: vec![crate::ics::CalendarFieldChange {
+                field: "When".to_string(),
+                previous: Some("10:00".to_string()),
+                current: "11:00".to_string(),
+            }],
+            ..Default::default()
+        };
+        let mut lines = Vec::new();
+        render_ics_card(
+            &mut lines,
+            &updated_ev,
+            "┃ ",
+            Style::default(),
+            80,
+            &mut reg,
+        );
+        let text: String = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Updated Event (Ended)"));
+        assert!(text.contains("10:00"));
+        assert!(text.contains("11:00"));
+
+        // 2. Canceled future event has strikethrough summary and no RSVP line
+        let canceled_ev = IcsEvent {
+            uid: "c1".to_string(),
+            summary: "Canceled Standup".to_string(),
+            kind: CalendarEventKind::Canceled,
+            end: Some(Local::now() + chrono::Duration::hours(2)),
+            ..Default::default()
+        };
+        let mut c_lines = Vec::new();
+        render_ics_card(
+            &mut c_lines,
+            &canceled_ev,
+            "┃ ",
+            Style::default(),
+            80,
+            &mut reg,
+        );
+        let c_text: String = c_lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(c_text.contains("Canceled Event"));
+        assert!(!c_text.contains("RSVP:"));
     }
 }

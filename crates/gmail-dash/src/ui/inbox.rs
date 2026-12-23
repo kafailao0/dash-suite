@@ -16,7 +16,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::config::TabConfig;
 use crate::docs_card::parse_docs_card;
 use crate::gmail::Thread;
-use crate::ics::parse_ics_event;
+use crate::ics::parse_calendar_notification;
 use crate::state::LayoutMode;
 use crate::ui::{
     date_group_for_ms, fit_width, format_participants, format_smart_timestamp, truncate_width,
@@ -603,14 +603,17 @@ fn render_teaser_card(
 fn structured_preview(thread: &Thread) -> Option<String> {
     let msg = thread.latest_message()?;
     let bodies = msg.extract_bodies();
-    if let Some(ref ics_raw) = bodies.calendar_ics {
-        if let Some(ev) = parse_ics_event(ics_raw) {
-            let when = ev
-                .start
-                .map(|s| s.format("%a %b %e %H:%M").to_string())
-                .unwrap_or_default();
-            return Some(format!("📅 {} {}", ev.summary, when));
-        }
+    if let Some(ev) = parse_calendar_notification(
+        msg.subject(),
+        bodies.html.as_deref(),
+        bodies.plain.as_deref(),
+        bodies.calendar_ics.as_deref(),
+    ) {
+        let when = ev
+            .start
+            .map(|s| s.format("%a %b %e %H:%M").to_string())
+            .unwrap_or_default();
+        return Some(format!("📅 {} {}", ev.summary, when));
     }
     if let Some(card) = parse_docs_card(
         msg.from(),

@@ -15,10 +15,15 @@ pub struct OutgoingMessage {
     pub markdown_body: String,
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
+    pub preserved_quote_html: Option<String>,
 }
 
 /// Convert Markdown into HTML using `pulldown-cmark` with tables, strikethrough, and tasklists.
 pub fn markdown_to_html(markdown: &str) -> String {
+    markdown_to_html_with_quote(markdown, None)
+}
+
+fn markdown_to_html_with_quote(markdown: &str, preserved_quote_html: Option<&str>) -> String {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -28,8 +33,13 @@ pub fn markdown_to_html(markdown: &str) -> String {
     let mut body_html = String::new();
     html::push_html(&mut body_html, parser);
 
+    let quote_suffix = preserved_quote_html
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .unwrap_or("");
+
     format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>{body_html}</body></html>"
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><div dir=\"ltr\" style=\"font-family:sans-serif;font-size:14px;line-height:1.5\">{body_html}</div>{quote_suffix}</body></html>"
     )
 }
 
@@ -111,7 +121,8 @@ fn build_raw_mime_with_boundary(msg: &OutgoingMessage, boundary: &str) -> String
     out.push_str("\r\n");
 
     // Part 2: text/html
-    let rendered_html = markdown_to_html(&msg.markdown_body);
+    let rendered_html =
+        markdown_to_html_with_quote(&msg.markdown_body, msg.preserved_quote_html.as_deref());
     out.push_str(&format!("--{boundary}\r\n"));
     out.push_str("Content-Type: text/html; charset=\"UTF-8\"\r\n");
     out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
@@ -185,6 +196,7 @@ mod tests {
                 "<msg-0@example.com>".to_string(),
                 "<msg-1@example.com>".to_string(),
             ],
+            preserved_quote_html: None,
         };
 
         let raw = build_raw_mime_with_boundary(&msg, "test-boundary-123");
@@ -208,5 +220,33 @@ mod tests {
         let gmail_raw = encode_for_gmail_api(&raw);
         let decoded = URL_SAFE_NO_PAD.decode(&gmail_raw).expect("valid base64url");
         assert_eq!(String::from_utf8(decoded).unwrap(), raw);
+    }
+
+    #[test]
+    fn build_raw_mime_wraps_default_gmail_style_and_appends_preserved_quote_html() {
+        let quote = r#"<div class="gmail_quote"><blockquote>Original message</blockquote></div>"#;
+        let msg = OutgoingMessage {
+            to: vec!["alice@example.com".to_string()],
+            subject: "Re: Plan".to_string(),
+            markdown_body: "Sounds **good**!".to_string(),
+            preserved_quote_html: Some(quote.to_string()),
+            ..OutgoingMessage::default()
+        };
+
+        let raw = build_raw_mime_with_boundary(&msg, "b-quote");
+        let html_marker = "Content-Type: text/html; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+        let start = raw.find(html_marker).expect("html part") + html_marker.len();
+        let end = raw[start..].find("\r\n--b-quote--").expect("end boundary") + start;
+        let b64_clean: String = raw[start..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let decoded_html = String::from_utf8(STANDARD.decode(b64_clean).expect("b64")).unwrap();
+
+        assert!(decoded_html.contains(
+            r#"<div dir="ltr" style="font-family:sans-serif;font-size:14px;line-height:1.5">"#
+        ));
+        assert!(decoded_html.contains("<strong>good</strong>"));
+        assert!(decoded_html.contains(quote));
     }
 }

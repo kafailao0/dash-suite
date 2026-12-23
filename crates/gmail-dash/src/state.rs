@@ -1,9 +1,12 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 pub const DEFAULT_READING_WIDTH: u16 = 88;
+pub const CATEGORY_SEEN_DWELL_DURATION: Duration = Duration::from_millis(1500);
 
 /// Active single-column inbox list layout mode persisted between sessions.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -48,6 +51,8 @@ pub struct AppState {
     pub active_tab: usize,
     #[serde(default)]
     pub search_history: Vec<String>,
+    #[serde(default)]
+    pub category_last_seen_epoch: HashMap<String, i64>,
 }
 
 fn default_reading_width() -> u16 {
@@ -63,6 +68,7 @@ impl Default for AppState {
             reading_width: default_reading_width(),
             active_tab: 0,
             search_history: Vec::new(),
+            category_last_seen_epoch: HashMap::new(),
         }
     }
 }
@@ -116,6 +122,33 @@ impl AppState {
         self.search_history.insert(0, trimmed.to_string());
         self.search_history.truncate(50);
     }
+
+    /// Record the latest seen epoch timestamp (seconds) for a category tab after dwell.
+    /// Returns `true` if the stored timestamp was newly inserted or advanced.
+    pub fn mark_category_seen(&mut self, category_name: &str, epoch_secs: i64) -> bool {
+        let key = category_name.trim().to_string();
+        if key.is_empty() {
+            return false;
+        }
+        match self.category_last_seen_epoch.get_mut(&key) {
+            Some(existing) if *existing >= epoch_secs => false,
+            Some(existing) => {
+                *existing = epoch_secs;
+                true
+            }
+            None => {
+                self.category_last_seen_epoch.insert(key, epoch_secs);
+                true
+            }
+        }
+    }
+
+    /// Return the last-seen epoch timestamp (seconds) for a category tab, if recorded.
+    pub fn category_last_seen(&self, category_name: &str) -> Option<i64> {
+        self.category_last_seen_epoch
+            .get(category_name.trim())
+            .copied()
+    }
 }
 
 #[cfg(test)]
@@ -156,5 +189,21 @@ mod tests {
         assert_eq!(state.search_history.len(), 50);
         assert_eq!(state.search_history[0], "query-59");
         assert_eq!(state.search_history[49], "query-10");
+    }
+
+    #[test]
+    fn category_last_seen_tracks_monotonic_epoch() {
+        let mut state = AppState::default();
+        assert_eq!(CATEGORY_SEEN_DWELL_DURATION, Duration::from_millis(1500));
+        assert_eq!(state.category_last_seen("Updates"), None);
+
+        assert!(state.mark_category_seen("Updates", 1_700_000_000));
+        assert_eq!(state.category_last_seen("Updates"), Some(1_700_000_000));
+        // Older or equal timestamp does not overwrite
+        assert!(!state.mark_category_seen("Updates", 1_700_000_000));
+        assert!(!state.mark_category_seen("Updates", 1_600_000_000));
+        // Newer timestamp advances
+        assert!(state.mark_category_seen("Updates", 1_700_000_500));
+        assert_eq!(state.category_last_seen("Updates"), Some(1_700_000_500));
     }
 }

@@ -16,6 +16,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 
 use crate::gmail::Message;
 use crate::mime::OutgoingMessage;
+use crate::parse::{html_to_editable_markdown, split_gmail_quote_html};
 use crate::people::{Contact, ContactDirectory};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +75,7 @@ pub struct ComposerState {
     pub subject: ViInput,
     pub body: ViInput,
     pub quoted_text: Option<String>,
+    pub preserved_quote_html: Option<String>,
     pub include_quote: bool,
     pub dirty: bool,
     pub autocomplete: Vec<Contact>,
@@ -107,6 +109,7 @@ impl ComposerState {
             body: ViInput::new(true, ViMode::Insert)
                 .with_placeholder("Write in Markdown... (Ctrl-s send, Ctrl-v $EDITOR)"),
             quoted_text: None,
+            preserved_quote_html: None,
             include_quote: false,
             dirty: false,
             autocomplete: Vec::new(),
@@ -255,7 +258,19 @@ impl ComposerState {
         }
         self.subject.set_text(msg.subject());
         let bodies = msg.extract_bodies();
-        let body_text = bodies.plain.unwrap_or_else(|| msg.snippet.clone());
+        let body_text = if let Some(ref html) = bodies.html {
+            let (main_html, quote_html) = split_gmail_quote_html(html);
+            self.preserved_quote_html = quote_html;
+            self.include_quote = self.preserved_quote_html.is_some();
+            let md = html_to_editable_markdown(&main_html);
+            if md.trim().is_empty() {
+                bodies.plain.unwrap_or_else(|| msg.snippet.clone())
+            } else {
+                md
+            }
+        } else {
+            bodies.plain.unwrap_or_else(|| msg.snippet.clone())
+        };
         self.body.set_text(&body_text);
         self.focus = ComposerField::Body;
         self.body.set_mode(ViMode::Insert);
@@ -342,6 +357,11 @@ impl ComposerState {
             markdown_body,
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
+            preserved_quote_html: if self.include_quote {
+                self.preserved_quote_html.clone()
+            } else {
+                None
+            },
         }
     }
 
@@ -354,7 +374,7 @@ impl ComposerState {
                 KeyCode::Char('o') => return ComposerAction::SaveDraft,
                 KeyCode::Char('v') => return ComposerAction::OpenExternalEditor,
                 KeyCode::Char('z') => {
-                    if self.quoted_text.is_some() {
+                    if self.quoted_text.is_some() || self.preserved_quote_html.is_some() {
                         self.include_quote = !self.include_quote;
                         self.dirty = true;
                     }
@@ -598,7 +618,7 @@ impl ComposerState {
                 } else {
                     "Include Quote"
                 },
-                self.quoted_text.is_some(),
+                self.quoted_text.is_some() || self.preserved_quote_html.is_some(),
             ),
             KeyHint::enabled("Ctrl-b", "Bcc"),
             KeyHint::enabled("Esc", "Close"),
@@ -617,7 +637,7 @@ impl ComposerState {
             ViMode::Insert => "INSERT",
             ViMode::Normal => "NORMAL",
         };
-        let quote_indicator = if self.quoted_text.is_some() {
+        let quote_indicator = if self.quoted_text.is_some() || self.preserved_quote_html.is_some() {
             if self.include_quote {
                 " · Quote: ON"
             } else {
@@ -816,5 +836,61 @@ mod tests {
         assert_eq!(c.bcc.text(), "audit@example.com");
         assert_eq!(c.subject.text(), "Weekly Sync");
         assert_eq!(c.body.text(), "Hello **team**,\n\n- Update 1");
+    }
+
+    #[test]
+    fn open_edit_draft_converts_html_to_markdown_and_preserves_quote_html() {
+        use crate::gmail::{Header, MessagePart, MessagePartBody};
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+
+        let html = r#"<p>Hello <strong>Alice</strong></p><div class="gmail_quote"><p>On Mon, Bob wrote:</p></div>"#;
+        let msg = Message {
+            id: "m_draft".to_string(),
+            thread_id: "t1".to_string(),
+            label_ids: vec!["DRAFT".to_string()],
+            snippet: "Hello Alice".to_string(),
+            history_id: None,
+            internal_date: None,
+            payload: Some(MessagePart {
+                part_id: None,
+                mime_type: Some("text/html".to_string()),
+                filename: None,
+                headers: vec![
+                    Header {
+                        name: "To".to_string(),
+                        value: "alice@example.com".to_string(),
+                    },
+                    Header {
+                        name: "Subject".to_string(),
+                        value: "Re: Plan".to_string(),
+                    },
+                ],
+                body: Some(MessagePartBody {
+                    attachment_id: None,
+                    size: html.len() as u64,
+                    data: Some(URL_SAFE_NO_PAD.encode(html.as_bytes())),
+                }),
+                parts: Vec::new(),
+            }),
+            size_estimate: None,
+        };
+
+        let mut c = ComposerState::new();
+        c.open_edit_draft("t1", &msg, Some("d1".to_string()));
+        assert!(c.body.text().contains("**Alice**"));
+        assert!(c.preserved_quote_html.is_some());
+        assert!(c.include_quote);
+
+        let outgoing = c.build_outgoing(Some("me@example.com".to_string()));
+        assert!(outgoing
+            .preserved_quote_html
+            .as_deref()
+            .is_some_and(|q| q.contains("gmail_quote")));
+
+        // Toggling include_quote off omits preserved_quote_html
+        c.include_quote = false;
+        let outgoing_no_quote = c.build_outgoing(Some("me@example.com".to_string()));
+        assert!(outgoing_no_quote.preserved_quote_html.is_none());
     }
 }

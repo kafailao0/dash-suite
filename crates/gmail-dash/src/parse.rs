@@ -1658,6 +1658,265 @@ fn blocks_contain_query(blocks: &[ContentBlock], needle: &str, include_quotes: b
     false
 }
 
+/// Split an HTML draft/message body at the first `<div ... class="...gmail_quote..." ...>`
+/// container, returning `(editable_main_html, Some(quote_html))` or `(html.to_string(), None)`.
+pub fn split_gmail_quote_html(html: &str) -> (String, Option<String>) {
+    static QUOTE_DIV_RE: OnceLock<Regex> = OnceLock::new();
+    let re = QUOTE_DIV_RE.get_or_init(|| {
+        Regex::new(r#"(?i)<div\b[^>]*\bclass\s*=\s*(?:"[^"]*\bgmail_quote\b[^"]*"|'[^']*\bgmail_quote\b[^']*'|\bgmail_quote\b)[^>]*>"#)
+            .expect("valid gmail_quote regex")
+    });
+    if let Some(mat) = re.find(html) {
+        let main = html[..mat.start()].trim().to_string();
+        let quote = html[mat.start()..].trim().to_string();
+        if !quote.is_empty() {
+            return (main, Some(quote));
+        }
+    }
+    (html.to_string(), None)
+}
+
+/// Convert an HTML draft body into clean editable Markdown (`h1`-`h6`, `**bold**`, `*italic*`,
+/// `~~strikethrough~~`, inline/fenced code, `[text](href)` links, lists, blockquotes).
+pub fn html_to_editable_markdown(html: &str) -> String {
+    let doc = Html::parse_document(html);
+    let mut out = String::new();
+    let body_sel = Selector::parse("body").expect("valid body selector");
+    if let Some(body) = doc.select(&body_sel).next() {
+        render_md_children(body, &mut out, 0);
+    } else {
+        render_md_children(doc.root_element(), &mut out, 0);
+    }
+
+    // Collapse runs of >2 newlines and trim leading/trailing blank lines
+    let mut cleaned = String::with_capacity(out.len());
+    let mut consecutive_nl = 0usize;
+    for ch in out.chars() {
+        if ch == '\n' {
+            consecutive_nl += 1;
+            if consecutive_nl <= 2 {
+                cleaned.push('\n');
+            }
+        } else {
+            consecutive_nl = 0;
+            cleaned.push(ch);
+        }
+    }
+    cleaned.trim().to_string()
+}
+
+fn render_md_children(parent: ElementRef<'_>, out: &mut String, list_depth: usize) {
+    for child in parent.children() {
+        match child.value() {
+            Node::Text(t) => {
+                let text = collapse_whitespace_preserving_edges(&t.text);
+                if !text.is_empty() {
+                    if text == " " && (out.is_empty() || out.ends_with(['\n', ' '])) {
+                        continue;
+                    }
+                    out.push_str(&text);
+                }
+            }
+            Node::Element(_) => {
+                if let Some(el) = ElementRef::wrap(child) {
+                    render_md_element(el, out, list_depth);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn render_md_element(el: ElementRef<'_>, out: &mut String, list_depth: usize) {
+    let tag = el.value().name().to_ascii_lowercase();
+    if matches!(
+        tag.as_str(),
+        "style" | "script" | "head" | "title" | "meta" | "link" | "noscript"
+    ) {
+        return;
+    }
+
+    match tag.as_str() {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            ensure_blank_line(out);
+            let level = tag[1..].parse::<usize>().unwrap_or(1).clamp(1, 6);
+            for _ in 0..level {
+                out.push('#');
+            }
+            out.push(' ');
+            let mut inner = String::new();
+            render_md_children(el, &mut inner, list_depth);
+            out.push_str(inner.trim());
+            out.push_str("\n\n");
+        }
+        "p" | "div" => {
+            ensure_blank_line(out);
+            let before = out.len();
+            render_md_children(el, out, list_depth);
+            if out.len() > before {
+                ensure_blank_line(out);
+            }
+        }
+        "br" => {
+            out.push('\n');
+        }
+        "hr" => {
+            ensure_blank_line(out);
+            out.push_str("---\n\n");
+        }
+        "strong" | "b" => {
+            let mut inner = String::new();
+            render_md_children(el, &mut inner, list_depth);
+            let trimmed = inner.trim();
+            if !trimmed.is_empty() {
+                out.push_str("**");
+                out.push_str(trimmed);
+                out.push_str("**");
+            }
+        }
+        "em" | "i" => {
+            let mut inner = String::new();
+            render_md_children(el, &mut inner, list_depth);
+            let trimmed = inner.trim();
+            if !trimmed.is_empty() {
+                out.push('*');
+                out.push_str(trimmed);
+                out.push('*');
+            }
+        }
+        "del" | "s" | "strike" => {
+            let mut inner = String::new();
+            render_md_children(el, &mut inner, list_depth);
+            let trimmed = inner.trim();
+            if !trimmed.is_empty() {
+                out.push_str("~~");
+                out.push_str(trimmed);
+                out.push_str("~~");
+            }
+        }
+        "code" => {
+            let text = el.text().collect::<String>();
+            if !text.is_empty() {
+                out.push('`');
+                out.push_str(&text);
+                out.push('`');
+            }
+        }
+        "pre" => {
+            ensure_blank_line(out);
+            let code = el.text().collect::<String>();
+            let trimmed = code.trim_matches('\n');
+            out.push_str("```\n");
+            out.push_str(trimmed);
+            out.push_str("\n```\n\n");
+        }
+        "a" => {
+            let href = el.value().attr("href").map(str::trim).unwrap_or("");
+            let mut inner = String::new();
+            render_md_children(el, &mut inner, list_depth);
+            let label = inner.trim();
+            if !href.is_empty() && !href.starts_with("javascript:") {
+                if label.is_empty() || label == href {
+                    out.push_str(href);
+                } else {
+                    out.push('[');
+                    out.push_str(label);
+                    out.push_str("](");
+                    out.push_str(href);
+                    out.push(')');
+                }
+            } else {
+                out.push_str(label);
+            }
+        }
+        "ul" | "ol" => {
+            let ordered = tag == "ol";
+            if list_depth == 0 {
+                ensure_blank_line(out);
+            } else if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            let mut idx = 1usize;
+            for child in el.children() {
+                if let Some(li) = ElementRef::wrap(child) {
+                    if li.value().name().eq_ignore_ascii_case("li") {
+                        for _ in 0..list_depth {
+                            out.push_str("  ");
+                        }
+                        if ordered {
+                            out.push_str(&format!("{idx}. "));
+                            idx += 1;
+                        } else {
+                            out.push_str("- ");
+                        }
+                        let mut item_buf = String::new();
+                        let mut nested = Vec::new();
+                        for li_child in li.children() {
+                            if let Some(sub) = ElementRef::wrap(li_child) {
+                                let sn = sub.value().name().to_ascii_lowercase();
+                                if sn == "ul" || sn == "ol" {
+                                    nested.push(sub);
+                                    continue;
+                                }
+                            }
+                            match li_child.value() {
+                                Node::Text(t) => {
+                                    let txt = collapse_whitespace_preserving_edges(&t.text);
+                                    if !txt.is_empty() {
+                                        item_buf.push_str(&txt);
+                                    }
+                                }
+                                Node::Element(_) => {
+                                    if let Some(sub_el) = ElementRef::wrap(li_child) {
+                                        render_md_element(sub_el, &mut item_buf, list_depth + 1);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        out.push_str(item_buf.trim());
+                        out.push('\n');
+                        for n in nested {
+                            render_md_element(n, out, list_depth + 1);
+                        }
+                    }
+                }
+            }
+            if list_depth == 0 {
+                out.push('\n');
+            }
+        }
+        "blockquote" => {
+            ensure_blank_line(out);
+            let mut inner = String::new();
+            render_md_children(el, &mut inner, list_depth);
+            for line in inner.trim().lines() {
+                out.push_str("> ");
+                out.push_str(line.trim());
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        _ => {
+            render_md_children(el, out, list_depth);
+        }
+    }
+}
+
+fn ensure_blank_line(out: &mut String) {
+    if out.is_empty() {
+        return;
+    }
+    if out.ends_with("\n\n") {
+        return;
+    }
+    if out.ends_with('\n') {
+        out.push('\n');
+    } else {
+        out.push_str("\n\n");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2002,5 +2261,50 @@ mod tests {
             "nonexistent",
             true
         ));
+    }
+
+    #[test]
+    fn split_gmail_quote_html_separates_main_body_and_quote() {
+        let html = r#"<div dir="ltr">My draft reply</div><div class="gmail_quote"><blockquote class="gmail_quote">Earlier</blockquote></div>"#;
+        let (main, quote) = split_gmail_quote_html(html);
+        assert_eq!(main, r#"<div dir="ltr">My draft reply</div>"#);
+        assert_eq!(
+            quote.as_deref(),
+            Some(
+                r#"<div class="gmail_quote"><blockquote class="gmail_quote">Earlier</blockquote></div>"#
+            )
+        );
+
+        let no_quote = "<p>Fresh email</p>";
+        assert_eq!(
+            split_gmail_quote_html(no_quote),
+            (no_quote.to_string(), None)
+        );
+    }
+
+    #[test]
+    fn html_to_editable_markdown_preserves_formatting_lists_code_links_and_quotes() {
+        let html = r#"
+        <html><body>
+          <h2>Status Update</h2>
+          <p>Shipped <strong>v2</strong> with <em>fast</em> <code>sync</code> and <del>old</del> <a href="https://example.com">docs</a>.</p>
+          <ul><li>First</li><li>Second</li></ul>
+          <ol><li>Step A</li><li>Step B</li></ol>
+          <pre><code>let x = 1;</code></pre>
+          <blockquote>Quoted note</blockquote>
+        </body></html>
+        "#;
+
+        let md = html_to_editable_markdown(html);
+        assert!(md.contains("## Status Update"));
+        assert!(md.contains("**v2**"));
+        assert!(md.contains("*fast*"));
+        assert!(md.contains("`sync`"));
+        assert!(md.contains("~~old~~"));
+        assert!(md.contains("[docs](https://example.com)"));
+        assert!(md.contains("- First\n- Second"));
+        assert!(md.contains("1. Step A\n2. Step B"));
+        assert!(md.contains("```\nlet x = 1;\n```"));
+        assert!(md.contains("> Quoted note"));
     }
 }

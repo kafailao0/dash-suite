@@ -1,8 +1,12 @@
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine;
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use regex::Regex;
+use scraper::{Html, Selector};
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use url::Url;
 
 /// Attendee participation status (`PARTSTAT`) from RFC 5545.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +57,24 @@ pub struct IcsAttendee {
     pub role: Option<String>,
 }
 
-/// Parsed RFC 5545 `VEVENT` calendar invite.
+/// Classification of a calendar invitation or notification email.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CalendarEventKind {
+    #[default]
+    Invite,
+    Updated,
+    Canceled,
+}
+
+/// A single changed field reported in an updated calendar notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarFieldChange {
+    pub field: String,
+    pub previous: Option<String>,
+    pub current: String,
+}
+
+/// Parsed RFC 5545 `VEVENT` calendar invite or HTML/plain calendar notification.
 #[derive(Debug, Clone, Default)]
 pub struct IcsEvent {
     pub uid: String,
@@ -71,12 +92,17 @@ pub struct IcsEvent {
     pub attendees: Vec<IcsAttendee>,
     pub status: Option<String>,
     pub method: Option<String>,
+    pub kind: CalendarEventKind,
+    pub changes: Vec<CalendarFieldChange>,
+    pub calendar_url: Option<String>,
+    pub decoded_event_id: Option<String>,
 }
 
 /// Parse the first `VEVENT` from an `.ics` / `text/calendar` payload.
 pub fn parse_ics_event(raw: &str) -> Option<IcsEvent> {
     let lines = unfold_ics_lines(raw);
     let mut method: Option<String> = None;
+    let mut sequence: u32 = 0;
     let mut in_vevent = false;
     let mut found_vevent = false;
     let mut event = IcsEvent::default();
@@ -134,6 +160,11 @@ pub fn parse_ics_event(raw: &str) -> Option<IcsEvent> {
             }
             "RRULE" => event.rrule = Some(value.to_string()),
             "STATUS" => event.status = Some(value.to_string()),
+            "SEQUENCE" => {
+                if let Ok(seq) = value.trim().parse::<u32>() {
+                    sequence = seq;
+                }
+            }
             "ORGANIZER" => {
                 let email = strip_mailto(value);
                 let cn = params.get("CN").map(|v| unescape_ics_text(v));
@@ -167,6 +198,19 @@ pub fn parse_ics_event(raw: &str) -> Option<IcsEvent> {
     }
 
     event.method = method;
+    event.kind = if event
+        .method
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("CANCEL"))
+        || event.status.as_deref().is_some_and(|s| {
+            s.eq_ignore_ascii_case("CANCELLED") || s.eq_ignore_ascii_case("CANCELED")
+        }) {
+        CalendarEventKind::Canceled
+    } else if sequence > 0 {
+        CalendarEventKind::Updated
+    } else {
+        CalendarEventKind::Invite
+    };
 
     // Fallback: extract Meet/Zoom/Teams/Webex URL from location or description if not explicit
     if event.conference_url.is_none() {
@@ -348,6 +392,458 @@ fn extract_conference_url(text: &str) -> Option<String> {
     re.find(text).map(|m| m.as_str().to_string())
 }
 
+/// Decode a Google Calendar `eid` query parameter (base64url/standard base64) into
+/// `(event_id, optional_calendar_id)`.
+pub fn decode_google_calendar_eid(eid: &str) -> Option<(String, Option<String>)> {
+    let cleaned: String = eid.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(&cleaned)
+        .or_else(|_| URL_SAFE.decode(&cleaned))
+        .or_else(|_| STANDARD_NO_PAD.decode(&cleaned))
+        .or_else(|_| STANDARD.decode(&cleaned))
+        .ok()?;
+    let decoded = String::from_utf8(bytes).ok()?;
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let event_id = parts.next()?.to_string();
+    let calendar_id = parts.next().map(ToString::to_string);
+    Some((event_id, calendar_id))
+}
+
+/// Returns `true` when the calendar event's end time (or start time if end is absent)
+/// is strictly before `now`.
+pub fn is_calendar_event_ended(event: &IcsEvent, now: DateTime<Local>) -> bool {
+    event.end.or(event.start).is_some_and(|dt| dt < now)
+}
+
+/// Parse a calendar invite or notification email, preferring `.ics` when present and falling
+/// back to HTML/plain Google Calendar notification parsing (including `Updated` field diffs,
+/// `Canceled` status, and `eid` link decoding).
+pub fn parse_calendar_notification(
+    subject: &str,
+    html: Option<&str>,
+    plain: Option<&str>,
+    ics_raw: Option<&str>,
+) -> Option<IcsEvent> {
+    let subject_kind = detect_subject_kind(subject);
+    let combined_body = format!(
+        "{}\n{}",
+        html.unwrap_or_default(),
+        plain.unwrap_or_default()
+    );
+    let (calendar_url, decoded_event_id) = extract_calendar_eid_link(&combined_body);
+    let changes = extract_calendar_changes(html, plain);
+
+    if let Some(raw) = ics_raw {
+        if let Some(mut ev) = parse_ics_event(raw) {
+            if let Some(sk) = subject_kind {
+                if ev.kind == CalendarEventKind::Invite || sk == CalendarEventKind::Canceled {
+                    ev.kind = sk;
+                }
+            }
+            if !changes.is_empty() {
+                if ev.kind == CalendarEventKind::Invite {
+                    ev.kind = CalendarEventKind::Updated;
+                }
+                ev.changes = changes;
+            }
+            if ev.calendar_url.is_none() {
+                ev.calendar_url = calendar_url;
+            }
+            if ev.decoded_event_id.is_none() {
+                ev.decoded_event_id = decoded_event_id;
+            }
+            if ev.conference_url.is_none() {
+                ev.conference_url = extract_conference_url(&combined_body);
+            }
+            return Some(ev);
+        }
+    }
+
+    // Fallback: HTML/plain calendar notification without an attached `.ics` part
+    if subject_kind.is_none() && calendar_url.is_none() {
+        return None;
+    }
+
+    let kind = subject_kind.unwrap_or(if !changes.is_empty() {
+        CalendarEventKind::Updated
+    } else {
+        CalendarEventKind::Invite
+    });
+
+    let summary = extract_summary_from_subject(subject);
+    let plain_text = plain
+        .map(ToString::to_string)
+        .unwrap_or_else(|| html.map(strip_html_to_lines).unwrap_or_default());
+
+    let when_line = extract_labeled_field(&plain_text, &["when", "time"]);
+    let where_line = extract_labeled_field(&plain_text, &["where", "location"]);
+    let organizer_line = extract_labeled_field(&plain_text, &["organizer", "who"]);
+    let (start, end) = when_line
+        .as_deref()
+        .map(parse_human_time_range)
+        .unwrap_or((None, None));
+
+    let organizer = organizer_line.as_deref().and_then(parse_person_line);
+    let attendees = extract_attendees_from_text(&plain_text);
+    let conference_url = extract_conference_url(&combined_body);
+
+    Some(IcsEvent {
+        uid: decoded_event_id.clone().unwrap_or_default(),
+        summary,
+        description: None,
+        location: where_line,
+        conference_url,
+        start,
+        end,
+        start_raw: when_line,
+        end_raw: None,
+        all_day: false,
+        rrule: None,
+        organizer,
+        attendees,
+        status: match kind {
+            CalendarEventKind::Canceled => Some("CANCELLED".to_string()),
+            _ => Some("CONFIRMED".to_string()),
+        },
+        method: match kind {
+            CalendarEventKind::Canceled => Some("CANCEL".to_string()),
+            _ => Some("REQUEST".to_string()),
+        },
+        kind,
+        changes,
+        calendar_url,
+        decoded_event_id,
+    })
+}
+
+fn detect_subject_kind(subject: &str) -> Option<CalendarEventKind> {
+    let lower = subject.trim().to_ascii_lowercase();
+    if lower.starts_with("canceled event:")
+        || lower.starts_with("cancelled event:")
+        || lower.starts_with("canceled:")
+        || lower.starts_with("cancelled:")
+    {
+        return Some(CalendarEventKind::Canceled);
+    }
+    if lower.starts_with("updated invitation:")
+        || lower.starts_with("updated invitation with note:")
+        || lower.starts_with("updated event:")
+    {
+        return Some(CalendarEventKind::Updated);
+    }
+    if lower.starts_with("invitation:") || lower.starts_with("invitation with note:") {
+        return Some(CalendarEventKind::Invite);
+    }
+    None
+}
+
+fn extract_summary_from_subject(subject: &str) -> String {
+    let mut s = subject.trim();
+    for prefix in [
+        "Updated invitation with note:",
+        "Updated invitation:",
+        "Updated event:",
+        "Canceled event:",
+        "Cancelled event:",
+        "Canceled:",
+        "Cancelled:",
+        "Invitation with note:",
+        "Invitation:",
+    ] {
+        if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            s = s[prefix.len()..].trim();
+            break;
+        }
+    }
+    // Strip trailing "@ Thu May 1, 2026 ..." date suffix common in Google Calendar subjects
+    if let Some((head, _)) = s.split_once(" @ ") {
+        let trimmed = head.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if s.is_empty() {
+        "Calendar Event".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn extract_calendar_eid_link(text: &str) -> (Option<String>, Option<String>) {
+    static CAL_LINK_RE: OnceLock<Regex> = OnceLock::new();
+    let re = CAL_LINK_RE.get_or_init(|| {
+        Regex::new(r#"https?://calendar\.google\.com/calendar/event\?[^\s"'<>]+"#)
+            .expect("valid calendar link regex")
+    });
+    for mat in re.find_iter(text) {
+        let url_str = mat.as_str().replace("&amp;", "&");
+        if let Ok(url) = Url::parse(&url_str) {
+            if let Some((_, eid)) = url.query_pairs().find(|(k, _)| k == "eid") {
+                let decoded = decode_google_calendar_eid(&eid).map(|(id, _)| id);
+                return (Some(url_str), decoded);
+            }
+        }
+    }
+    (None, None)
+}
+
+fn extract_calendar_changes(html: Option<&str>, plain: Option<&str>) -> Vec<CalendarFieldChange> {
+    let mut changes = Vec::new();
+
+    // 1. HTML strikethrough diff detection (<del> / <s> / line-through next to current value)
+    if let Some(h) = html {
+        let doc = Html::parse_document(h);
+        let row_sel = Selector::parse("tr, p, div").expect("valid selector");
+        let del_sel =
+            Selector::parse("del, s, strike, [style*='line-through']").expect("valid selector");
+
+        for row in doc.select(&row_sel) {
+            // Only inspect leaf-ish rows that contain a strikethrough element
+            let Some(del_el) = row.select(&del_sel).next() else {
+                continue;
+            };
+            if row.select(&row_sel).count() > 3 {
+                continue;
+            }
+            let prev = collapse_ws(&del_el.text().collect::<String>());
+            let full = collapse_ws(&row.text().collect::<String>());
+            if prev.is_empty() || full.len() <= prev.len() {
+                continue;
+            }
+
+            let lower_full = full.to_ascii_lowercase();
+            let field = if lower_full.contains("when") || lower_full.contains("time") {
+                "When"
+            } else if lower_full.contains("where") || lower_full.contains("location") {
+                "Where"
+            } else if lower_full.contains("summary") || lower_full.contains("title") {
+                "Title"
+            } else {
+                "Changed"
+            };
+
+            // Remove the label and previous value to isolate the new value
+            let mut remainder = full.replace(&prev, "").trim().to_string();
+            for prefix in [
+                "When:",
+                "When",
+                "Where:",
+                "Where",
+                "Time:",
+                "Location:",
+                "Changed:",
+            ] {
+                if remainder.len() >= prefix.len()
+                    && remainder[..prefix.len()].eq_ignore_ascii_case(prefix)
+                {
+                    remainder = remainder[prefix.len()..].trim().to_string();
+                }
+            }
+            let current = remainder
+                .trim_matches([':', '→', '-', ' '])
+                .trim()
+                .to_string();
+            if !current.is_empty()
+                && !changes
+                    .iter()
+                    .any(|c: &CalendarFieldChange| c.field == field && c.current == current)
+            {
+                changes.push(CalendarFieldChange {
+                    field: field.to_string(),
+                    previous: Some(prev),
+                    current,
+                });
+            }
+        }
+    }
+
+    // 2. Plain text "Changed:" / "When: <new> (was <old>)" fallback
+    if changes.is_empty() {
+        if let Some(p) = plain {
+            for line in p.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = strip_prefix_ci(trimmed, "Changed:") {
+                    let rest = rest.trim();
+                    if let Some((field, val)) = rest.split_once(':') {
+                        let f = field.trim();
+                        let v = val.trim();
+                        if !f.is_empty() && !v.is_empty() {
+                            changes.push(CalendarFieldChange {
+                                field: f.to_string(),
+                                previous: None,
+                                current: v.to_string(),
+                            });
+                        }
+                    } else if !rest.is_empty() {
+                        changes.push(CalendarFieldChange {
+                            field: "Changed".to_string(),
+                            previous: None,
+                            current: rest.to_string(),
+                        });
+                    }
+                } else if let Some((left, right)) = trimmed.split_once("->") {
+                    if let Some((field, prev)) = left.split_once(':') {
+                        let f = field.trim();
+                        let prev = prev.trim();
+                        let curr = right.trim();
+                        if !f.is_empty() && !prev.is_empty() && !curr.is_empty() {
+                            changes.push(CalendarFieldChange {
+                                field: f.to_string(),
+                                previous: Some(prev.to_string()),
+                                current: curr.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    changes
+}
+
+fn strip_html_to_lines(html: &str) -> String {
+    let doc = Html::parse_document(html);
+    let mut lines = Vec::new();
+    for text in doc.root_element().text() {
+        let t = text.trim();
+        if !t.is_empty() {
+            lines.push(t);
+        }
+    }
+    lines.join("\n")
+}
+
+fn extract_labeled_field(text: &str, labels: &[&str]) -> Option<String> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    for (idx, line) in lines.iter().enumerate() {
+        for label in labels {
+            let with_colon = format!("{label}:");
+            if let Some(rest) = strip_prefix_ci(line, &with_colon) {
+                let val = rest.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+                if let Some(next) = lines.get(idx + 1).filter(|l| !l.is_empty()) {
+                    return Some((*next).to_string());
+                }
+            } else if line.eq_ignore_ascii_case(label) {
+                if let Some(next) = lines.get(idx + 1).filter(|l| !l.is_empty()) {
+                    return Some((*next).to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_person_line(raw: &str) -> Option<IcsPerson> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if lt < gt {
+            let email = trimmed[lt + 1..gt].trim().to_string();
+            let name_raw = trimmed[..lt].trim().trim_matches('"');
+            let name = if name_raw.is_empty() {
+                None
+            } else {
+                Some(name_raw.to_string())
+            };
+            if email.contains('@') {
+                return Some(IcsPerson { name, email });
+            }
+        }
+    }
+    if trimmed.contains('@') {
+        return Some(IcsPerson {
+            name: None,
+            email: trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or(trimmed)
+                .to_string(),
+        });
+    }
+    Some(IcsPerson {
+        name: Some(trimmed.to_string()),
+        email: String::new(),
+    })
+}
+
+fn extract_attendees_from_text(text: &str) -> Vec<IcsAttendee> {
+    static EMAIL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = EMAIL_RE.get_or_init(|| {
+        Regex::new(r#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#).expect("email regex")
+    });
+
+    let mut out = Vec::new();
+    let mut in_guests = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("guests")
+            || lower.starts_with("who:")
+            || lower.starts_with("attendees")
+        {
+            in_guests = true;
+        } else if in_guests
+            && (trimmed.is_empty() || lower.starts_with("where:") || lower.starts_with("when:"))
+        {
+            in_guests = false;
+        }
+        if in_guests {
+            for mat in re.find_iter(trimmed) {
+                let email = mat.as_str().to_string();
+                if !out
+                    .iter()
+                    .any(|a: &IcsAttendee| a.email.eq_ignore_ascii_case(&email))
+                {
+                    out.push(IcsAttendee {
+                        name: None,
+                        email,
+                        partstat: PartStat::NeedsAction,
+                        role: None,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_human_time_range(raw: &str) -> (Option<DateTime<Local>>, Option<DateTime<Local>>) {
+    // Support ISO-like dates such as "2026-05-01 10:00 - 10:30" or "2026-05-01T10:00:00Z"
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw.trim()) {
+        return (Some(dt.with_timezone(&Local)), None);
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M") {
+        let dt = Local.from_local_datetime(&naive).earliest();
+        return (dt, None);
+    }
+    (None, None)
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +932,100 @@ END:VCALENDAR\n";
         let ev2 = parse_ics_event(all_day_ics).expect("all-day event");
         assert!(ev2.all_day);
         assert!(ev2.start.is_some());
+    }
+
+    #[test]
+    fn decode_google_calendar_eid_decodes_event_and_calendar_ids() {
+        let eid = URL_SAFE_NO_PAD.encode("evt_abc123 user@example.com");
+        assert_eq!(
+            decode_google_calendar_eid(&eid),
+            Some((
+                "evt_abc123".to_string(),
+                Some("user@example.com".to_string())
+            ))
+        );
+        let eid_only = STANDARD.encode("evt_solo_99");
+        assert_eq!(
+            decode_google_calendar_eid(&eid_only),
+            Some(("evt_solo_99".to_string(), None))
+        );
+        assert_eq!(decode_google_calendar_eid("   "), None);
+    }
+
+    #[test]
+    fn is_calendar_event_ended_compares_end_or_start_against_now() {
+        let now = Local::now();
+        let past_ev = IcsEvent {
+            start: Some(now - chrono::Duration::hours(2)),
+            end: Some(now - chrono::Duration::hours(1)),
+            ..IcsEvent::default()
+        };
+        assert!(is_calendar_event_ended(&past_ev, now));
+
+        let future_ev = IcsEvent {
+            start: Some(now + chrono::Duration::hours(1)),
+            end: Some(now + chrono::Duration::hours(2)),
+            ..IcsEvent::default()
+        };
+        assert!(!is_calendar_event_ended(&future_ev, now));
+
+        let ongoing_ev = IcsEvent {
+            start: Some(now - chrono::Duration::minutes(15)),
+            end: Some(now + chrono::Duration::minutes(15)),
+            ..IcsEvent::default()
+        };
+        assert!(!is_calendar_event_ended(&ongoing_ev, now));
+    }
+
+    #[test]
+    fn parse_calendar_notification_handles_html_fallback_updated_diffs_and_canceled() {
+        let eid = URL_SAFE_NO_PAD.encode("evt_777 team@example.com");
+        let html = format!(
+            r#"<html><body>
+              <table>
+                <tr><td>When</td><td><del>Thu May 1, 10:00am</del> Fri May 2, 2:00pm</td></tr>
+                <tr><td>Where</td><td>Room B / https://meet.google.com/xyz-abcd-efg</td></tr>
+              </table>
+              <a href="https://calendar.google.com/calendar/event?action=VIEW&amp;eid={eid}">View on Google Calendar</a>
+            </body></html>"#
+        );
+
+        let updated = parse_calendar_notification(
+            "Updated invitation: Design Review @ Fri May 2, 2026 2pm",
+            Some(&html),
+            None,
+            None,
+        )
+        .expect("should parse updated html notification");
+        assert_eq!(updated.kind, CalendarEventKind::Updated);
+        assert_eq!(updated.summary, "Design Review");
+        assert_eq!(updated.decoded_event_id.as_deref(), Some("evt_777"));
+        assert!(updated.calendar_url.is_some());
+        assert_eq!(
+            updated.conference_url.as_deref(),
+            Some("https://meet.google.com/xyz-abcd-efg")
+        );
+        assert!(updated.changes.iter().any(|c| {
+            c.field == "When"
+                && c.previous.as_deref() == Some("Thu May 1, 10:00am")
+                && c.current.contains("Fri May 2, 2:00pm")
+        }));
+
+        let canceled = parse_calendar_notification(
+            "Canceled event: Standup @ Mon May 4, 2026",
+            None,
+            Some("When: 2026-05-04 09:00\nWhere: Zoom"),
+            None,
+        )
+        .expect("should parse canceled notification");
+        assert_eq!(canceled.kind, CalendarEventKind::Canceled);
+        assert_eq!(canceled.summary, "Standup");
+        assert_eq!(canceled.location.as_deref(), Some("Zoom"));
+
+        // Non-calendar email returns None
+        assert!(
+            parse_calendar_notification("Weekly Newsletter", Some("<p>Hi</p>"), None, None)
+                .is_none()
+        );
     }
 }

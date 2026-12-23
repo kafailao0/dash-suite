@@ -44,7 +44,7 @@ use crate::gmail::{
 use crate::mime::build_gmail_raw;
 use crate::parse::thread_matches_body_query;
 use crate::people::{Contact, ContactDirectory, PeopleClient};
-use crate::state::AppState;
+use crate::state::{AppState, CATEGORY_SEEN_DWELL_DURATION};
 use crate::ui::composer::{ComposerAction, ComposerState};
 use crate::ui::inbox::{
     inbox_footer_hints, render_inbox, InboxItem, InboxRenderContext, InboxViewState, TeaserPreview,
@@ -201,6 +201,8 @@ pub struct App {
     pub poll_interval_secs: u64,
     pub focus: FocusState,
     pub last_sync_at: Option<Instant>,
+    pub category_dwell_started: Option<(String, Instant)>,
+    pub category_dwell_recorded: bool,
     pub last_badge_unread: Option<usize>,
     pub last_cursor_mode: Option<ViMode>,
     pub exit_requested: Option<AppExit>,
@@ -291,6 +293,8 @@ impl App {
             poll_interval_secs,
             focus: FocusState::new(),
             last_sync_at: None,
+            category_dwell_started: None,
+            category_dwell_recorded: false,
             last_badge_unread: None,
             last_cursor_mode: None,
             exit_requested: None,
@@ -409,8 +413,9 @@ impl App {
                 self.handle_app_event(ev);
             }
 
-            // Focus-aware adaptive background sync
+            // Focus-aware adaptive background sync & category dwell-seen timer
             self.focus.tick();
+            self.check_category_dwell();
             if !self.offline && self.poll_interval_secs > 0 && self.pending_syncs == 0 {
                 let focused_active = Duration::from_secs(self.poll_interval_secs);
                 let unfocused_idle =
@@ -783,11 +788,15 @@ impl App {
                     continue;
                 }
                 if let Some(tids) = self.cache.data.tab_thread_ids.get(target_tab) {
+                    let last_seen = self.state.category_last_seen(target_tab);
                     let mut unread_threads: Vec<&Thread> = tids
                         .iter()
                         .filter(|id| !primary_ids.contains(id.as_str()))
                         .filter_map(|id| self.cache.data.threads.get(id))
                         .filter(|t| t.is_unread())
+                        .filter(|t| {
+                            last_seen.is_none_or(|seen| t.latest_internal_date_ms() / 1000 > seen)
+                        })
                         .collect();
                     if !unread_threads.is_empty() {
                         unread_threads
@@ -1771,6 +1780,24 @@ impl App {
         });
     }
 
+    fn check_category_dwell(&mut self) {
+        if self.category_dwell_recorded || self.screen != Screen::Inbox {
+            return;
+        }
+        if let Some((ref tab_name, started)) = self.category_dwell_started {
+            if started.elapsed() >= CATEGORY_SEEN_DWELL_DURATION {
+                let name = tab_name.clone();
+                self.category_dwell_recorded = true;
+                if self
+                    .state
+                    .mark_category_seen(&name, chrono::Utc::now().timestamp())
+                {
+                    self.save_state();
+                }
+            }
+        }
+    }
+
     fn switch_tab(&mut self, idx: usize) {
         self.state.active_tab = idx;
         self.inbox.server_search_query = None;
@@ -1778,6 +1805,19 @@ impl App {
         self.inbox.scroll = 0;
         self.inbox.selected_threads.clear();
         self.save_state();
+
+        // Start dwell timer for category tabs so visiting them for >= 1.5s clears their teaser
+        self.category_dwell_recorded = false;
+        let tab_name = self.active_tab_name().to_string();
+        if ["Updates", "Forums", "Social", "Promotions"]
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&tab_name))
+        {
+            self.category_dwell_started = Some((tab_name, Instant::now()));
+        } else {
+            self.category_dwell_started = None;
+        }
+
         if !self.offline {
             if let Some(tab) = self.config.tabs.get(idx).cloned() {
                 if !self.cache.data.tab_thread_ids.contains_key(&tab.name) {
@@ -3262,5 +3302,68 @@ mod tests {
             .map(|t| t.message.as_str())
             .unwrap_or("");
         assert!(toast_msg.contains("Calendar RSVP disabled"));
+    }
+
+    #[test]
+    fn dwell_based_category_seen_filters_older_teaser_threads() {
+        let mut app = make_offline_test_app();
+        let older_ms = 1_700_000_000_000i64; // 1_700_000_000s
+        let newer_ms = 1_700_000_100_000i64; // 1_700_000_100s
+
+        let t_old = Thread {
+            id: "u_old".to_string(),
+            history_id: None,
+            messages: vec![Message {
+                id: "m_old".to_string(),
+                thread_id: "u_old".to_string(),
+                label_ids: vec!["INBOX".to_string(), "UNREAD".to_string()],
+                snippet: "old update".to_string(),
+                history_id: None,
+                internal_date: Some(older_ms.to_string()),
+                payload: None,
+                size_estimate: None,
+            }],
+        };
+        let t_new = Thread {
+            id: "u_new".to_string(),
+            history_id: None,
+            messages: vec![Message {
+                id: "m_new".to_string(),
+                thread_id: "u_new".to_string(),
+                label_ids: vec!["INBOX".to_string(), "UNREAD".to_string()],
+                snippet: "new update".to_string(),
+                history_id: None,
+                internal_date: Some(newer_ms.to_string()),
+                payload: None,
+                size_estimate: None,
+            }],
+        };
+        app.cache.data.threads.insert("u_old".to_string(), t_old);
+        app.cache.data.threads.insert("u_new".to_string(), t_new);
+        app.cache.data.tab_thread_ids.insert(
+            "Updates".to_string(),
+            vec!["u_new".to_string(), "u_old".to_string()],
+        );
+
+        // Before dwell-seen: teaser shows 2 unread threads
+        let items_before = app.visible_inbox_items();
+        assert!(matches!(
+            items_before.first(),
+            Some(InboxItem::Teaser {
+                unread_count: 2,
+                ..
+            })
+        ));
+
+        // Mark Updates seen at 1_700_000_050s: only u_new remains
+        app.state.mark_category_seen("Updates", 1_700_000_050);
+        let items_after = app.visible_inbox_items();
+        assert!(matches!(
+            items_after.first(),
+            Some(InboxItem::Teaser {
+                unread_count: 1,
+                ..
+            })
+        ));
     }
 }
