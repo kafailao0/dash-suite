@@ -274,9 +274,9 @@ pub fn render_thread(
     let body_area = chunks[2];
     ctx.state.viewport_height = usize::from(body_area.height);
 
-    // Build all rendered lines for the thread body
+    // Left-align reading column with a clean 1-cell margin (eliminates fake empty left sidebar on wide terminals)
     let body_width = usize::from(ctx.reading_width.min(body_area.width.saturating_sub(4))).max(24);
-    let left_pad = usize::from(body_area.width).saturating_sub(body_width + 2) / 2;
+    let left_pad = 1usize;
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut msg_offsets: Vec<usize> = Vec::with_capacity(ctx.thread.messages.len());
@@ -435,22 +435,54 @@ pub fn render_thread(
                 );
             }
 
-            // Rich body blocks
+            // Rich body blocks (with clean fallback so opened emails never render as a blank void)
             let show_quotes = ctx.state.expanded_quotes.contains(&idx);
-            for block in &cached.parsed.blocks {
-                let wide = render_content_block(
-                    &mut lines,
-                    block,
-                    rail,
-                    rail_style,
-                    body_width,
-                    show_quotes,
-                    ctx.state.table_pan,
-                    ctx.hyperlinks,
-                    0,
-                );
-                if wide {
-                    has_wide_table = true;
+            if cached.parsed.blocks.is_empty() && cached.ics.is_none() && cached.docs.is_none() {
+                let fallback_text = if !cached.plain_text.trim().is_empty() {
+                    cached.plain_text.trim()
+                } else {
+                    msg.snippet.trim()
+                };
+                if !fallback_text.is_empty() {
+                    for para in fallback_text.lines() {
+                        if para.trim().is_empty() {
+                            lines.push(Line::from(Span::styled(rail, rail_style)));
+                        } else {
+                            for wl in wrap_plain(para, body_width.saturating_sub(2)) {
+                                lines.push(Line::from(vec![
+                                    Span::styled(rail, rail_style),
+                                    Span::styled(wl, theme::text_style()),
+                                ]));
+                            }
+                        }
+                    }
+                    lines.push(Line::from(Span::styled(rail, rail_style)));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(rail, rail_style),
+                        Span::styled(
+                            "[No text content — press O to inspect links or i to preview attachments]",
+                            theme::muted_style().add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                    lines.push(Line::from(Span::styled(rail, rail_style)));
+                }
+            } else {
+                for block in &cached.parsed.blocks {
+                    let wide = render_content_block(
+                        &mut lines,
+                        block,
+                        rail,
+                        rail_style,
+                        body_width,
+                        show_quotes,
+                        ctx.state.table_pan,
+                        ctx.hyperlinks,
+                        0,
+                    );
+                    if wide {
+                        has_wide_table = true;
+                    }
                 }
             }
 
@@ -1257,4 +1289,110 @@ fn wrap_plain(text: &str, max_width: usize) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gmail::{Header, MessagePart};
+
+    fn make_test_message(id: &str, subject: &str, snippet: &str) -> Message {
+        Message {
+            id: id.to_string(),
+            thread_id: "t1".to_string(),
+            label_ids: vec!["INBOX".to_string()],
+            snippet: snippet.to_string(),
+            history_id: None,
+            internal_date: None,
+            payload: Some(MessagePart {
+                part_id: None,
+                mime_type: Some("text/plain".to_string()),
+                filename: None,
+                headers: vec![
+                    Header {
+                        name: "From".to_string(),
+                        value: "alice@example.com".to_string(),
+                    },
+                    Header {
+                        name: "Subject".to_string(),
+                        value: subject.to_string(),
+                    },
+                ],
+                body: None,
+                parts: Vec::new(),
+            }),
+            size_estimate: None,
+        }
+    }
+
+    fn buffer_text(buf: &Buffer) -> String {
+        let mut out = String::new();
+        for y in buf.area.y..buf.area.y + buf.area.height {
+            for x in buf.area.x..buf.area.x + buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn thread_renders_left_aligned_without_sidebar_gap() {
+        let msg = make_test_message("m1", "Hello Subject", "Fallback snippet text");
+        let thread = Thread {
+            id: "t1".to_string(),
+            history_id: None,
+            messages: vec![msg.clone()],
+        };
+        let mut parsed_cache = HashMap::new();
+        parsed_cache.insert(msg.id.clone(), ParsedMsgCache::from_message(&msg));
+
+        let mut state = ThreadViewState::default();
+        state.open_thread(&thread);
+        let mut hyperlinks = HyperlinkRegistry::new();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 170, 16));
+
+        let mut ctx = ThreadRenderContext {
+            thread: &thread,
+            labels: &[],
+            reading_width: 88,
+            parsed_cache: &parsed_cache,
+            hyperlinks: &mut hyperlinks,
+            state: &mut state,
+        };
+        render_thread(buf.area, &mut buf, &mut ctx);
+
+        // Rail `┃` must be at x = 1 (left-aligned), NOT centered at x = 40
+        assert_eq!(buf[(1, 2)].symbol(), "┃");
+        assert!(buffer_text(&buf).contains("Fallback snippet text"));
+    }
+
+    #[test]
+    fn thread_renders_placeholder_when_completely_empty() {
+        let msg = make_test_message("m2", "Image Only", "");
+        let thread = Thread {
+            id: "t1".to_string(),
+            history_id: None,
+            messages: vec![msg.clone()],
+        };
+        let mut parsed_cache = HashMap::new();
+        parsed_cache.insert(msg.id.clone(), ParsedMsgCache::from_message(&msg));
+
+        let mut state = ThreadViewState::default();
+        state.open_thread(&thread);
+        let mut hyperlinks = HyperlinkRegistry::new();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 12));
+
+        let mut ctx = ThreadRenderContext {
+            thread: &thread,
+            labels: &[],
+            reading_width: 88,
+            parsed_cache: &parsed_cache,
+            hyperlinks: &mut hyperlinks,
+            state: &mut state,
+        };
+        render_thread(buf.area, &mut buf, &mut ctx);
+
+        assert!(buffer_text(&buf).contains("No text content"));
+    }
 }

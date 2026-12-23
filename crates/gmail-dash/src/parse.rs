@@ -146,14 +146,41 @@ pub struct ParsedMessage {
 }
 
 /// Parse an email message body, preferring `text/html` over `text/plain` when present.
+///
+/// If HTML parsing yields no readable content blocks (for example image-map-only emails)
+/// and `text/plain` is available, falls back to `parse_plain_text` while preserving links
+/// extracted from the HTML.
 pub fn parse_message_body(html: Option<&str>, plain: Option<&str>) -> ParsedMessage {
-    if let Some(h) = html.map(str::trim).filter(|s| !s.is_empty()) {
-        return parse_html(h);
+    let html_trimmed = html.map(str::trim).filter(|s| !s.is_empty());
+    let plain_trimmed = plain.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(h) = html_trimmed {
+        let parsed = parse_html(h);
+        if has_readable_content(&parsed.blocks) {
+            return parsed;
+        }
+        if let Some(p) = plain_trimmed {
+            let mut fallback = parse_plain_text(p);
+            let mut seen: HashSet<String> = fallback.links.iter().map(|l| l.url.clone()).collect();
+            for link in parsed.links {
+                if seen.insert(link.url.clone()) {
+                    fallback.links.push(link);
+                }
+            }
+            return fallback;
+        }
+        return parsed;
     }
-    if let Some(p) = plain.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = plain_trimmed {
         return parse_plain_text(p);
     }
     ParsedMessage::default()
+}
+
+fn has_readable_content(blocks: &[ContentBlock]) -> bool {
+    blocks
+        .iter()
+        .any(|b| !matches!(b, ContentBlock::HorizontalRule))
 }
 
 /// Parse an HTML email body into structured blocks, tables, foldable quotes, and extracted links.
@@ -170,7 +197,7 @@ pub fn parse_html(html: &str) -> ParsedMessage {
     ctx.flush_paragraph();
 
     // Post-process consecutive plain paragraphs that contain plain-text quoted replies
-    let blocks = fold_inline_text_quotes(ctx.blocks);
+    let blocks = unwrap_if_quote_only(fold_inline_text_quotes(ctx.blocks));
 
     ParsedMessage {
         blocks,
@@ -281,7 +308,51 @@ pub fn parse_plain_text(text: &str) -> ParsedMessage {
         }
     }
 
+    let blocks = unwrap_if_quote_only(blocks);
+
     ParsedMessage { blocks, links }
+}
+
+fn unwrap_if_quote_only(blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
+    let has_non_quote = blocks.iter().any(|b| {
+        !matches!(
+            b,
+            ContentBlock::FoldableQuote { .. } | ContentBlock::HorizontalRule
+        )
+    });
+    if has_non_quote || blocks.is_empty() {
+        return blocks;
+    }
+
+    let mut out = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::FoldableQuote { header, lines, .. } => {
+                if let Some(h) = header {
+                    if !h.trim().is_empty() {
+                        out.push(ContentBlock::Paragraph(vec![StyledSpan {
+                            text: h,
+                            bold: true,
+                            italic: false,
+                            code: false,
+                            link_url: None,
+                        }]));
+                    }
+                }
+                for line in lines {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let spans = linkify_plain_text(trimmed);
+                        if !spans.is_empty() {
+                            out.push(ContentBlock::Paragraph(spans));
+                        }
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -396,9 +467,17 @@ impl HtmlParseContext {
             return;
         }
 
-        // Foldable quote detection (Gmail, Yahoo, Outlook)
+        // Foldable quote detection (Gmail, Yahoo, Outlook).
+        // If no preceding content exists (e.g. a forwarded email whose entire body sits
+        // inside `<div class="gmail_quote">`), render its children inline instead of
+        // collapsing the entire message to nothing.
         if is_foldable_quote_container(el, &tag) {
             self.flush_paragraph();
+            if self.blocks.is_empty() {
+                self.walk_children(el, style, list_depth);
+                self.flush_paragraph();
+                return;
+            }
             let (header, lines) = extract_quote_container_lines(el);
             if !lines.is_empty() || header.is_some() {
                 let preview = build_quote_preview(header.as_deref(), &lines);
@@ -617,12 +696,7 @@ fn is_hidden_element(el: ElementRef<'_>) -> bool {
     }
     if let Some(style) = el.value().attr("style") {
         let lower = style.to_ascii_lowercase().replace(' ', "");
-        if lower.contains("display:none")
-            || lower.contains("visibility:hidden")
-            || lower.contains("mso-hide:all")
-            || lower.contains("font-size:0px")
-            || lower.contains("max-height:0px;overflow:hidden")
-        {
+        if lower.contains("display:none") || lower.contains("visibility:hidden") {
             return true;
         }
     }
@@ -1201,6 +1275,81 @@ mod tests {
                 lines,
                 ..
             } if h.contains("Bob wrote:") && lines.len() == 2
+        )));
+    }
+
+    #[test]
+    fn font_size_zero_and_mso_hide_wrappers_do_not_drop_visible_children() {
+        let html = r#"
+        <html><body>
+          <div style="font-size: 0px; mso-hide: all;">
+            <table role="presentation" style="font-size:0px;">
+              <tr>
+                <td style="font-size: 14px;">
+                  <h2>Weekly Digest</h2>
+                  <p>Important newsletter content.</p>
+                </td>
+              </tr>
+            </table>
+          </div>
+          <div style="display: none;">Hidden preheader</div>
+        </body></html>
+        "#;
+
+        let parsed = parse_html(html);
+        assert!(parsed.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::Heading { level: 2, spans } if spans_to_plain_text(spans).contains("Weekly Digest")
+        )));
+        assert!(parsed.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::Paragraph(spans) if spans_to_plain_text(spans).contains("Important newsletter content.")
+        )));
+        assert!(!parsed.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::Paragraph(spans) if spans_to_plain_text(spans).contains("Hidden preheader")
+        )));
+    }
+
+    #[test]
+    fn falls_back_to_plain_text_when_html_yields_no_blocks_and_preserves_html_links() {
+        let html = r#"
+        <html><body>
+          <a href="https://example.com/promo"><img src="https://cdn.example.com/banner.png" alt="" /></a>
+        </body></html>
+        "#;
+        let plain = "Plain text fallback content for image-only email.";
+
+        let parsed = parse_message_body(Some(html), Some(plain));
+        assert!(parsed.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::Paragraph(spans) if spans_to_plain_text(spans).contains("Plain text fallback content")
+        )));
+        assert!(parsed
+            .links
+            .iter()
+            .any(|l| l.url == "https://example.com/promo"));
+    }
+
+    #[test]
+    fn forwarded_quote_only_email_renders_inline_instead_of_blank() {
+        let html = r#"
+        <html><body>
+          <div class="gmail_quote">
+            <div>---------- Forwarded message ---------</div>
+            <p>Here is the forwarded agenda for tomorrow.</p>
+          </div>
+        </body></html>
+        "#;
+
+        let parsed = parse_html(html);
+        assert!(!parsed
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::FoldableQuote { .. })));
+        assert!(parsed.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::Paragraph(spans) if spans_to_plain_text(spans).contains("forwarded agenda")
         )));
     }
 }
