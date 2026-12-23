@@ -38,8 +38,8 @@ use crate::calendar::{CalendarClient, RsvpStatus};
 use crate::config::{AppPaths, Config};
 use crate::drive::{DriveActionResult, DriveClient};
 use crate::gmail::{
-    build_category_filter_request, build_filter_presets, sort_thread_ids_by_date, Draft,
-    GmailClient, HistorySyncResult, Label, Message, Profile, Thread, ThreadFormat,
+    build_category_filter_request, build_filter_presets, merge_into_cache, sort_thread_ids_by_date,
+    Draft, GmailClient, HistorySyncResult, Label, Message, Profile, Thread, ThreadFormat,
 };
 use crate::mime::build_gmail_raw;
 use crate::parse::thread_matches_body_query;
@@ -974,6 +974,7 @@ impl App {
         let tid = thread.id.clone();
         self.thread_view.open_thread(thread);
         self.screen = Screen::ThreadDetail;
+        self.needs_full_redraw = true;
         self.ensure_current_thread_parsed();
 
         // Mark as read on open if unread (skip remote mutation in offline mode)
@@ -1577,6 +1578,7 @@ impl App {
                     self.thread_view.find_match_lines.clear();
                 } else {
                     self.screen = Screen::Inbox;
+                    self.needs_full_redraw = true;
                 }
             }
             KeyCode::Char('j') | KeyCode::Down => self.thread_view.scroll_down(1),
@@ -1770,11 +1772,13 @@ impl App {
                 let tid = self.thread_view.thread_id.clone();
                 self.apply_archive(vec![tid]);
                 self.screen = Screen::Inbox;
+                self.needs_full_redraw = true;
             }
             KeyCode::Char('#') => {
                 let tid = self.thread_view.thread_id.clone();
                 self.apply_trash(vec![tid]);
                 self.screen = Screen::Inbox;
+                self.needs_full_redraw = true;
             }
             KeyCode::Char('*') => {
                 if let Some(ref t) = thread {
@@ -1799,6 +1803,7 @@ impl App {
                 let tid = self.thread_view.thread_id.clone();
                 self.apply_mark_read(vec![tid], false);
                 self.screen = Screen::Inbox;
+                self.needs_full_redraw = true;
             }
             KeyCode::Char('U') => self.apply_undo(),
             KeyCode::Char('O') => {
@@ -2482,7 +2487,7 @@ impl App {
             .iter()
             .filter(|(_, t)| {
                 if append {
-                    !t.messages.is_empty()
+                    !t.is_minimal_skeleton()
                 } else {
                     t.has_full_bodies()
                 }
@@ -2963,10 +2968,12 @@ impl App {
             } => {
                 self.contacts.ingest_threads(&threads);
                 for t in threads {
-                    for m in &t.messages {
-                        self.parsed_cache.remove(&m.id);
+                    let msg_ids: Vec<String> = t.messages.iter().map(|m| m.id.clone()).collect();
+                    if merge_into_cache(&mut self.cache.data.threads, t) {
+                        for mid in msg_ids {
+                            self.parsed_cache.remove(&mid);
+                        }
                     }
-                    self.cache.data.threads.insert(t.id.clone(), t);
                 }
                 self.syncing_tabs.remove(&tab_name);
                 self.loading_more_tabs.remove(&tab_name);
@@ -3006,13 +3013,17 @@ impl App {
             AppEvent::ThreadLoaded(thread) => {
                 self.contacts.ingest_threads(std::slice::from_ref(&thread));
                 let tid = thread.id.clone();
-                for m in &thread.messages {
-                    self.parsed_cache.remove(&m.id);
+                let msg_ids: Vec<String> = thread.messages.iter().map(|m| m.id.clone()).collect();
+                if merge_into_cache(&mut self.cache.data.threads, thread) {
+                    for mid in msg_ids {
+                        self.parsed_cache.remove(&mid);
+                    }
                 }
-                self.cache.data.threads.insert(tid.clone(), thread.clone());
                 if self.screen == Screen::ThreadDetail && self.thread_view.thread_id == tid {
-                    if self.thread_view.expanded_msgs.is_empty() {
-                        self.thread_view.open_thread(&thread);
+                    if let Some(merged) = self.cache.data.threads.get(&tid).cloned() {
+                        if self.thread_view.expanded_msgs.is_empty() {
+                            self.thread_view.open_thread(&merged);
+                        }
                     }
                     self.ensure_current_thread_parsed();
                 }
@@ -3039,10 +3050,9 @@ impl App {
                 if !updated_threads.is_empty() {
                     self.contacts.ingest_threads(&updated_threads);
                     for t in updated_threads {
-                        for m in &t.messages {
-                            self.parsed_cache.remove(&m.id);
-                        }
                         let tid = t.id.clone();
+                        let msg_ids: Vec<String> =
+                            t.messages.iter().map(|m| m.id.clone()).collect();
                         let t_labels = t.all_label_ids();
                         let is_trashed_or_spam =
                             t_labels.iter().any(|l| l == "TRASH" || l == "SPAM");
@@ -3069,7 +3079,11 @@ impl App {
                                 }
                             }
                         }
-                        self.cache.data.threads.insert(tid, t);
+                        if merge_into_cache(&mut self.cache.data.threads, t) {
+                            for mid in msg_ids {
+                                self.parsed_cache.remove(&mid);
+                            }
+                        }
                     }
                     for list in self.cache.data.tab_thread_ids.values_mut() {
                         sort_thread_ids_by_date(list, &self.cache.data.threads);
@@ -3109,10 +3123,12 @@ impl App {
                 removed_ids,
             } => {
                 for t in updated_threads {
-                    for m in &t.messages {
-                        self.parsed_cache.remove(&m.id);
+                    let msg_ids: Vec<String> = t.messages.iter().map(|m| m.id.clone()).collect();
+                    if merge_into_cache(&mut self.cache.data.threads, t) {
+                        for mid in msg_ids {
+                            self.parsed_cache.remove(&mid);
+                        }
                     }
-                    self.cache.data.threads.insert(t.id.clone(), t);
                 }
                 if !removed_ids.is_empty() {
                     for list in self.cache.data.tab_thread_ids.values_mut() {
@@ -3625,5 +3641,97 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn action_succeeded_with_minimal_modify_skeleton_preserves_opened_thread_body() {
+        use crate::gmail::{Header, MessagePart, MessagePartBody};
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+
+        let mut app = make_offline_test_app();
+        let body_text = "Important unread email body content";
+        let full_thread = Thread {
+            id: "t_unread".to_string(),
+            history_id: Some("100".to_string()),
+            messages: vec![Message {
+                id: "m_unread".to_string(),
+                thread_id: "t_unread".to_string(),
+                label_ids: vec!["INBOX".to_string(), "UNREAD".to_string()],
+                snippet: body_text.to_string(),
+                history_id: Some("100".to_string()),
+                internal_date: Some("1700000000000".to_string()),
+                payload: Some(MessagePart {
+                    part_id: None,
+                    mime_type: Some("text/plain".to_string()),
+                    filename: None,
+                    headers: vec![
+                        Header {
+                            name: "From".to_string(),
+                            value: "alice@example.com".to_string(),
+                        },
+                        Header {
+                            name: "Subject".to_string(),
+                            value: "Quarterly Update".to_string(),
+                        },
+                    ],
+                    body: Some(MessagePartBody {
+                        attachment_id: None,
+                        size: body_text.len() as u64,
+                        data: Some(URL_SAFE_NO_PAD.encode(body_text.as_bytes())),
+                    }),
+                    parts: Vec::new(),
+                }),
+                size_estimate: Some(128),
+            }],
+        };
+
+        app.cache
+            .data
+            .threads
+            .insert(full_thread.id.clone(), full_thread.clone());
+        app.open_thread_screen(&full_thread);
+        assert!(app.needs_full_redraw);
+        assert!(app.parsed_cache.contains_key("m_unread"));
+
+        // Simulate Gmail `threads.modify` (mark_read) returning a minimal skeleton with NO payload/headers/snippet
+        let skeleton = Thread {
+            id: "t_unread".to_string(),
+            history_id: Some("101".to_string()),
+            messages: vec![Message {
+                id: "m_unread".to_string(),
+                thread_id: "t_unread".to_string(),
+                label_ids: vec!["INBOX".to_string()],
+                snippet: String::new(),
+                history_id: None,
+                internal_date: None,
+                payload: None,
+                size_estimate: None,
+            }],
+        };
+        app.handle_app_event(AppEvent::ActionSucceeded {
+            toast: "Marked as read".to_string(),
+            updated_threads: vec![skeleton],
+            removed_ids: Vec::new(),
+        });
+
+        let cached = app
+            .cache
+            .data
+            .threads
+            .get("t_unread")
+            .expect("thread cached");
+        assert!(!cached.is_unread(), "UNREAD label should be removed");
+        assert_eq!(cached.subject(), "Quarterly Update");
+        assert!(
+            cached.has_full_bodies(),
+            "full body payload must be preserved"
+        );
+        assert!(
+            app.parsed_cache
+                .get("m_unread")
+                .is_some_and(|p| p.plain_text.contains("Important unread email body content")),
+            "parsed body cache must remain intact"
+        );
     }
 }

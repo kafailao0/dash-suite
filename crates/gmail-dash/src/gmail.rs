@@ -359,6 +359,12 @@ impl Thread {
         })
     }
 
+    /// Returns `true` for minimal thread skeletons returned by `threads.modify` / `threads.trash`
+    /// / `threads.untrash` (which have `payload: None` on every message, even if `snippet` is set).
+    pub fn is_minimal_skeleton(&self) -> bool {
+        self.messages.is_empty() || self.messages.iter().all(|m| m.payload.is_none())
+    }
+
     pub fn all_label_ids(&self) -> Vec<String> {
         let mut labels = Vec::new();
         for msg in &self.messages {
@@ -746,6 +752,66 @@ pub fn decode_gmail_base64(input: &str) -> Option<Vec<u8>> {
         .or_else(|_| URL_SAFE.decode(&cleaned))
         .or_else(|_| STANDARD.decode(&cleaned))
         .ok()
+}
+
+/// Merge an incoming `Thread` into the local thread cache without overwriting full cached
+/// payloads with minimal `threads.modify` skeletons or metadata-only responses.
+///
+/// Returns `true` if message bodies/payloads changed (so `parsed_cache` should be invalidated),
+/// or `false` if only labels/`historyId`/metadata were updated.
+pub fn merge_into_cache(cache: &mut HashMap<String, Thread>, incoming: Thread) -> bool {
+    let Some(existing) = cache.get_mut(&incoming.id) else {
+        cache.insert(incoming.id.clone(), incoming);
+        return true;
+    };
+
+    if incoming.has_full_bodies() {
+        *existing = incoming;
+        return true;
+    }
+
+    if incoming.is_minimal_skeleton() {
+        if incoming.history_id.is_some() {
+            existing.history_id = incoming.history_id;
+        }
+        for inc_msg in incoming.messages {
+            if let Some(ex_msg) = existing.messages.iter_mut().find(|m| m.id == inc_msg.id) {
+                ex_msg.label_ids = inc_msg.label_ids;
+                if inc_msg.history_id.is_some() {
+                    ex_msg.history_id = inc_msg.history_id;
+                }
+                if !inc_msg.snippet.is_empty() {
+                    ex_msg.snippet = inc_msg.snippet;
+                }
+            }
+        }
+        return false;
+    }
+
+    if existing.has_full_bodies() {
+        if incoming.history_id.is_some() {
+            existing.history_id = incoming.history_id;
+        }
+        let mut added_new = false;
+        for inc_msg in incoming.messages {
+            if let Some(ex_msg) = existing.messages.iter_mut().find(|m| m.id == inc_msg.id) {
+                ex_msg.label_ids = inc_msg.label_ids;
+                if inc_msg.history_id.is_some() {
+                    ex_msg.history_id = inc_msg.history_id;
+                }
+                if !inc_msg.snippet.is_empty() {
+                    ex_msg.snippet = inc_msg.snippet;
+                }
+            } else {
+                existing.messages.push(inc_msg);
+                added_new = true;
+            }
+        }
+        return added_new;
+    }
+
+    *existing = incoming;
+    true
 }
 
 /// Sort thread IDs descending by newest message `internalDate`, breaking ties deterministically.
@@ -1595,5 +1661,232 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("CATEGORY_PERSONAL")));
+    }
+
+    #[test]
+    fn merge_into_cache_preserves_full_payload_on_modify_skeleton_and_metadata() {
+        let html = "<p>Hello world</p>";
+        let full_thread = Thread {
+            id: "t-merge".to_string(),
+            history_id: Some("100".to_string()),
+            messages: vec![Message {
+                id: "m1".to_string(),
+                thread_id: "t-merge".to_string(),
+                label_ids: vec!["INBOX".to_string(), "UNREAD".to_string()],
+                snippet: "Hello world".to_string(),
+                history_id: Some("100".to_string()),
+                internal_date: Some("1700000000000".to_string()),
+                payload: Some(MessagePart {
+                    part_id: Some("0".to_string()),
+                    mime_type: Some("text/html".to_string()),
+                    filename: None,
+                    headers: vec![
+                        Header {
+                            name: "Subject".to_string(),
+                            value: "Important Update".to_string(),
+                        },
+                        Header {
+                            name: "From".to_string(),
+                            value: "Alice <alice@example.com>".to_string(),
+                        },
+                    ],
+                    body: Some(MessagePartBody {
+                        attachment_id: None,
+                        size: html.len() as u64,
+                        data: Some(URL_SAFE_NO_PAD.encode(html.as_bytes())),
+                    }),
+                    parts: Vec::new(),
+                }),
+                size_estimate: Some(128),
+            }],
+        };
+
+        let mut cache = HashMap::new();
+        assert!(merge_into_cache(&mut cache, full_thread));
+        assert!(cache["t-merge"].is_unread());
+
+        // 1. Minimal threads.modify skeleton (mark_read removing UNREAD, no payload/snippet/headers)
+        let modify_skeleton = Thread {
+            id: "t-merge".to_string(),
+            history_id: Some("101".to_string()),
+            messages: vec![Message {
+                id: "m1".to_string(),
+                thread_id: "t-merge".to_string(),
+                label_ids: vec!["INBOX".to_string()],
+                snippet: String::new(),
+                history_id: None,
+                internal_date: None,
+                payload: None,
+                size_estimate: None,
+            }],
+        };
+        assert!(modify_skeleton.is_minimal_skeleton());
+        assert!(!merge_into_cache(&mut cache, modify_skeleton));
+
+        let merged = &cache["t-merge"];
+        assert!(!merged.is_unread());
+        assert_eq!(merged.history_id.as_deref(), Some("101"));
+        assert_eq!(merged.subject(), "Important Update");
+        assert_eq!(merged.messages[0].from(), "Alice <alice@example.com>");
+        assert_eq!(merged.snippet(), "Hello world");
+        assert_eq!(merged.internal_date_ms(), 1_700_000_000_000);
+        assert!(merged.has_full_bodies());
+        assert_eq!(
+            merged.messages[0].extract_bodies().html.as_deref(),
+            Some(html)
+        );
+
+        // 2. Metadata-only incoming thread does not downgrade full cached payload
+        let meta_thread = Thread {
+            id: "t-merge".to_string(),
+            history_id: Some("102".to_string()),
+            messages: vec![Message {
+                id: "m1".to_string(),
+                thread_id: "t-merge".to_string(),
+                label_ids: vec!["INBOX".to_string(), "STARRED".to_string()],
+                snippet: "Hello world".to_string(),
+                history_id: Some("102".to_string()),
+                internal_date: Some("1700000000000".to_string()),
+                payload: Some(MessagePart {
+                    part_id: None,
+                    mime_type: Some("text/html".to_string()),
+                    filename: None,
+                    headers: vec![Header {
+                        name: "Subject".to_string(),
+                        value: "Important Update".to_string(),
+                    }],
+                    body: None,
+                    parts: Vec::new(),
+                }),
+                size_estimate: None,
+            }],
+        };
+        assert!(!meta_thread.has_full_bodies());
+        assert!(!merge_into_cache(&mut cache, meta_thread));
+        assert!(cache["t-merge"].is_starred());
+        assert!(cache["t-merge"].has_full_bodies());
+
+        // 3. Merging a full thread into a metadata-only cached thread upgrades it and returns true
+        let meta_only = Thread {
+            id: "t-upgrade".to_string(),
+            history_id: Some("200".to_string()),
+            messages: vec![Message {
+                id: "m2".to_string(),
+                thread_id: "t-upgrade".to_string(),
+                label_ids: vec!["INBOX".to_string()],
+                snippet: "Preview".to_string(),
+                history_id: None,
+                internal_date: Some("1700000001000".to_string()),
+                payload: Some(MessagePart {
+                    part_id: None,
+                    mime_type: Some("text/plain".to_string()),
+                    filename: None,
+                    headers: Vec::new(),
+                    body: None,
+                    parts: Vec::new(),
+                }),
+                size_estimate: None,
+            }],
+        };
+        assert!(merge_into_cache(&mut cache, meta_only));
+        assert!(!cache["t-upgrade"].has_full_bodies());
+
+        let upgraded = Thread {
+            id: "t-upgrade".to_string(),
+            history_id: Some("201".to_string()),
+            messages: vec![Message {
+                id: "m2".to_string(),
+                thread_id: "t-upgrade".to_string(),
+                label_ids: vec!["INBOX".to_string()],
+                snippet: "Preview".to_string(),
+                history_id: Some("201".to_string()),
+                internal_date: Some("1700000001000".to_string()),
+                payload: Some(MessagePart {
+                    part_id: Some("0".to_string()),
+                    mime_type: Some("text/plain".to_string()),
+                    filename: None,
+                    headers: Vec::new(),
+                    body: Some(MessagePartBody {
+                        attachment_id: None,
+                        size: 9,
+                        data: Some(URL_SAFE_NO_PAD.encode(b"Full body")),
+                    }),
+                    parts: Vec::new(),
+                }),
+                size_estimate: Some(9),
+            }],
+        };
+        assert!(merge_into_cache(&mut cache, upgraded));
+        assert!(cache["t-upgrade"].has_full_bodies());
+        assert_eq!(
+            cache["t-upgrade"].messages[0]
+                .extract_bodies()
+                .plain
+                .as_deref(),
+            Some("Full body")
+        );
+    }
+
+    #[test]
+    fn merge_into_cache_preserves_metadata_when_modify_skeleton_has_snippet() {
+        let meta_cached = Thread {
+            id: "t-social".to_string(),
+            history_id: Some("300".to_string()),
+            messages: vec![Message {
+                id: "m-social".to_string(),
+                thread_id: "t-social".to_string(),
+                label_ids: vec!["INBOX".to_string(), "UNREAD".to_string()],
+                snippet: "Old snippet".to_string(),
+                history_id: Some("300".to_string()),
+                internal_date: Some("1700000002000".to_string()),
+                payload: Some(MessagePart {
+                    part_id: None,
+                    mime_type: Some("text/html".to_string()),
+                    filename: None,
+                    headers: vec![
+                        Header {
+                            name: "Subject".to_string(),
+                            value: "Social Notification".to_string(),
+                        },
+                        Header {
+                            name: "From".to_string(),
+                            value: "Social <notify@example.com>".to_string(),
+                        },
+                    ],
+                    body: None,
+                    parts: Vec::new(),
+                }),
+                size_estimate: None,
+            }],
+        };
+
+        let mut cache = HashMap::new();
+        assert!(merge_into_cache(&mut cache, meta_cached));
+
+        // threads.modify returns payload: None WITH a non-empty snippet
+        let modify_with_snippet = Thread {
+            id: "t-social".to_string(),
+            history_id: Some("301".to_string()),
+            messages: vec![Message {
+                id: "m-social".to_string(),
+                thread_id: "t-social".to_string(),
+                label_ids: vec!["INBOX".to_string()],
+                snippet: "Updated snippet from modify".to_string(),
+                history_id: None,
+                internal_date: None,
+                payload: None,
+                size_estimate: None,
+            }],
+        };
+        assert!(modify_with_snippet.is_minimal_skeleton());
+        assert!(!merge_into_cache(&mut cache, modify_with_snippet));
+
+        let merged = &cache["t-social"];
+        assert!(!merged.is_unread());
+        assert_eq!(merged.history_id.as_deref(), Some("301"));
+        assert_eq!(merged.subject(), "Social Notification");
+        assert_eq!(merged.messages[0].from(), "Social <notify@example.com>");
+        assert_eq!(merged.internal_date_ms(), 1_700_000_002_000);
+        assert_eq!(merged.snippet(), "Updated snippet from modify");
     }
 }
