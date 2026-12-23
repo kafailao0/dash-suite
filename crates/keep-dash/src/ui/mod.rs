@@ -1,5 +1,6 @@
 //! UI rendering, card stream, modals, and formatting helpers for `keep-dash`.
 
+pub mod login;
 pub mod modals;
 pub mod stream;
 

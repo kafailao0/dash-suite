@@ -9,6 +9,7 @@
 //!   external `$EDITOR` suspend/restore, and signal/panic terminal restoration.
 
 pub mod footer;
+pub mod login;
 pub mod modals;
 pub mod terminal;
 pub mod theme;

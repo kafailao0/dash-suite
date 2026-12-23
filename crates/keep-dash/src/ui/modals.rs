@@ -544,6 +544,7 @@ pub fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("/", "Inline local filter bar"),
                 HelpEntry::new("S", "Backend search modal"),
                 HelpEntry::new("R", "Sync notes from backend"),
+                HelpEntry::new("L", "Sign in to Google Keep"),
                 HelpEntry::new("O", "Open Link Picker for URLs in focused note"),
                 HelpEntry::new("y / Y", "Copy item/body or full Markdown via OSC 52"),
                 HelpEntry::new("?", "Toggle this Help modal"),

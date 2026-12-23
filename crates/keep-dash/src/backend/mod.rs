@@ -1,5 +1,4 @@
 pub mod cli;
-pub mod markdown;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -12,7 +11,23 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use crate::model::{Note, NoteColor, NoteKind};
 
 pub use cli::CliBackend;
-pub use markdown::MarkdownBackend;
+
+/// Authentication status reported by a backend's `auth-status` or `login` operation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AuthStatus {
+    pub authenticated: bool,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+/// Returns `true` when an error indicates the backend requires user sign-in.
+pub fn is_auth_required_error(err: &anyhow::Error) -> bool {
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    lower.contains("not_authenticated")
+        || lower.contains("not authenticated")
+        || lower.contains("auth required")
+        || lower.contains("token missing")
+}
 
 /// Request payload for creating a new note or checklist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -91,9 +106,11 @@ impl NoteLockPool {
     }
 }
 
-/// Storage backend abstraction supporting local Markdown files and external CLI bridges.
+/// Storage backend abstraction for `keep-dash` (implemented by [`CliBackend`]).
 #[async_trait]
 pub trait NoteBackend: Send + Sync {
+    async fn auth_status(&self) -> Result<AuthStatus>;
+    async fn login(&self, email: &str, token: &str) -> Result<AuthStatus>;
     async fn list(&self) -> Result<Vec<Note>>;
     async fn get(&self, note_id: &str) -> Result<Note>;
     async fn search(&self, query: &str) -> Result<Vec<Note>>;
@@ -122,8 +139,7 @@ pub trait NoteBackend: Send + Sync {
     /// Apply a sequence of checklist reconciliation steps.
     ///
     /// Defaults to executing steps sequentially via the trait methods;
-    /// backends like [`MarkdownBackend`] and [`CliBackend`] override this
-    /// for single-write / single-process atomic execution.
+    /// [`CliBackend`] overrides this for single-process batch/JSONL execution.
     async fn apply_checklist_steps(
         &self,
         note_id: &str,
@@ -177,5 +193,24 @@ pub trait NoteBackend: Send + Sync {
             Some(note) => Ok(note),
             None => self.get(note_id).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+
+    #[test]
+    fn auth_required_error_detection_matches_expected_phrases() {
+        assert!(is_auth_required_error(&anyhow!(
+            "NOT_AUTHENTICATED: sign in with Google Keep"
+        )));
+        assert!(is_auth_required_error(&anyhow!(
+            "User is Not Authenticated"
+        )));
+        assert!(is_auth_required_error(&anyhow!("auth required for list")));
+        assert!(is_auth_required_error(&anyhow!("master token missing")));
+        assert!(!is_auth_required_error(&anyhow!("network timeout")));
     }
 }

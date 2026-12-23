@@ -9,7 +9,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::backend::{
-    ChecklistSyncStep, CreateNoteRequest, NoteBackend, NoteLockPool, UpdateNoteRequest,
+    AuthStatus, ChecklistSyncStep, CreateNoteRequest, NoteBackend, NoteLockPool, UpdateNoteRequest,
 };
 use crate::config::CliBackendConfig;
 use crate::model::{Note, NoteColor};
@@ -58,23 +58,29 @@ pub struct CliBackend {
 }
 
 impl CliBackend {
-    pub fn new(config: CliBackendConfig) -> Result<Self> {
-        if config.command.is_empty() {
-            bail!("cli backend requires a non-empty `cli.command`");
-        }
-        Ok(Self {
+    /// Construct a `CliBackend` from `config`.
+    ///
+    /// Succeeds even if `config.command` is empty so the TUI can check
+    /// [`CliBackend::is_unconfigured`] and show the sign-in / setup flow.
+    pub fn new(config: CliBackendConfig) -> Self {
+        Self {
             config,
             locks: NoteLockPool::new(),
-        })
+        }
     }
 
     pub fn config(&self) -> &CliBackendConfig {
         &self.config
     }
 
+    /// Returns `true` when `cli.command` has not been configured.
+    pub fn is_unconfigured(&self) -> bool {
+        self.config.is_unconfigured()
+    }
+
     async fn exec_raw(&self, extra_args: &[String], stdin_payload: &str) -> Result<String> {
         let Some((program, base_args)) = self.config.command.split_first() else {
-            bail!("cli backend requires a non-empty `cli.command`");
+            bail!("CLI backend is not configured: set `cli.command` in config.toml");
         };
 
         let mut cmd = Command::new(program);
@@ -317,6 +323,21 @@ pub fn parse_batch_response(stdout: &str) -> Result<Note> {
 
 #[async_trait]
 impl NoteBackend for CliBackend {
+    async fn auth_status(&self) -> Result<AuthStatus> {
+        self.call("auth-status", json!({})).await
+    }
+
+    async fn login(&self, email: &str, token: &str) -> Result<AuthStatus> {
+        self.call(
+            "login",
+            json!({
+                "email": email,
+                "token": token,
+            }),
+        )
+        .await
+    }
+
     async fn list(&self) -> Result<Vec<Note>> {
         self.call("list", json!({})).await
     }
@@ -510,6 +531,62 @@ mod tests {
             created_at: ts,
             updated_at: ts,
         }
+    }
+
+    #[test]
+    fn cli_backend_unconfigured_detection() {
+        let empty = CliBackend::new(CliBackendConfig::default());
+        assert!(empty.is_unconfigured());
+
+        let configured = CliBackend::new(CliBackendConfig {
+            command: vec!["python3".to_string(), "adapter.py".to_string()],
+            ..CliBackendConfig::default()
+        });
+        assert!(!configured.is_unconfigured());
+    }
+
+    #[test]
+    fn auth_status_and_login_protocol_envelopes() {
+        let status_req = build_request("auth-status", json!({}));
+        let status_val: Value =
+            serde_json::from_str(&serde_json::to_string(&status_req).unwrap()).unwrap();
+        assert_eq!(status_val["version"], 1);
+        assert_eq!(status_val["op"], "auth-status");
+        assert_eq!(status_val["params"], json!({}));
+
+        let authed: AuthStatus = parse_cli_response(
+            r#"{"ok":true,"data":{"authenticated":true,"email":"user@example.com"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            authed,
+            AuthStatus {
+                authenticated: true,
+                email: Some("user@example.com".to_string()),
+            }
+        );
+
+        let unauthed: AuthStatus =
+            parse_cli_response(r#"{"ok":true,"data":{"authenticated":false,"email":null}}"#)
+                .unwrap();
+        assert_eq!(
+            unauthed,
+            AuthStatus {
+                authenticated: false,
+                email: None,
+            }
+        );
+
+        let login_req = build_request(
+            "login",
+            json!({ "email": "user@example.com", "token": "oauth2_4/sample" }),
+        );
+        let login_val: Value =
+            serde_json::from_str(&serde_json::to_string(&login_req).unwrap()).unwrap();
+        assert_eq!(login_val["version"], 1);
+        assert_eq!(login_val["op"], "login");
+        assert_eq!(login_val["params"]["email"], "user@example.com");
+        assert_eq!(login_val["params"]["token"], "oauth2_4/sample");
     }
 
     #[test]

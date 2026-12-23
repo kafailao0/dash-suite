@@ -1,28 +1,25 @@
-//! Guided 2-step OAuth 2.0 Login Wizard with transparent background,
-//! smart JSON credential paste, clickable OSC 8 Google Cloud Console & Sign-In links,
-//! and manual redirect URL paste (no `scp` or `ssh -L` required).
+//! Guided 2-step OAuth 2.0 Login Wizard built on the shared `dash_ui::login` chrome.
+//! Supports smart JSON credential paste, clickable OSC 8 Google Cloud Console & Sign-In links,
+//! optional scope toggles, and manual redirect URL paste (no `scp` or `ssh -L` required).
 
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use dash_ui::footer::SPINNER_FRAMES;
-use dash_ui::modals::centered_fixed_rect;
+use dash_ui::login::{render_login_modal, LoginField, LoginGuideLine, LoginModalSpec};
 use dash_ui::terminal::{copy_to_clipboard, HyperlinkRegistry};
 use dash_ui::theme;
-use dash_ui::vi_input::{ViAction, ViInput, ViMode};
+use dash_ui::vi_input::{ViAction, ViMode};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Modifier};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Widget};
-use unicode_width::UnicodeWidthStr;
 
 use crate::auth::parse_client_credentials_json;
-use crate::ui::truncate_width;
 
 pub const URL_ENABLE_GMAIL_API: &str =
     "https://console.cloud.google.com/apis/library/gmail.googleapis.com";
 pub const URL_CREATE_CREDENTIALS: &str = "https://console.cloud.google.com/apis/credentials";
+pub const URL_TEST_USERS: &str = "https://console.cloud.google.com/auth/audience";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LoginStep {
@@ -79,11 +76,10 @@ pub struct LoginModal {
     pub step: LoginStep,
     pub use_file_path: bool,
     pub cred_field: CredentialField,
-    pub client_id: ViInput,
-    pub client_secret: ViInput,
-    pub reveal_secret: bool,
-    pub path_input: ViInput,
-    pub redirect_input: ViInput,
+    pub client_id: LoginField,
+    pub client_secret: LoginField,
+    pub path_input: LoginField,
+    pub redirect_input: LoginField,
 
     pub enable_calendar: bool,
     pub enable_drive: bool,
@@ -102,13 +98,16 @@ impl Default for LoginModal {
             step: LoginStep::Credentials,
             use_file_path: false,
             cred_field: CredentialField::ClientId,
-            client_id: ViInput::single_line()
-                .with_placeholder("1234567890-abc.apps.googleusercontent.com (or paste JSON)"),
-            client_secret: ViInput::single_line().with_placeholder("GOCSPX-..."),
-            reveal_secret: false,
-            path_input: ViInput::single_line().with_placeholder("/path/to/client_secret.json"),
-            redirect_input: ViInput::single_line()
-                .with_placeholder("Paste http://127.0.0.1:8765/?state=...&code=... here"),
+            client_id: LoginField::new(
+                "Client ID",
+                "1234567890-abc.apps.googleusercontent.com (or paste JSON)",
+            ),
+            client_secret: LoginField::new("Client Secret", "GOCSPX-...").masked(true),
+            path_input: LoginField::new("Secret JSON Path", "/path/to/client_secret.json"),
+            redirect_input: LoginField::new(
+                "Redirect URL",
+                "Paste http://127.0.0.1:8765/?state=...&code=... here",
+            ),
             enable_calendar: false,
             enable_drive: false,
             enable_contacts: false,
@@ -132,18 +131,17 @@ impl LoginModal {
         self.open = true;
         self.use_file_path = false;
         self.cred_field = CredentialField::ClientId;
-        self.reveal_secret = false;
+        self.client_secret.revealed = false;
         self.enable_calendar = calendar;
         self.enable_drive = drive;
         self.enable_contacts = contacts;
-        self.path_input.set_text(&secret_path);
-        self.path_input.set_mode(ViMode::Insert);
-        self.client_id.clear();
-        self.client_id.set_mode(ViMode::Insert);
-        self.client_secret.clear();
-        self.client_secret.set_mode(ViMode::Insert);
-        self.redirect_input.clear();
-        self.redirect_input.set_mode(ViMode::Insert);
+        self.path_input.set_value(&secret_path);
+        self.client_id.input_mut().clear();
+        self.client_id.input_mut().set_mode(ViMode::Insert);
+        self.client_secret.input_mut().clear();
+        self.client_secret.input_mut().set_mode(ViMode::Insert);
+        self.redirect_input.input_mut().clear();
+        self.redirect_input.input_mut().set_mode(ViMode::Insert);
         self.status_note = None;
         self.error = None;
 
@@ -159,8 +157,8 @@ impl LoginModal {
     pub fn enter_step_authorize(&mut self) {
         self.step = LoginStep::Authorize;
         self.session = AuthSessionStatus::Starting;
-        self.redirect_input.clear();
-        self.redirect_input.set_mode(ViMode::Insert);
+        self.redirect_input.input_mut().clear();
+        self.redirect_input.input_mut().set_mode(ViMode::Insert);
         self.error = None;
     }
 
@@ -180,11 +178,11 @@ impl LoginModal {
         }
         match self.step {
             LoginStep::Credentials => match self.cred_field {
-                CredentialField::ClientId => Some(self.client_id.mode()),
-                CredentialField::ClientSecret => Some(self.client_secret.mode()),
-                CredentialField::FilePath => Some(self.path_input.mode()),
+                CredentialField::ClientId => Some(self.client_id.input().mode()),
+                CredentialField::ClientSecret => Some(self.client_secret.input().mode()),
+                CredentialField::FilePath => Some(self.path_input.input().mode()),
             },
-            LoginStep::Authorize => Some(self.redirect_input.mode()),
+            LoginStep::Authorize => Some(self.redirect_input.input().mode()),
         }
     }
 
@@ -206,8 +204,8 @@ impl LoginModal {
                     match parse_client_credentials_json(trimmed) {
                         Ok(creds) => {
                             self.use_file_path = false;
-                            self.client_id.set_text(&creds.client_id);
-                            self.client_secret.set_text(&creds.client_secret);
+                            self.client_id.set_value(&creds.client_id);
+                            self.client_secret.set_value(&creds.client_secret);
                             self.status_note = Some(
                                 "Parsed Google OAuth JSON credentials — saving & continuing..."
                                     .to_string(),
@@ -223,22 +221,22 @@ impl LoginModal {
 
                 match self.cred_field {
                     CredentialField::ClientId => {
-                        self.client_id.set_mode(ViMode::Insert);
+                        self.client_id.input_mut().set_mode(ViMode::Insert);
                         self.client_id.insert_str(trimmed);
                     }
                     CredentialField::ClientSecret => {
-                        self.client_secret.set_mode(ViMode::Insert);
+                        self.client_secret.input_mut().set_mode(ViMode::Insert);
                         self.client_secret.insert_str(trimmed);
                     }
                     CredentialField::FilePath => {
-                        self.path_input.set_mode(ViMode::Insert);
+                        self.path_input.input_mut().set_mode(ViMode::Insert);
                         self.path_input.insert_str(trimmed);
                     }
                 }
                 LoginModalAction::None
             }
             LoginStep::Authorize => {
-                self.redirect_input.set_mode(ViMode::Insert);
+                self.redirect_input.input_mut().set_mode(ViMode::Insert);
                 self.redirect_input.insert_str(trimmed);
                 LoginModalAction::None
             }
@@ -306,7 +304,7 @@ impl LoginModal {
 
         // Ctrl-r toggles revealing Client Secret
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
-            self.reveal_secret = !self.reveal_secret;
+            self.client_secret.toggle_reveal();
             return LoginModalAction::None;
         }
 
@@ -327,23 +325,23 @@ impl LoginModal {
         }
 
         let action = match self.cred_field {
-            CredentialField::ClientId => self.client_id.handle_key(key),
-            CredentialField::ClientSecret => self.client_secret.handle_key(key),
-            CredentialField::FilePath => self.path_input.handle_key(key),
+            CredentialField::ClientId => self.client_id.input_mut().handle_key(key),
+            CredentialField::ClientSecret => self.client_secret.input_mut().handle_key(key),
+            CredentialField::FilePath => self.path_input.input_mut().handle_key(key),
         };
 
         match action {
             ViAction::Submit => {
                 if !self.use_file_path
                     && self.cred_field == CredentialField::ClientId
-                    && self.client_secret.text().trim().is_empty()
+                    && self.client_secret.value().trim().is_empty()
                 {
-                    let id_text = self.client_id.text();
+                    let id_text = self.client_id.value().to_string();
                     if id_text.trim().starts_with('{') {
                         return self.handle_paste(&id_text);
                     }
                     self.cred_field = CredentialField::ClientSecret;
-                    self.client_secret.set_mode(ViMode::Insert);
+                    self.client_secret.input_mut().set_mode(ViMode::Insert);
                     return LoginModalAction::None;
                 }
                 self.submit_credentials()
@@ -359,7 +357,7 @@ impl LoginModal {
     fn submit_credentials(&mut self) -> LoginModalAction {
         self.error = None;
         if self.use_file_path {
-            let p = self.path_input.text().trim().to_string();
+            let p = self.path_input.value().trim().to_string();
             if p.is_empty() {
                 self.error = Some("Enter a path to client_secret.json".to_string());
                 return LoginModalAction::None;
@@ -367,11 +365,11 @@ impl LoginModal {
             return LoginModalAction::SavePathAndStart(PathBuf::from(p));
         }
 
-        let id = self.client_id.text().trim().to_string();
+        let id = self.client_id.value().trim().to_string();
         if id.starts_with('{') {
             return self.handle_paste(&id);
         }
-        let secret = self.client_secret.text().trim().to_string();
+        let secret = self.client_secret.value().trim().to_string();
         if id.is_empty() || secret.is_empty() {
             self.error = Some("Both Client ID and Client Secret are required".to_string());
             return LoginModalAction::None;
@@ -383,7 +381,7 @@ impl LoginModal {
     }
 
     fn handle_authorize_key(&mut self, key: KeyEvent) -> LoginModalAction {
-        let is_normal = self.redirect_input.mode() == ViMode::Normal;
+        let is_normal = self.redirect_input.input().mode() == ViMode::Normal;
 
         // Ctrl-b returns to Step 1 (Credentials)
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
@@ -422,9 +420,9 @@ impl LoginModal {
             return LoginModalAction::None;
         }
 
-        match self.redirect_input.handle_key(key) {
+        match self.redirect_input.input_mut().handle_key(key) {
             ViAction::Submit => {
-                let pasted = self.redirect_input.text().trim().to_string();
+                let pasted = self.redirect_input.value().trim().to_string();
                 if pasted.is_empty() {
                     self.error = Some(
                         "Paste the browser redirect URL (or authorization code) first".to_string(),
@@ -443,7 +441,7 @@ impl LoginModal {
         }
     }
 
-    /// Render the transparent 2-step LoginModal centered in `area`.
+    /// Render the transparent 2-step LoginModal centered in `area` via `dash_ui::login`.
     /// Returns optional cursor `(x, y)` for the focused input.
     pub fn render(
         &mut self,
@@ -451,453 +449,185 @@ impl LoginModal {
         buf: &mut Buffer,
         hyperlinks: &mut HyperlinkRegistry,
     ) -> Option<(u16, u16)> {
-        if !self.open || area.width < 42 || area.height < 16 {
+        if !self.open {
             return None;
         }
 
-        let popup_w = area.width.min(82);
-        let popup_h = area.height.min(20);
-        let popup = centered_fixed_rect(popup_w, popup_h, area);
-        Clear.render(popup, buf);
-
-        let title = match self.step {
-            LoginStep::Credentials => " Gmail Sign-In — Step 1 of 2: Google OAuth Credentials ",
-            LoginStep::Authorize => " Gmail Sign-In — Step 2 of 2: Authorize & Paste Redirect ",
-        };
-
-        let block = Block::default()
-            .title(title)
-            .borders(Borders::ALL)
-            .border_style(theme::focused_border_style())
-            .style(theme::modal_bg_style());
-        let inner = block.inner(popup);
-        block.render(popup, buf);
-
-        // Transparent inner cells (Color::Reset)
-        for y in inner.y..inner.y + inner.height {
-            for x in inner.x..inner.x + inner.width {
-                buf[(x, y)]
-                    .set_symbol(" ")
-                    .set_style(Style::default().fg(theme::MOCHA_TEXT).bg(Color::Reset));
-            }
-        }
-
         match self.step {
-            LoginStep::Credentials => self.render_step_credentials(inner, buf, hyperlinks),
-            LoginStep::Authorize => self.render_step_authorize(inner, buf, hyperlinks),
+            LoginStep::Credentials => self.render_step_credentials(area, buf, hyperlinks),
+            LoginStep::Authorize => self.render_step_authorize(area, buf, hyperlinks),
         }
     }
 
     fn render_step_credentials(
-        &mut self,
-        inner: Rect,
+        &self,
+        area: Rect,
         buf: &mut Buffer,
         hyperlinks: &mut HyperlinkRegistry,
     ) -> Option<(u16, u16)> {
-        let mut y = inner.y;
-        let max_y = inner.y + inner.height;
-        let x = inner.x + 1;
-        let w = inner.width.saturating_sub(2);
-        let mut cursor_pos = None;
+        let guide_lines = vec![
+            LoginGuideLine::with_link(
+                "1. ",
+                "Enable Gmail API",
+                URL_ENABLE_GMAIL_API,
+                " in Google Cloud Console",
+            ),
+            LoginGuideLine::with_link(
+                "2. ",
+                "Create Desktop OAuth Client",
+                URL_CREATE_CREDENTIALS,
+                " (Desktop App)",
+            ),
+            LoginGuideLine::with_link(
+                "3. ",
+                "Add your Gmail under Test users",
+                URL_TEST_USERS,
+                " (OAuth Audience)",
+            ),
+        ];
 
-        // 2-line setup guide with clickable OSC 8 links
-        if y < max_y {
-            let api_tag = hyperlinks.register(URL_ENABLE_GMAIL_API);
-            let cred_tag = hyperlinks.register(URL_CREATE_CREDENTIALS);
-            let line = Line::from(vec![
-                Span::styled("1. ", theme::key_hint_style()),
-                Span::styled(
-                    "Enable Gmail API",
-                    theme::link_style()
-                        .add_modifier(Modifier::BOLD)
-                        .underline_color(api_tag),
-                ),
-                Span::styled("   2. ", theme::key_hint_style()),
-                Span::styled(
-                    "Create Desktop OAuth Client",
-                    theme::link_style()
-                        .add_modifier(Modifier::BOLD)
-                        .underline_color(cred_tag),
-                ),
-            ]);
-            buf.set_line(x, y, &line, w);
-            y += 1;
-        }
-        if y < max_y {
-            buf.set_line(
-                x,
-                y,
-                &Line::from(Span::styled(
-                    "Paste Client ID & Secret below, OR paste the entire client_secret.json blob.",
-                    theme::subtext_style(),
-                )),
-                w,
-            );
-            y += 2;
-        }
-
-        if self.use_file_path {
-            if y < max_y {
-                let label = "Secret JSON Path: ";
-                buf.set_line(
-                    x,
-                    y,
-                    &Line::from(Span::styled(label, theme::accent_style())),
-                    label.len() as u16,
-                );
-                let lw = label.len() as u16;
-                let input_area = Rect::new(x + lw, y, w.saturating_sub(lw), 1);
-                cursor_pos = self.path_input.render(input_area, buf, true);
-                y += 2;
-            }
+        let (fields, focused_field) = if self.use_file_path {
+            (vec![self.path_input.clone()], Some(0))
         } else {
-            // Client ID field
-            if y < max_y {
-                let focused = self.cred_field == CredentialField::ClientId;
-                let label = if focused {
-                    "▸ Client ID:     "
-                } else {
-                    "  Client ID:     "
-                };
-                let lstyle = if focused {
-                    theme::accent_style().add_modifier(Modifier::BOLD)
-                } else {
-                    theme::muted_style()
-                };
-                let lw = label.width() as u16;
-                buf.set_line(x, y, &Line::from(Span::styled(label, lstyle)), lw);
-                let input_area = Rect::new(x + lw, y, w.saturating_sub(lw), 1);
-                if let Some(c) = self.client_id.render(input_area, buf, focused) {
-                    cursor_pos = Some(c);
-                }
-                y += 2;
-            }
-
-            // Client Secret field (masked unless reveal_secret)
-            if y < max_y {
-                let focused = self.cred_field == CredentialField::ClientSecret;
-                let label = if focused {
-                    "▸ Client Secret: "
-                } else {
-                    "  Client Secret: "
-                };
-                let lstyle = if focused {
-                    theme::accent_style().add_modifier(Modifier::BOLD)
-                } else {
-                    theme::muted_style()
-                };
-                let lw = label.width() as u16;
-                buf.set_line(x, y, &Line::from(Span::styled(label, lstyle)), lw);
-                let input_area = Rect::new(x + lw, y, w.saturating_sub(lw), 1);
-                if self.reveal_secret {
-                    if let Some(c) = self.client_secret.render(input_area, buf, focused) {
-                        cursor_pos = Some(c);
-                    }
-                } else {
-                    let raw = self.client_secret.text();
-                    if raw.is_empty() {
-                        if let Some(c) = self.client_secret.render(input_area, buf, focused) {
-                            cursor_pos = Some(c);
-                        }
-                    } else {
-                        let masked = "•".repeat(raw.chars().count());
-                        buf.set_line(
-                            input_area.x,
-                            input_area.y,
-                            &Line::from(Span::styled(
-                                truncate_width(&masked, usize::from(input_area.width)),
-                                theme::text_style(),
-                            )),
-                            input_area.width,
-                        );
-                        if focused {
-                            let (_, col) = self.client_secret.cursor();
-                            let cx =
-                                input_area.x + (col as u16).min(input_area.width.saturating_sub(1));
-                            cursor_pos = Some((cx, input_area.y));
-                        }
-                    }
-                }
-                y += 2;
-            }
-        }
-
-        // Optional scopes row
-        if y < max_y {
-            let toggle = |num: &str, label: &str, on: bool| -> Vec<Span<'static>> {
-                let mark = if on { "[x]" } else { "[ ]" };
-                let mstyle = if on {
-                    theme::success_style().add_modifier(Modifier::BOLD)
-                } else {
-                    theme::muted_style()
-                };
-                vec![
-                    Span::styled(mark, mstyle),
-                    Span::styled(format!(" {label}"), theme::text_style()),
-                    Span::styled(format!(" (Alt-{num})  "), theme::muted_style()),
-                ]
+            let idx = match self.cred_field {
+                CredentialField::ClientSecret => 1,
+                CredentialField::ClientId | CredentialField::FilePath => 0,
             };
-            let mut spans = vec![Span::styled("Scopes: ", theme::muted_style())];
-            spans.extend(toggle("1", "Calendar", self.enable_calendar));
-            spans.extend(toggle("2", "Drive", self.enable_drive));
-            spans.extend(toggle("3", "Contacts", self.enable_contacts));
-            buf.set_line(x, y, &Line::from(spans), w);
-            y += 2;
-        }
+            (
+                vec![self.client_id.clone(), self.client_secret.clone()],
+                Some(idx),
+            )
+        };
 
-        // Inline status / error message
-        if let Some(ref err) = self.error {
-            if y < max_y {
-                buf.set_line(
-                    x,
-                    y,
-                    &Line::from(Span::styled(
-                        format!(
-                            "✖ {}",
-                            truncate_width(err, usize::from(w).saturating_sub(2))
-                        ),
-                        theme::error_style(),
-                    )),
-                    w,
-                );
-            }
-        } else if let Some(ref note) = self.status_note {
-            if y < max_y {
-                buf.set_line(
-                    x,
-                    y,
-                    &Line::from(Span::styled(
-                        format!(
-                            "✔ {}",
-                            truncate_width(note, usize::from(w).saturating_sub(2))
-                        ),
-                        theme::success_style(),
-                    )),
-                    w,
-                );
-            }
-        }
-
-        // Bottom hint bar
-        if inner.height >= 2 {
-            let hint_y = inner.y + inner.height - 1;
-            let hints = Line::from(vec![
-                Span::styled("Tab", theme::key_hint_style()),
-                Span::styled(" Field  ", theme::key_label_style()),
-                Span::styled("Enter", theme::key_hint_style()),
-                Span::styled(" Continue  ", theme::key_label_style()),
-                Span::styled("Ctrl-p", theme::key_hint_style()),
+        let scope_toggle = |num: &str, label: &str, on: bool| -> Vec<Span<'static>> {
+            let mark = if on { "[x]" } else { "[ ]" };
+            let mstyle = if on {
+                theme::success_style()
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                theme::muted_style().bg(Color::Reset)
+            };
+            vec![
+                Span::styled(mark, mstyle),
+                Span::styled(format!(" {label}"), theme::text_style().bg(Color::Reset)),
                 Span::styled(
-                    if self.use_file_path {
-                        " ID/Secret  "
-                    } else {
-                        " File Path  "
-                    },
-                    theme::key_label_style(),
+                    format!(" (Alt-{num})  "),
+                    theme::muted_style().bg(Color::Reset),
                 ),
-                Span::styled("Ctrl-r", theme::key_hint_style()),
-                Span::styled(" Show Secret  ", theme::key_label_style()),
-                Span::styled("Esc", theme::key_hint_style()),
-                Span::styled(" Close", theme::key_label_style()),
-            ]);
-            buf.set_line(x, hint_y, &hints, w);
-        }
+            ]
+        };
+        let mut scope_spans = vec![Span::styled(
+            "Scopes: ",
+            theme::muted_style().bg(Color::Reset),
+        )];
+        scope_spans.extend(scope_toggle("1", "Calendar", self.enable_calendar));
+        scope_spans.extend(scope_toggle("2", "Drive", self.enable_drive));
+        scope_spans.extend(scope_toggle("3", "Contacts", self.enable_contacts));
+        let extra_lines = vec![Line::from(scope_spans)];
 
-        cursor_pos
+        let path_toggle_label = if self.use_file_path {
+            "ID/Secret"
+        } else {
+            "File Path"
+        };
+        let hints = [
+            ("Tab", "Field"),
+            ("Enter", "Continue"),
+            ("Ctrl-p", path_toggle_label),
+            ("Ctrl-r", "Show Secret"),
+            ("Esc", "Close"),
+        ];
+
+        let spec = LoginModalSpec {
+            title: " Gmail Sign-In — Step 1 of 2: Google OAuth Credentials ",
+            subtitle: Some(
+                "Paste Client ID & Secret below, OR paste the entire client_secret.json blob.",
+            ),
+            guide_lines: &guide_lines,
+            fields: &fields,
+            focused_field,
+            extra_lines: &extra_lines,
+            status: self.status_note.as_deref(),
+            busy: false,
+            spinner_idx: self.spinner_tick,
+            error: self.error.as_deref(),
+            hints: &hints,
+        };
+
+        render_login_modal(area, buf, &spec, hyperlinks)
     }
 
     fn render_step_authorize(
-        &mut self,
-        inner: Rect,
+        &self,
+        area: Rect,
         buf: &mut Buffer,
         hyperlinks: &mut HyperlinkRegistry,
     ) -> Option<(u16, u16)> {
-        let mut y = inner.y;
-        let max_y = inner.y + inner.height;
-        let x = inner.x + 1;
-        let w = inner.width.saturating_sub(2);
-        let mut cursor_pos = None;
+        let mut guide_lines = Vec::new();
+        let mut fields = Vec::new();
+        let mut focused_field = None;
+        let status_owned: String;
+        let status_opt: Option<&str>;
+        let busy: bool;
 
         match &self.session {
             AuthSessionStatus::Starting => {
-                if y < max_y {
-                    let frame = SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()];
-                    buf.set_line(
-                        x,
-                        y,
-                        &Line::from(Span::styled(
-                            format!("{frame} Preparing OAuth 2.0 sign-in session..."),
-                            theme::info_style(),
-                        )),
-                        w,
-                    );
-                }
+                status_owned = "Preparing OAuth 2.0 sign-in session...".to_string();
+                status_opt = Some(&status_owned);
+                busy = true;
             }
             AuthSessionStatus::Exchanging => {
-                if y < max_y {
-                    let frame = SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()];
-                    buf.set_line(
-                        x,
-                        y,
-                        &Line::from(Span::styled(
-                            format!("{frame} Exchanging authorization code for OAuth token..."),
-                            theme::info_style().add_modifier(Modifier::BOLD),
-                        )),
-                        w,
-                    );
-                }
+                status_owned = "Exchanging authorization code for OAuth token...".to_string();
+                status_opt = Some(&status_owned);
+                busy = true;
             }
             AuthSessionStatus::Waiting { auth_url, port, .. } => {
-                // Step 2.1: Clickable Google Sign-In link
-                if y < max_y {
-                    let tag = hyperlinks.register(auth_url.clone());
-                    buf.set_line(
-                        x,
-                        y,
-                        &Line::from(vec![
-                            Span::styled("1. Open Google Sign-In: ", theme::heading_style()),
-                            Span::styled(
-                                "[ Click here or press Ctrl-o to open Google Sign-In ]",
-                                theme::link_style()
-                                    .add_modifier(Modifier::BOLD)
-                                    .underline_color(tag),
-                            ),
-                        ]),
-                        w,
-                    );
-                    y += 1;
-                }
-                if y < max_y {
-                    let tag = hyperlinks.register(auth_url.clone());
-                    buf.set_line(
-                        x,
-                        y,
-                        &Line::from(Span::styled(
-                            format!(
-                                "   {}",
-                                truncate_width(auth_url, usize::from(w).saturating_sub(4))
-                            ),
-                            theme::link_style().underline_color(tag),
-                        )),
-                        w,
-                    );
-                    y += 2;
-                }
-
-                // Step 2.2: Friendly paste-redirect instructions (no ssh -L needed)
-                if y < max_y {
-                    buf.set_line(
-                        x,
-                        y,
-                        &Line::from(Span::styled(
-                            "2. Paste the browser redirect URL below (no ssh -L needed!):",
-                            theme::heading_style(),
-                        )),
-                        w,
-                    );
-                    y += 1;
-                }
-                if y < max_y {
-                    buf.set_line(
-                        x,
-                        y,
-                        &Line::from(Span::styled(
-                            format!(
-                                "   After approving, your browser redirects to http://127.0.0.1:{port}/?code=..."
-                            ),
-                            theme::subtext_style(),
-                        )),
-                        w,
-                    );
-                    y += 1;
-                }
-                if y < max_y {
-                    buf.set_line(
-                        x,
-                        y,
-                        &Line::from(Span::styled(
-                            "   (\"This site can't be reached\" is normal!) Copy that address bar URL & paste:",
-                            theme::muted_style(),
-                        )),
-                        w,
-                    );
-                    y += 2;
-                }
-
-                // Redirect URL input box
-                if y < max_y {
-                    let prompt = "▸ Redirect URL: ";
-                    let pw = prompt.width() as u16;
-                    buf.set_line(
-                        x,
-                        y,
-                        &Line::from(Span::styled(
-                            prompt,
-                            theme::accent_style().add_modifier(Modifier::BOLD),
-                        )),
-                        pw,
-                    );
-                    let input_area = Rect::new(x + pw, y, w.saturating_sub(pw), 1);
-                    cursor_pos = self.redirect_input.render(input_area, buf, true);
-                    y += 2;
-                }
-
-                // Live loopback listener status
-                if y < max_y {
-                    let frame = SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()];
-                    buf.set_line(
-                        x,
-                        y,
-                        &Line::from(Span::styled(
-                            format!(
-                                "{frame} Also listening on 127.0.0.1:{port} if running locally"
-                            ),
-                            theme::muted_style(),
-                        )),
-                        w,
-                    );
-                    y += 1;
-                }
+                guide_lines.push(LoginGuideLine::with_link(
+                    "1. ",
+                    "Click here or press Ctrl-o to open Google Sign-In",
+                    auth_url.clone(),
+                    "",
+                ));
+                guide_lines.push(LoginGuideLine::text(format!(
+                    "2. Browser redirects to http://127.0.0.1:{port}/?code=... (\"can't be reached\" is normal!)"
+                )));
+                guide_lines.push(LoginGuideLine::text(
+                    "3. Copy that URL from your browser address bar, paste below, and press Enter.",
+                ));
+                fields.push(self.redirect_input.clone());
+                focused_field = Some(0);
+                status_owned = format!("Also listening on 127.0.0.1:{port} if running locally");
+                status_opt = Some(&status_owned);
+                busy = true;
             }
         }
 
-        // Red inline error if validation / token exchange failed
-        if let Some(ref err) = self.error {
-            if y < max_y {
-                buf.set_line(
-                    x,
-                    y,
-                    &Line::from(Span::styled(
-                        format!(
-                            "✖ {}",
-                            truncate_width(err, usize::from(w).saturating_sub(2))
-                        ),
-                        theme::error_style().add_modifier(Modifier::BOLD),
-                    )),
-                    w,
-                );
-            }
-        }
+        let hints = [
+            ("Enter", "Submit URL"),
+            ("Ctrl-y", "Copy Link"),
+            ("Ctrl-o", "Open"),
+            ("Ctrl-b", "Credentials"),
+            ("Esc", "Close"),
+        ];
 
-        // Bottom hint bar
-        if inner.height >= 2 {
-            let hint_y = inner.y + inner.height - 1;
-            let hints = Line::from(vec![
-                Span::styled("Enter", theme::key_hint_style()),
-                Span::styled(" Submit URL  ", theme::key_label_style()),
-                Span::styled("Ctrl-y", theme::key_hint_style()),
-                Span::styled(" Copy Link  ", theme::key_label_style()),
-                Span::styled("Ctrl-o", theme::key_hint_style()),
-                Span::styled(" Open  ", theme::key_label_style()),
-                Span::styled("Ctrl-b", theme::key_hint_style()),
-                Span::styled(" Credentials  ", theme::key_label_style()),
-                Span::styled("Esc", theme::key_hint_style()),
-                Span::styled(" Close", theme::key_label_style()),
-            ]);
-            buf.set_line(x, hint_y, &hints, w);
-        }
+        let spec = LoginModalSpec {
+            title: " Gmail Sign-In — Step 2 of 2: Authorize & Paste Redirect ",
+            subtitle: Some(
+                "No ssh -L needed! Open Google Sign-In, then paste the redirected address bar URL.",
+            ),
+            guide_lines: &guide_lines,
+            fields: &fields,
+            focused_field,
+            extra_lines: &[],
+            status: status_opt,
+            busy,
+            spinner_idx: self.spinner_tick,
+            error: self.error.as_deref(),
+            hints: &hints,
+        };
 
-        cursor_pos
+        render_login_modal(area, buf, &spec, hyperlinks)
     }
 }
 
@@ -911,19 +641,20 @@ mod tests {
         modal.open_wizard("/tmp/missing.json".to_string(), false, false, false, false);
         assert_eq!(modal.step, LoginStep::Credentials);
 
-        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 26));
         let mut reg = HyperlinkRegistry::new();
-        modal.render(buf.area, &mut buf, &mut reg);
-        // Step 1 registers the two Google Cloud Console links
-        assert_eq!(reg.len(), 2);
-        assert_eq!(buf[(45, 12)].bg, Color::Reset);
+        let cursor = modal.render(buf.area, &mut buf, &mut reg);
+        assert!(cursor.is_some());
+        // Step 1 registers all 3 Google Cloud Console links (Gmail API, Credentials, Test users)
+        assert_eq!(reg.len(), 3);
+        assert_eq!(buf[(45, 13)].bg, Color::Reset);
 
         // Smart JSON paste parses and triggers SaveJsonAndStart
         let json = r#"{"installed":{"client_id":"cid-123","client_secret":"sec-456"}}"#;
         let act = modal.handle_paste(json);
         assert_eq!(act, LoginModalAction::SaveJsonAndStart(json.to_string()));
-        assert_eq!(modal.client_id.text(), "cid-123");
-        assert_eq!(modal.client_secret.text(), "sec-456");
+        assert_eq!(modal.client_id.value(), "cid-123");
+        assert_eq!(modal.client_secret.value(), "sec-456");
 
         // Step 2 renders transparent with clickable auth URL
         modal.enter_step_authorize();
@@ -933,8 +664,9 @@ mod tests {
             port: 8765,
         };
         reg.clear();
-        modal.render(buf.area, &mut buf, &mut reg);
+        let cursor2 = modal.render(buf.area, &mut buf, &mut reg);
+        assert!(cursor2.is_some());
         assert_eq!(reg.len(), 1);
-        assert_eq!(buf[(45, 12)].bg, Color::Reset);
+        assert_eq!(buf[(45, 13)].bg, Color::Reset);
     }
 }

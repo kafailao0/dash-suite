@@ -266,6 +266,7 @@ pub enum EditHintKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FooterHintContext {
     pub tab: NoteTab,
+    pub is_authenticated: bool,
     pub has_notes: bool,
     pub focused_kind: Option<NoteKind>,
     pub focused_is_folded: bool,
@@ -314,6 +315,10 @@ pub fn build_footer_hints(ctx: FooterHintContext) -> Vec<KeyHint> {
     }
 
     let mut hints = Vec::new();
+
+    if !ctx.is_authenticated {
+        hints.push(KeyHint::enabled("L", "Login"));
+    }
 
     if !ctx.has_notes {
         if ctx.tab != NoteTab::Trash {
@@ -1639,6 +1644,7 @@ mod tests {
     fn footer_hints_empty_stream_omits_note_and_checklist_noop_bindings() {
         let ctx = FooterHintContext {
             tab: NoteTab::All,
+            is_authenticated: true,
             has_notes: false,
             focused_kind: None,
             focused_is_folded: false,
@@ -1668,6 +1674,7 @@ mod tests {
     fn footer_hints_text_note_omits_checklist_only_bindings() {
         let ctx = FooterHintContext {
             tab: NoteTab::All,
+            is_authenticated: true,
             has_notes: true,
             focused_kind: Some(NoteKind::Note),
             focused_is_folded: false,
@@ -1698,6 +1705,7 @@ mod tests {
     fn footer_hints_checklist_item_includes_checklist_actions() {
         let ctx = FooterHintContext {
             tab: NoteTab::Lists,
+            is_authenticated: true,
             has_notes: true,
             focused_kind: Some(NoteKind::Checklist),
             focused_is_folded: false,
@@ -1724,6 +1732,7 @@ mod tests {
     fn footer_hints_trash_tab_only_emits_trash_valid_bindings() {
         let ctx = FooterHintContext {
             tab: NoteTab::Trash,
+            is_authenticated: true,
             has_notes: true,
             focused_kind: Some(NoteKind::Checklist),
             focused_is_folded: false,
@@ -1755,6 +1764,7 @@ mod tests {
     fn footer_hints_edit_mode_emits_only_editor_bindings() {
         let ctx = FooterHintContext {
             tab: NoteTab::All,
+            is_authenticated: true,
             has_notes: true,
             focused_kind: Some(NoteKind::Note),
             focused_is_folded: false,
@@ -1771,6 +1781,34 @@ mod tests {
         let hints = build_footer_hints(ctx);
         let keys = hint_keys(&hints);
         assert_eq!(keys, vec!["Ctrl-s", "Esc"]);
+    }
+
+    #[test]
+    fn footer_hints_shows_login_only_when_unauthenticated() {
+        let mut ctx = FooterHintContext {
+            tab: NoteTab::All,
+            is_authenticated: false,
+            has_notes: false,
+            focused_kind: None,
+            focused_is_folded: false,
+            focused_has_item: false,
+            focused_can_reorder: false,
+            focused_has_completed: false,
+            focused_is_pinned: false,
+            focused_is_archived: false,
+            hide_completed: false,
+            can_undo: false,
+            has_active_filter_or_search: false,
+            editing_mode: None,
+        };
+        let unauth_hints = build_footer_hints(ctx);
+        assert!(unauth_hints
+            .iter()
+            .any(|h| h.enabled && h.key == "L" && h.label == "Login"));
+
+        ctx.is_authenticated = true;
+        let auth_hints = build_footer_hints(ctx);
+        assert!(!auth_hints.iter().any(|h| h.key == "L"));
     }
 
     #[test]

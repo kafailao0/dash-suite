@@ -4,9 +4,9 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 
 ## Workspace Layout
 
-- **`crates/dash-ui`** — Shared terminal UI library: Catppuccin Mocha/Latte theming with live `~/.cache/theme-mode` switching, 2-row context-sensitive footer, reusable single/multi-line `ViInput` editor, floating modals (Help, Exit/Restart, Discard, Link Picker), and terminal integrations (OSC 8 hyperlinks, OSC 52 clipboard, OSC 1337 user vars, Kitty graphics inline images, `$EDITOR` round-trip, and signal/panic cleanup).
+- **`crates/dash-ui`** — Shared terminal UI library: Catppuccin Mocha/Latte theming with live `~/.cache/theme-mode` switching, 2-row context-sensitive footer, reusable single/multi-line `ViInput` editor, shared transparent Login modal (`dash-ui::login`), floating modals (Help, Exit/Restart, Discard, Link Picker), and terminal integrations (OSC 8 hyperlinks, OSC 52 clipboard, OSC 1337 user vars, Kitty graphics inline images, `$EDITOR` round-trip, and signal/panic cleanup).
 - **`crates/gmail-dash`** — Full-width, two-screen terminal Gmail client featuring incremental Gmail History API sync, local caching, three cycleable inbox layouts, structured HTML/Markdown/table rendering, Calendar RSVP & Google Docs comment cards, docked Markdown composer with contact autocomplete, and multi-account XDG isolation.
-- **`crates/keep-dash`** — Single-column card-stream terminal notes & checklists dashboard with in-place Vi editing, `$EDITOR` Markdown diff reconciliation, color-coded cards, offline-first Markdown storage, and a pluggable JSON-over-stdio CLI backend.
+- **`crates/keep-dash`** — Single-column card-stream terminal Google Keep notes & checklists dashboard with in-place Vi editing, `$EDITOR` Markdown diff reconciliation, color-coded cards, shared Login TUI (`dash-ui::login`), and a JSON-over-stdio CLI adapter backend.
 
 ## Google Cloud Console OAuth 2.0 Setup
 
@@ -167,31 +167,29 @@ The 2-row dynamic footer always displays only the keybindings valid in the curre
 - **Kitty Graphics Protocol**: Lazily downloads and previews inline images/attachments (`i`) inside Kitty, falling back to saving/opening via `open_command` on other terminals.
 - **`$EDITOR` Round-Trip**: Cleanly suspends raw mode and alternate screen to edit drafts in `$EDITOR` (default `nvim`), then restores the TUI and reloads changes.
 
-## keep-dash (Notes & Checklists)
+## keep-dash (Google Keep Notes & Checklists)
 
-### Why a Pluggable Backend?
+### Architecture & Shared Login TUI
 
-The official Google Keep API is restricted to Google Workspace Enterprise accounts, lacks `update`/`patch` endpoints for modifying notes, and does not grant access to personal `@gmail.com` accounts. Rather than relying on undocumented scraping APIs, `keep-dash` is built around a pluggable `NoteBackend` trait with two built-in backends:
+The official Google Keep API is restricted to Google Workspace Enterprise accounts, lacks `update`/`patch` endpoints for modifying notes, and does not grant personal `@gmail.com` access. `keep-dash` connects to Google Keep (or any custom notes store) through a clean **JSON-over-stdio CLI adapter** (`protocol v1`) and shares the transparent **Login TUI** (`dash_ui::login`) with `gmail-dash`:
 
-1. **Default `markdown` backend (zero setup, offline-first)**: Stores one pure human-readable `.md` file per note in `$XDG_DATA_HOME/keep-dash/notes/` (typically `~/.local/share/keep-dash/notes/`) using YAML frontmatter (`id`, `title`, `kind`, `pinned`, `archived`, `trashed`, `color`, `labels`, `created_at`, `updated_at`) and atomic temp-file + `rename` writes. Easy to version with Git or sync with Syncthing.
-2. **External `cli` backend (JSON-over-stdio protocol v1)**: Delegates note CRUD and checklist operations to any external binary or script speaking a simple versioned JSON protocol over stdin/stdout.
+- On first launch when unauthenticated (or anytime via `L`), `keep-dash` opens the shared transparent Login modal where you enter your Google email and OAuth/master token (`oauth2_4/...` or `aas_et/...`).
+- Credentials are handed directly to your configured CLI adapter via `op: "login"` (never committed or stored inside the repo).
 
 ### Configuration (`config.toml`)
 
 See [examples/keep-dash-config.toml](examples/keep-dash-config.toml) for a full template (`~/.config/keep-dash/config.toml` by default):
 
 ```toml
-backend = "cli" # "markdown" (default) or "cli"
-notes_dir = "~/.local/share/keep-dash/notes"
 # editor = "nvim"
 # open_command = "xdg-open"
 
 [cli]
-command = ["my-notes-adapter", "--stdio"]
-batch_args = ["--batch"] # optional: enables JSONL multi-step batch mode
+command = ["/path/to/gkeep-venv/bin/python", "/path/to/gkeep-adapter.py"]
+batch_args = [] # optional: non-empty enables JSONL multi-step batch mode
 
 [cli.env]
-MY_ADAPTER_PROFILE = "default"
+# KEEP_ADAPTER_PROFILE = "default"
 ```
 
 ### External CLI Protocol (Version `1`)
@@ -208,9 +206,12 @@ The adapter writes a single JSON response envelope to stdout:
 {"ok":true,"data":[...]}
 ```
 
-On failure, return `{"ok":false,"error":"human-readable message"}` (or a non-zero exit code).
+On failure, return `{"ok":false,"error":"human-readable message"}` (or a non-zero exit code). Prefix authentication errors with `NOT_AUTHENTICATED:` so `keep-dash` automatically opens the in-app Login modal.
 
-**Supported operations (18)**:
+**Supported operations (20 + batch)**:
+- Auth:
+  - `auth-status` (`params: {}`) → `{"ok":true,"data":{"authenticated":true,"email":"user@example.com"}}`
+  - `login` (`params: {"email":"...","token":"..."}`) → `{"ok":true,"data":{"authenticated":true,"email":"user@example.com"}}`
 - Read: `list`, `get` (`note_id`), `search` (`query`)
 - Notes: `create` (`title`, `kind`, `body`, `items`, `pinned`, `color`, `labels`), `update` (`note_id`, optional `title`/`body`/`labels`)
 - Checklist items: `add-item` (`note_id`, `text`, `checked`, `index`), `update-item` (`note_id`, `item_id`, `text`), `remove-item` (`note_id`, `item_id`), `set-items-checked` (`note_id`, `updates: [[item_id, checked], ...]`), `reorder-items` (`note_id`, `item_ids`)
@@ -229,7 +230,11 @@ import json, sys
 req = json.loads(sys.stdin.readline())
 op, params = req["op"], req.get("params", {})
 
-if op == "list":
+if op == "auth-status":
+    print(json.dumps({"ok": True, "data": {"authenticated": False, "email": None}}))
+elif op == "login":
+    print(json.dumps({"ok": True, "data": {"authenticated": True, "email": params["email"]}}))
+elif op == "list":
     print(json.dumps({"ok": True, "data": []}))
 elif op == "delete":
     print(json.dumps({"ok": True}))
@@ -263,7 +268,7 @@ else:
 | `p` / `c` / `f` / `a` | Pin / Color Picker / Quick color filter / Archive |
 | `D` / `u` | Move to Trash (or permanent delete in Trash) / Undo delete or restore |
 | `O` / `y` / `Y` | Link Picker / Copy item or line / Copy full Markdown (OSC 52) |
-| `/` / `S` / `R` / `?` / `Esc` | Local filter / Backend search / Sync / Help / Clear or Exit modal |
+| `/` / `S` / `R` / `L` / `?` / `Esc` | Local filter / Backend search / Sync / Login modal / Help / Clear or Exit modal |
 
 ### Terminal Badges (`kitty-mux` / Kitty)
 

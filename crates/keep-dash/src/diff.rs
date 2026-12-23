@@ -1,4 +1,3 @@
-use crate::backend::markdown::parse_checklist_line;
 use crate::backend::ChecklistSyncStep;
 use crate::model::{Note, NoteKind};
 
@@ -268,6 +267,28 @@ pub fn diff_checklist(original: &Note, edited: &EditedNote) -> Vec<ChecklistSync
     }
 
     steps
+}
+
+fn parse_checklist_line(trimmed: &str) -> Option<(String, bool)> {
+    for (prefix, checked) in [
+        ("- [ ] ", false),
+        ("- [x] ", true),
+        ("- [X] ", true),
+        ("* [ ] ", false),
+        ("* [x] ", true),
+        ("* [X] ", true),
+        ("- [ ]", false),
+        ("- [x]", true),
+        ("- [X]", true),
+        ("* [ ]", false),
+        ("* [x]", true),
+        ("* [X]", true),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some((rest.trim().to_string(), checked));
+        }
+    }
+    None
 }
 
 /// Compute a deterministic Longest Increasing Subsequence over `o_idx` for pairs

@@ -33,15 +33,17 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 
 use crate::backend::{
-    CliBackend, CreateNoteRequest, MarkdownBackend, NoteBackend, NoteLockPool, UpdateNoteRequest,
+    is_auth_required_error, AuthStatus, CliBackend, CreateNoteRequest, NoteBackend, NoteLockPool,
+    UpdateNoteRequest,
 };
-use crate::config::{AppPaths, BackendKind, Config};
+use crate::config::{AppPaths, Config};
 use crate::diff::{diff_checklist, export_note_to_markdown, parse_edited_markdown};
 use crate::model::{
     filter_and_sort_notes, pinned_unchecked_count, ChecklistItem, Note, NoteColor, NoteKind,
     NoteTab,
 };
 use crate::state::AppState;
+use crate::ui::login::{KeepLoginAction, KeepLoginModal};
 use crate::ui::modals::{
     build_help_sections, BackendSearchAction, BackendSearchModal, ColorPickerAction,
     ColorPickerModal, PermanentDeleteAction, PermanentDeleteModal,
@@ -102,6 +104,11 @@ struct NoteJob {
 
 #[derive(Debug)]
 enum AppEvent {
+    AuthStatusLoaded(Result<AuthStatus>),
+    LoginCompleted {
+        attempted_email: String,
+        result: Result<AuthStatus>,
+    },
     NotesLoaded(Result<Vec<Note>>),
     BackendSearchLoaded {
         query: String,
@@ -123,14 +130,9 @@ enum AppEvent {
     },
 }
 
-/// Construct the configured [`NoteBackend`] implementation.
-pub fn build_backend(config: &Config, paths: &AppPaths) -> Result<Arc<dyn NoteBackend>> {
-    match config.backend {
-        BackendKind::Markdown => Ok(Arc::new(MarkdownBackend::new(
-            config.resolved_notes_dir(paths),
-        ))),
-        BackendKind::Cli => Ok(Arc::new(CliBackend::new(config.cli.clone())?)),
-    }
+/// Construct the configured [`CliBackend`] implementation.
+pub fn build_backend(config: &Config) -> Arc<dyn NoteBackend> {
+    Arc::new(CliBackend::new(config.cli.clone()))
 }
 
 pub struct App {
@@ -151,6 +153,11 @@ pub struct App {
     pub color_picker: ColorPickerModal,
     pub search_modal: BackendSearchModal,
     pub delete_modal: PermanentDeleteModal,
+    pub login_modal: KeepLoginModal,
+
+    pub cli_unconfigured: bool,
+    pub authenticated: bool,
+    pub authenticated_email: Option<String>,
 
     pub undo_stack: Vec<UndoEntry>,
     pub footer: FooterModel,
@@ -184,7 +191,7 @@ impl App {
     ) -> Result<Self> {
         paths.ensure_dirs()?;
         let state = AppState::load(&paths.state_file).unwrap_or_default();
-        let backend = build_backend(&config, &paths)?;
+        let backend = build_backend(&config);
         Self::with_backend(config, config_path, paths, state, backend, initial_note_id)
     }
 
@@ -197,6 +204,7 @@ impl App {
         initial_note_id: Option<String>,
     ) -> Result<Self> {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let cli_unconfigured = config.cli.is_unconfigured();
         let mut app = Self {
             config,
             config_path,
@@ -213,6 +221,10 @@ impl App {
             color_picker: ColorPickerModal::default(),
             search_modal: BackendSearchModal::default(),
             delete_modal: PermanentDeleteModal::default(),
+            login_modal: KeepLoginModal::new(),
+            cli_unconfigured,
+            authenticated: false,
+            authenticated_email: None,
             undo_stack: Vec::new(),
             footer: FooterModel::default(),
             theme_watcher: ThemeWatcher::new(),
@@ -235,7 +247,14 @@ impl App {
 
         app.init_terminal_pin();
         app.publish_badges(true);
-        app.spawn_sync(false);
+        if app.cli_unconfigured {
+            app.footer.toast = Some(Toast::warning(format!(
+                "Configure [cli] command in {}",
+                app.config_path.display()
+            )));
+        } else {
+            app.spawn_auth_check();
+        }
         Ok(app)
     }
 
@@ -311,9 +330,12 @@ impl App {
 
             // Periodic background refresh when idle
             if self.last_auto_sync.elapsed() >= AUTO_SYNC_INTERVAL
+                && self.authenticated
+                && !self.cli_unconfigured
                 && self.in_flight_mutations == 0
                 && !self.syncing
                 && self.stream.inline_edit.is_none()
+                && !self.login_modal.open
             {
                 self.last_auto_sync = Instant::now();
                 self.spawn_sync(false);
@@ -324,6 +346,9 @@ impl App {
             self.footer.syncing = self.syncing || self.in_flight_mutations > 0;
             if self.footer.syncing {
                 self.footer.tick_spinner();
+            }
+            if self.login_modal.open {
+                self.login_modal.tick();
             }
             self.footer.prune_expired_toast();
 
@@ -592,6 +617,15 @@ impl App {
             cursor_pos = None;
             active_vi_mode = None;
         }
+        if self.login_modal.open {
+            if let Some(c) = self.login_modal.render(area, buf, &mut self.hyperlinks) {
+                cursor_pos = Some(c);
+                active_vi_mode = Some(self.login_modal.active_vi_mode());
+            } else {
+                cursor_pos = None;
+                active_vi_mode = None;
+            }
+        }
         if self.help_modal.open {
             self.help_modal.render(area, buf);
             cursor_pos = None;
@@ -657,6 +691,7 @@ impl App {
 
         let ctx = FooterHintContext {
             tab: self.state.active_tab,
+            is_authenticated: self.authenticated,
             has_notes,
             focused_kind: focused_note.map(|n| n.kind),
             focused_is_folded,
@@ -677,7 +712,43 @@ impl App {
     // Async Backend Operations & Per-Note Mutation Queue
     // -----------------------------------------------------------------------
 
+    fn spawn_auth_check(&mut self) {
+        if self.cli_unconfigured {
+            return;
+        }
+        self.syncing = true;
+        self.footer.sync_label = Some("Checking sign-in...".to_string());
+        let backend = Arc::clone(&self.backend);
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let res = backend.auth_status().await;
+            let _ = tx.send(AppEvent::AuthStatusLoaded(res));
+        });
+    }
+
+    fn spawn_login(&mut self, email: String, token: String) {
+        let backend = Arc::clone(&self.backend);
+        let tx = self.event_tx.clone();
+        let attempted_email = email.clone();
+        tokio::spawn(async move {
+            let res = backend.login(&email, &token).await;
+            let _ = tx.send(AppEvent::LoginCompleted {
+                attempted_email,
+                result: res,
+            });
+        });
+    }
+
     fn spawn_sync(&mut self, show_toast: bool) {
+        if self.cli_unconfigured {
+            if show_toast {
+                self.footer.toast = Some(Toast::warning(format!(
+                    "Configure [cli] command in {}",
+                    self.config_path.display()
+                )));
+            }
+            return;
+        }
         if self.syncing {
             return;
         }
@@ -696,6 +767,13 @@ impl App {
     }
 
     fn spawn_backend_search(&mut self, query: String) {
+        if self.cli_unconfigured {
+            self.footer.toast = Some(Toast::warning(format!(
+                "Configure [cli] command in {}",
+                self.config_path.display()
+            )));
+            return;
+        }
         self.syncing = true;
         self.footer.sync_label = Some("Searching...".to_string());
         let backend = Arc::clone(&self.backend);
@@ -754,11 +832,53 @@ impl App {
 
     fn handle_app_event(&mut self, ev: AppEvent) {
         match ev {
+            AppEvent::AuthStatusLoaded(res) => {
+                self.syncing = false;
+                self.footer.sync_label = None;
+                match res {
+                    Ok(status) => {
+                        self.authenticated = status.authenticated;
+                        self.authenticated_email = status.email.clone();
+                        if status.authenticated {
+                            self.spawn_sync(false);
+                        } else {
+                            self.login_modal.open_with_email(status.email.as_deref());
+                        }
+                    }
+                    Err(err) => {
+                        self.authenticated = false;
+                        if is_auth_required_error(&err) {
+                            self.login_modal
+                                .open_with_email(self.authenticated_email.as_deref());
+                        } else {
+                            self.footer.toast =
+                                Some(Toast::error(format!("Auth check failed: {err:#}")));
+                        }
+                    }
+                }
+            }
+            AppEvent::LoginCompleted {
+                attempted_email,
+                result,
+            } => match result {
+                Ok(status) => {
+                    let email = status.email.unwrap_or(attempted_email);
+                    self.authenticated = true;
+                    self.authenticated_email = Some(email.clone());
+                    self.login_modal.close();
+                    self.footer.toast = Some(Toast::success(format!("Signed in as {email}")));
+                    self.spawn_sync(false);
+                }
+                Err(err) => {
+                    self.login_modal.set_error(format!("{err:#}"));
+                }
+            },
             AppEvent::NotesLoaded(res) => {
                 self.syncing = false;
                 self.footer.sync_label = None;
                 match res {
                     Ok(remote_notes) => {
+                        self.authenticated = true;
                         let prev_focus = self.focused_stop();
                         // Preserve locally-edited notes that still have mutations in flight
                         let mut merged = remote_notes;
@@ -795,7 +915,15 @@ impl App {
                         }
                     }
                     Err(err) => {
-                        self.footer.toast = Some(Toast::error(format!("Load failed: {err:#}")));
+                        if is_auth_required_error(&err) {
+                            self.authenticated = false;
+                            self.login_modal
+                                .open_with_email(self.authenticated_email.as_deref());
+                            self.footer.toast =
+                                Some(Toast::warning("Sign in required for Google Keep"));
+                        } else {
+                            self.footer.toast = Some(Toast::error(format!("Load failed: {err:#}")));
+                        }
                     }
                 }
             }
@@ -827,7 +955,16 @@ impl App {
                         )));
                     }
                     Err(err) => {
-                        self.footer.toast = Some(Toast::error(format!("Search failed: {err:#}")));
+                        if is_auth_required_error(&err) {
+                            self.authenticated = false;
+                            self.login_modal
+                                .open_with_email(self.authenticated_email.as_deref());
+                            self.footer.toast =
+                                Some(Toast::warning("Sign in required for Google Keep"));
+                        } else {
+                            self.footer.toast =
+                                Some(Toast::error(format!("Search failed: {err:#}")));
+                        }
                     }
                 }
             }
@@ -852,7 +989,16 @@ impl App {
                     Err(err) => {
                         self.notes.retain(|n| n.id != temp_id);
                         self.clamp_cursor();
-                        self.footer.toast = Some(Toast::error(format!("Create failed: {err:#}")));
+                        if is_auth_required_error(&err) {
+                            self.authenticated = false;
+                            self.login_modal
+                                .open_with_email(self.authenticated_email.as_deref());
+                            self.footer.toast =
+                                Some(Toast::warning("Sign in required for Google Keep"));
+                        } else {
+                            self.footer.toast =
+                                Some(Toast::error(format!("Create failed: {err:#}")));
+                        }
                     }
                 }
             }
@@ -939,8 +1085,16 @@ impl App {
                             self.clamp_cursor();
                             self.publish_badges(false);
                         }
-                        self.debounce_sync_deadline = Some(Instant::now() + SYNC_DEBOUNCE);
-                        self.footer.toast = Some(Toast::error(format!("Save failed: {err:#}")));
+                        if is_auth_required_error(&err) {
+                            self.authenticated = false;
+                            self.login_modal
+                                .open_with_email(self.authenticated_email.as_deref());
+                            self.footer.toast =
+                                Some(Toast::warning("Sign in required for Google Keep"));
+                        } else {
+                            self.debounce_sync_deadline = Some(Instant::now() + SYNC_DEBOUNCE);
+                            self.footer.toast = Some(Toast::error(format!("Save failed: {err:#}")));
+                        }
                     }
                 }
             }
@@ -968,6 +1122,10 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn handle_paste(&mut self, text: &str) {
+        if self.login_modal.open {
+            self.login_modal.handle_paste(text);
+            return;
+        }
         if self.search_modal.open {
             self.search_modal.input.insert_str(text);
             return;
@@ -1007,6 +1165,38 @@ impl App {
 
         if self.help_modal.open {
             self.help_modal.handle_key(key);
+            return;
+        }
+
+        if self.login_modal.open {
+            match self.login_modal.handle_key(key) {
+                KeepLoginAction::Submit { email, token } => {
+                    self.spawn_login(email, token);
+                }
+                KeepLoginAction::OpenSetupUrl(url) => {
+                    match open_url(&url, self.config.open_command.as_deref()) {
+                        OpenUrlStatus::Opened { command } => {
+                            self.footer.toast =
+                                Some(Toast::info(format!("Opened EmbeddedSetup via {command}")));
+                        }
+                        OpenUrlStatus::Fallback { url, .. } => {
+                            let _ = copy_to_clipboard(&url);
+                            self.footer.toast = Some(Toast::warning(
+                                "No browser opener; copied EmbeddedSetup URL to clipboard",
+                            ));
+                        }
+                    }
+                }
+                KeepLoginAction::CopySetupUrl(url) => match copy_to_clipboard(&url) {
+                    Ok(()) => {
+                        self.footer.toast = Some(Toast::success("Copied EmbeddedSetup URL"));
+                    }
+                    Err(err) => {
+                        self.footer.toast = Some(Toast::error(format!("Copy failed: {err}")));
+                    }
+                },
+                KeepLoginAction::Close | KeepLoginAction::None => {}
+            }
             return;
         }
 
@@ -1552,7 +1742,20 @@ impl App {
             }
             KeyCode::Char('R') => {
                 self.spawn_sync(true);
-                self.footer.toast = Some(Toast::info("Syncing notes..."));
+                if !self.cli_unconfigured {
+                    self.footer.toast = Some(Toast::info("Syncing notes..."));
+                }
+            }
+            KeyCode::Char('L') => {
+                if self.cli_unconfigured {
+                    self.footer.toast = Some(Toast::warning(format!(
+                        "Configure [cli] command in {}",
+                        self.config_path.display()
+                    )));
+                } else {
+                    self.login_modal
+                        .open_with_email(self.authenticated_email.as_deref());
+                }
             }
 
             // Esc: clear active filter/search first, otherwise open ExitModal

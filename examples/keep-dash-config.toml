@@ -1,15 +1,8 @@
 # Example configuration for keep-dash
 #
 # Copy to ~/.config/keep-dash/config.toml (or pass --config /path/to/config.toml).
-
-# Storage backend: "markdown" (default, offline-first local .md files) or "cli"
-# (external JSON-over-stdio adapter).
-backend = "markdown"
-
-# Directory where local Markdown notes are stored when backend = "markdown".
-# Leading `~/` is expanded.
-# Default: $XDG_DATA_HOME/keep-dash/notes (typically ~/.local/share/keep-dash/notes)
-notes_dir = "~/.local/share/keep-dash/notes"
+# keep-dash connects to Google Keep (or any custom notes backend) through an
+# external JSON-over-stdio protocol v1 CLI adapter.
 
 # External editor used when editing a note/checklist in $EDITOR (optional).
 # Resolution order: `editor` -> $VISUAL -> $EDITOR -> "nvim".
@@ -19,18 +12,19 @@ notes_dir = "~/.local/share/keep-dash/notes"
 # When unset, falls back to `xdg-open` (Linux) or `open` (macOS).
 # open_command = "xdg-open"
 
-# External CLI backend configuration (used when backend = "cli").
+# External CLI backend configuration.
 # The adapter receives a version-1 JSON request on stdin and returns JSON on stdout.
 [cli]
-# Command and base arguments to invoke your notes adapter binary/script.
-# command = ["my-notes-adapter", "--json"]
+# Command and base arguments to invoke your Google Keep / notes adapter binary or script.
+# Example:
+# command = ["/path/to/gkeep-venv/bin/python", "/path/to/gkeep-adapter.py"]
 command = []
 
-# Extra arguments appended when running multi-step checklist reconciliation in
-# single-process batch/JSONL mode (optional).
+# Optional extra arguments appended when running multi-step checklist reconciliation
+# in JSONL batch mode. Leave empty to use single-request `{"op": "batch", ...}` mode.
 # batch_args = ["--batch"]
 batch_args = []
 
 # Optional environment variables passed to the adapter process.
 [cli.env]
-# MY_ADAPTER_PROFILE = "default"
+# KEEP_ADAPTER_PROFILE = "default"
