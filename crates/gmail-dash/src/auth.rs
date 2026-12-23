@@ -18,6 +18,7 @@ use url::Url;
 use crate::config::{AppPaths, Config};
 
 pub const SCOPE_GMAIL_MODIFY: &str = "https://www.googleapis.com/auth/gmail.modify";
+pub const SCOPE_GMAIL_SETTINGS_BASIC: &str = "https://www.googleapis.com/auth/gmail.settings.basic";
 pub const SCOPE_CALENDAR_EVENTS: &str = "https://www.googleapis.com/auth/calendar.events";
 pub const SCOPE_DRIVE: &str = "https://www.googleapis.com/auth/drive";
 pub const SCOPE_CONTACTS_READONLY: &str = "https://www.googleapis.com/auth/contacts.readonly";

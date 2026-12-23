@@ -112,6 +112,7 @@ pub fn inbox_footer_hints(
         KeyHint::new("A", "Archive", is_thread || selected_count > 0),
         KeyHint::new("*", "Star", is_thread || selected_count > 0),
         KeyHint::new("m", "Read/Unread", is_thread || selected_count > 0),
+        KeyHint::new("c", "Category", is_thread || selected_count > 0),
         KeyHint::new("C", "Labels", is_thread || selected_count > 0),
         KeyHint::new("#", "Trash", is_thread || selected_count > 0),
         KeyHint::new("U", "Undo", can_undo),

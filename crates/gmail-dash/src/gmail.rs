@@ -17,6 +17,203 @@ const DEFAULT_GMAIL_BASE_URL: &str = "https://gmail.googleapis.com/gmail/v1/user
 const DEFAULT_MAX_CONCURRENCY: usize = 4;
 const MAX_RETRIES: u32 = 5;
 
+/// Standard Gmail inbox category tabs and their corresponding system label IDs.
+pub const GMAIL_CATEGORY_LABELS: &[(&str, &str)] = &[
+    ("Primary", "CATEGORY_PERSONAL"),
+    ("Updates", "CATEGORY_UPDATES"),
+    ("Forums", "CATEGORY_FORUMS"),
+    ("Social", "CATEGORY_SOCIAL"),
+    ("Promotions", "CATEGORY_PROMOTIONS"),
+];
+
+/// Compute `(add_labels, remove_labels)` to move a thread into `target_category_label`
+/// inside Inbox while removing all other `CATEGORY_*` labels.
+pub fn category_move_label_ops(
+    target_category_label: &str,
+) -> (Vec<&'static str>, Vec<&'static str>) {
+    let target = GMAIL_CATEGORY_LABELS
+        .iter()
+        .find(|(_, id)| id.eq_ignore_ascii_case(target_category_label.trim()))
+        .map(|(_, id)| *id)
+        .unwrap_or("CATEGORY_PERSONAL");
+    let add = vec!["INBOX", target];
+    let remove = GMAIL_CATEGORY_LABELS
+        .iter()
+        .map(|(_, id)| *id)
+        .filter(|id| *id != target)
+        .collect();
+    (add, remove)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailFilterCriteria {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailFilterAction {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_label_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_label_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateFilterRequest {
+    pub criteria: GmailFilterCriteria,
+    pub action: GmailFilterAction,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GmailFilterResponse {
+    pub id: String,
+}
+
+/// Build a `CreateFilterRequest` that routes matching future emails into `target_category_label`.
+pub fn build_category_filter_request(
+    query: &str,
+    target_category_label: &str,
+) -> CreateFilterRequest {
+    let (_, remove_cats) = category_move_label_ops(target_category_label);
+    let target = GMAIL_CATEGORY_LABELS
+        .iter()
+        .find(|(_, id)| id.eq_ignore_ascii_case(target_category_label.trim()))
+        .map(|(_, id)| (*id).to_string())
+        .unwrap_or_else(|| target_category_label.trim().to_string());
+
+    CreateFilterRequest {
+        criteria: GmailFilterCriteria {
+            from: None,
+            subject: None,
+            query: Some(query.trim().to_string()),
+        },
+        action: GmailFilterAction {
+            add_label_ids: vec![target],
+            remove_label_ids: remove_cats.into_iter().map(ToString::to_string).collect(),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterPresetKind {
+    Sender,
+    ListId,
+    Domain,
+    Subject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterPreset {
+    pub kind: FilterPresetKind,
+    pub label: String,
+    pub query: String,
+}
+
+/// Derive smart Gmail filter presets (`Sender`, optional `ListId`, `Domain`, `Subject`)
+/// from a thread's latest message headers.
+pub fn build_filter_presets(thread: &Thread) -> Vec<FilterPreset> {
+    let Some(msg) = thread.latest_message().or_else(|| thread.first_message()) else {
+        return Vec::new();
+    };
+    let mut presets = Vec::new();
+
+    if let Some((_, email)) = crate::people::parse_email_addresses(msg.from())
+        .into_iter()
+        .next()
+    {
+        let addr = email.trim().to_ascii_lowercase();
+        if !addr.is_empty() {
+            presets.push(FilterPreset {
+                kind: FilterPresetKind::Sender,
+                label: format!("Sender ({addr})"),
+                query: format!("from:{addr}"),
+            });
+
+            if let Some(list_raw) = msg.list_id_header() {
+                if let Some(list_id) = extract_list_id_value(list_raw) {
+                    presets.push(FilterPreset {
+                        kind: FilterPresetKind::ListId,
+                        label: format!("Mailing list ({list_id})"),
+                        query: format!("list:{list_id}"),
+                    });
+                }
+            }
+
+            if let Some((_, domain)) = addr.split_once('@') {
+                if !domain.is_empty() {
+                    presets.push(FilterPreset {
+                        kind: FilterPresetKind::Domain,
+                        label: format!("Domain (@{domain})"),
+                        query: format!("from:@{domain}"),
+                    });
+                }
+            }
+        }
+    } else if let Some(list_raw) = msg.list_id_header() {
+        if let Some(list_id) = extract_list_id_value(list_raw) {
+            presets.push(FilterPreset {
+                kind: FilterPresetKind::ListId,
+                label: format!("Mailing list ({list_id})"),
+                query: format!("list:{list_id}"),
+            });
+        }
+    }
+
+    let cleaned_subject = clean_subject_for_filter(thread.subject());
+    if !cleaned_subject.is_empty() && cleaned_subject != "(no subject)" {
+        let escaped = cleaned_subject.replace('"', "\\\"");
+        presets.push(FilterPreset {
+            kind: FilterPresetKind::Subject,
+            label: format!("Subject (\"{cleaned_subject}\")"),
+            query: format!("subject:\"{escaped}\""),
+        });
+    }
+
+    presets
+}
+
+fn extract_list_id_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if lt < gt {
+            let inner = trimmed[lt + 1..gt].trim();
+            if !inner.is_empty() {
+                return Some(inner.to_string());
+            }
+        }
+    }
+    if !trimmed.is_empty() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn clean_subject_for_filter(subject: &str) -> String {
+    let mut s = subject.trim();
+    loop {
+        let mut stripped = false;
+        for prefix in ["Re:", "RE:", "Fwd:", "FWD:", "Fw:", "FW:"] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    s.to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadFormat {
     Full,
@@ -288,6 +485,10 @@ impl Message {
 
     pub fn references_header(&self) -> Option<&str> {
         self.header("References")
+    }
+
+    pub fn list_id_header(&self) -> Option<&str> {
+        self.header("List-Id").or_else(|| self.header("List-ID"))
     }
 
     pub fn internal_date_ms(&self) -> Option<i64> {
@@ -993,6 +1194,43 @@ impl GmailClient {
         self.modify_thread_labels(thread_id, &["UNREAD"], &[]).await
     }
 
+    /// Move a thread into `target_category_label` (e.g. `CATEGORY_PERSONAL`) in Inbox,
+    /// removing all other `CATEGORY_*` labels.
+    pub async fn move_thread_to_category(
+        &self,
+        thread_id: &str,
+        target_category_label: &str,
+    ) -> Result<()> {
+        let (add, remove) = category_move_label_ops(target_category_label);
+        self.modify_thread_labels(thread_id, &add, &remove).await?;
+        Ok(())
+    }
+
+    /// Create a persistent Gmail filter via `POST /gmail/v1/users/me/settings/filters`.
+    pub async fn create_filter(&self, req: &CreateFilterRequest) -> Result<GmailFilterResponse> {
+        let url = Url::parse(&format!("{}/settings/filters", self.base_url))?;
+        let payload = serde_json::to_value(req).context("failed to serialize filter request")?;
+        self.send_json(Method::POST, url, Some(payload)).await
+    }
+
+    /// Count matching inbox threads for a filter query and return `(count, thread_ids)`.
+    pub async fn count_matching_inbox_threads(
+        &self,
+        query: &str,
+        max_results: u32,
+    ) -> Result<(usize, Vec<String>)> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        let scoped_query = format!("in:inbox ({trimmed})");
+        let resp = self
+            .list_threads_with_labels(Some(&scoped_query), &[], max_results, None)
+            .await?;
+        let ids: Vec<String> = resp.threads.into_iter().map(|t| t.id).collect();
+        Ok((ids.len(), ids))
+    }
+
     pub async fn trash_thread(&self, thread_id: &str) -> Result<Thread> {
         let url = Url::parse(&format!("{}/threads/{thread_id}/trash", self.base_url))?;
         self.send_json(Method::POST, url, None).await
@@ -1266,5 +1504,96 @@ mod tests {
             }],
         };
         assert!(!meta_thread.has_full_bodies());
+    }
+
+    #[test]
+    fn category_move_label_ops_adds_inbox_and_target_and_removes_others() {
+        let (add, remove) = category_move_label_ops("CATEGORY_UPDATES");
+        assert_eq!(add, vec!["INBOX", "CATEGORY_UPDATES"]);
+        assert_eq!(
+            remove,
+            vec![
+                "CATEGORY_PERSONAL",
+                "CATEGORY_FORUMS",
+                "CATEGORY_SOCIAL",
+                "CATEGORY_PROMOTIONS",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_filter_presets_handles_with_and_without_list_id() {
+        let thread_with_list = Thread {
+            id: "t1".to_string(),
+            history_id: None,
+            messages: vec![Message {
+                id: "m1".to_string(),
+                thread_id: "t1".to_string(),
+                label_ids: Vec::new(),
+                snippet: String::new(),
+                history_id: None,
+                internal_date: None,
+                payload: Some(MessagePart {
+                    part_id: None,
+                    mime_type: None,
+                    filename: None,
+                    headers: vec![
+                        Header {
+                            name: "From".to_string(),
+                            value: "Alerts <alerts@updates.example.com>".to_string(),
+                        },
+                        Header {
+                            name: "List-Id".to_string(),
+                            value: "Engineering List <eng.lists.example.com>".to_string(),
+                        },
+                        Header {
+                            name: "Subject".to_string(),
+                            value: "Re: Fwd: Weekly Build".to_string(),
+                        },
+                    ],
+                    body: None,
+                    parts: Vec::new(),
+                }),
+                size_estimate: None,
+            }],
+        };
+
+        let presets = build_filter_presets(&thread_with_list);
+        assert_eq!(presets.len(), 4);
+        assert_eq!(presets[0].kind, FilterPresetKind::Sender);
+        assert_eq!(presets[0].query, "from:alerts@updates.example.com");
+        assert_eq!(presets[1].kind, FilterPresetKind::ListId);
+        assert_eq!(presets[1].query, "list:eng.lists.example.com");
+        assert_eq!(presets[2].kind, FilterPresetKind::Domain);
+        assert_eq!(presets[2].query, "from:@updates.example.com");
+        assert_eq!(presets[3].kind, FilterPresetKind::Subject);
+        assert_eq!(presets[3].query, "subject:\"Weekly Build\"");
+
+        // Without List-Id -> 3 presets
+        let mut thread_no_list = thread_with_list;
+        thread_no_list.messages[0]
+            .payload
+            .as_mut()
+            .unwrap()
+            .headers
+            .retain(|h| !h.name.eq_ignore_ascii_case("List-Id"));
+        let presets_no_list = build_filter_presets(&thread_no_list);
+        assert_eq!(presets_no_list.len(), 3);
+        assert!(presets_no_list
+            .iter()
+            .all(|p| p.kind != FilterPresetKind::ListId));
+    }
+
+    #[test]
+    fn create_filter_request_serializes_gmail_camel_case_json() {
+        let req = build_category_filter_request("from:news@example.com", "CATEGORY_PROMOTIONS");
+        let v = serde_json::to_value(&req).expect("serialize");
+        assert_eq!(v["criteria"]["query"], "from:news@example.com");
+        assert!(v["criteria"].get("from").is_none());
+        assert_eq!(v["action"]["addLabelIds"], json!(["CATEGORY_PROMOTIONS"]));
+        assert!(v["action"]["removeLabelIds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("CATEGORY_PERSONAL")));
     }
 }

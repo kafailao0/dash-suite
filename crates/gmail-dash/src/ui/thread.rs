@@ -242,6 +242,8 @@ pub fn thread_footer_hints(
         KeyHint::enabled("o/E", "Fold"),
         KeyHint::enabled("Z", "Quotes"),
         KeyHint::enabled("A", "Archive"),
+        KeyHint::enabled("c", "Category"),
+        KeyHint::enabled("C", "Labels"),
         KeyHint::new("U", "Undo", can_undo),
         KeyHint::enabled("[/]", "Width"),
         KeyHint::enabled("O", "Links"),

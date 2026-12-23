@@ -34,6 +34,10 @@ struct Cli {
     #[arg(long)]
     contacts: bool,
 
+    /// Opt-in to Gmail settings.basic scope (for creating persistent Gmail filters)
+    #[arg(long)]
+    filters: bool,
+
     /// Override OAuth loopback listener port (default from config: 8765)
     #[arg(long)]
     port: Option<u16>,
@@ -92,6 +96,9 @@ async fn real_main() -> Result<i32> {
     }
     if cli.contacts {
         config.enable_contacts = true;
+    }
+    if cli.filters {
+        config.enable_filters = true;
     }
     if let Some(port) = cli.port {
         config.oauth_port = port;

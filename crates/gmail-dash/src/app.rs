@@ -31,15 +31,15 @@ use tokio::sync::mpsc;
 
 use crate::auth::{
     save_client_credentials_from_json, save_client_credentials_from_pair, start_login_session,
-    ClientCredentials, TokenManager,
+    ClientCredentials, TokenManager, SCOPE_GMAIL_SETTINGS_BASIC,
 };
 use crate::cache::CacheStore;
 use crate::calendar::{CalendarClient, RsvpStatus};
 use crate::config::{AppPaths, Config};
 use crate::drive::{DriveActionResult, DriveClient};
 use crate::gmail::{
-    sort_thread_ids_by_date, Draft, GmailClient, HistorySyncResult, Label, Message, Profile,
-    Thread, ThreadFormat,
+    build_category_filter_request, build_filter_presets, sort_thread_ids_by_date, Draft,
+    GmailClient, HistorySyncResult, Label, Message, Profile, Thread, ThreadFormat,
 };
 use crate::mime::build_gmail_raw;
 use crate::parse::thread_matches_body_query;
@@ -55,8 +55,9 @@ use crate::ui::thread::{
     ThreadViewState,
 };
 use crate::ui::{
-    build_help_sections, format_participants, DocsReplyAction, DocsReplyModal, ImagePreviewOverlay,
-    LabelPickerAction, LabelPickerModal, SearchModal, SearchModalAction,
+    build_help_sections, format_participants, CreateFilterAction, CreateFilterModal,
+    DocsReplyAction, DocsReplyModal, ImagePreviewOverlay, LabelPickerAction, LabelPickerModal,
+    MoveCategoryAction, MoveCategoryModal, SearchModal, SearchModalAction,
 };
 
 /// Nerd Font `nf-md-email` (`󰇮`) icon for kitty-mux pinned tab pills.
@@ -154,6 +155,12 @@ pub enum AppEvent {
     },
     LoginCompleted,
     LoginFailed(String),
+    FilterScopeChecked(bool),
+    FilterMatchCount {
+        query: String,
+        count: usize,
+        thread_ids: Vec<String>,
+    },
     SyncTaskDone,
 }
 
@@ -180,6 +187,8 @@ pub struct App {
     pub discard_modal: DiscardModal,
     pub link_picker: LinkPickerModal,
     pub label_picker: LabelPickerModal,
+    pub move_category: MoveCategoryModal,
+    pub create_filter: CreateFilterModal,
     pub search_modal: SearchModal,
     pub docs_reply: DocsReplyModal,
     pub image_preview: ImagePreviewOverlay,
@@ -203,6 +212,7 @@ pub struct App {
     pub last_sync_at: Option<Instant>,
     pub category_dwell_started: Option<(String, Instant)>,
     pub category_dwell_recorded: bool,
+    pub has_filter_scope: bool,
     pub last_badge_unread: Option<usize>,
     pub last_cursor_mode: Option<ViMode>,
     pub exit_requested: Option<AppExit>,
@@ -274,6 +284,8 @@ impl App {
             discard_modal: DiscardModal::default(),
             link_picker: LinkPickerModal::default(),
             label_picker: LabelPickerModal::default(),
+            move_category: MoveCategoryModal::default(),
+            create_filter: CreateFilterModal::default(),
             search_modal: SearchModal::default(),
             docs_reply: DocsReplyModal::default(),
             image_preview: ImagePreviewOverlay::default(),
@@ -295,6 +307,7 @@ impl App {
             last_sync_at: None,
             category_dwell_started: None,
             category_dwell_recorded: false,
+            has_filter_scope: false,
             last_badge_unread: None,
             last_cursor_mode: None,
             exit_requested: None,
@@ -337,6 +350,7 @@ impl App {
             self.config.enable_calendar,
             self.config.enable_drive,
             self.config.enable_contacts,
+            self.config.enable_filters,
         );
         if has_valid {
             self.spawn_login_session();
@@ -435,6 +449,12 @@ impl App {
             }
             if self.login_modal.open {
                 self.login_modal.tick();
+            }
+            if self.create_filter.open {
+                self.create_filter.tick();
+                if let Some(q) = self.create_filter.take_due_count_query() {
+                    self.spawn_count_filter_matches(q);
+                }
             }
             self.footer.prune_expired_toast();
 
@@ -719,6 +739,15 @@ impl App {
         }
         if self.label_picker.open {
             self.label_picker.render(area, buf);
+        }
+        if self.move_category.open {
+            self.move_category.render(area, buf);
+        }
+        if self.create_filter.open {
+            if let Some(c) = self.create_filter.render(area, buf) {
+                cursor_pos = Some(c);
+                active_vi_mode = Some(self.create_filter.query_input.mode());
+            }
         }
         if self.link_picker.open {
             self.link_picker.render(area, buf);
@@ -1047,6 +1076,58 @@ impl App {
             }
             return;
         }
+        if self.move_category.open {
+            match self.move_category.handle_key(key) {
+                MoveCategoryAction::MoveOnly {
+                    thread_ids,
+                    target_name,
+                    target_label,
+                } => {
+                    self.spawn_move_category(thread_ids, target_name, target_label);
+                }
+                MoveCategoryAction::ProceedToFilter {
+                    thread_ids,
+                    target_name,
+                    target_label,
+                } => {
+                    let presets = thread_ids
+                        .first()
+                        .and_then(|id| self.cache.data.threads.get(id))
+                        .map(build_filter_presets)
+                        .unwrap_or_default();
+                    self.create_filter.open_for(
+                        thread_ids,
+                        target_name,
+                        target_label,
+                        presets,
+                        self.has_filter_scope,
+                    );
+                }
+                MoveCategoryAction::Close | MoveCategoryAction::None => {}
+            }
+            return;
+        }
+        if self.create_filter.open {
+            if let CreateFilterAction::Submit {
+                thread_ids,
+                target_name,
+                target_label,
+                query,
+                apply_existing,
+                matching_thread_ids,
+            } = self.create_filter.handle_key(key)
+            {
+                self.spawn_create_filter_and_move(
+                    thread_ids,
+                    target_name,
+                    target_label,
+                    query,
+                    apply_existing,
+                    matching_thread_ids,
+                );
+            }
+            return;
+        }
         if self.search_modal.open {
             if let SearchModalAction::Submit(query) =
                 self.search_modal
@@ -1356,6 +1437,12 @@ impl App {
                             .is_some_and(Thread::is_unread)
                     });
                     self.apply_mark_read(targets, any_unread);
+                }
+            }
+            KeyCode::Char('c') => {
+                let targets = self.target_inbox_thread_ids(&items);
+                if !targets.is_empty() {
+                    self.move_category.open_for_threads(targets);
                 }
             }
             KeyCode::Char('C') => {
@@ -1692,6 +1779,11 @@ impl App {
             KeyCode::Char('*') => {
                 if let Some(ref t) = thread {
                     self.apply_star(vec![t.id.clone()], !t.is_starred());
+                }
+            }
+            KeyCode::Char('c') => {
+                if let Some(ref t) = thread {
+                    self.move_category.open_for_threads(vec![t.id.clone()]);
                 }
             }
             KeyCode::Char('C') => {
@@ -2164,6 +2256,11 @@ impl App {
         let tx = self.event_tx.clone();
         self.pending_syncs += 1;
         tokio::spawn(async move {
+            let has_scope = gmail
+                .token_manager()
+                .has_scope(SCOPE_GMAIL_SETTINGS_BASIC)
+                .await;
+            let _ = tx.send(AppEvent::FilterScopeChecked(has_scope));
             if let Ok(profile) = gmail.get_profile().await {
                 let _ = tx.send(AppEvent::ProfileLoaded(profile));
             }
@@ -2474,6 +2571,145 @@ impl App {
                 Err(err) => {
                     let _ = tx.send(AppEvent::ActionFailed(format!(
                         "Failed to load thread: {err}"
+                    )));
+                }
+            }
+            let _ = tx.send(AppEvent::SyncTaskDone);
+        });
+    }
+
+    fn spawn_move_category(
+        &mut self,
+        thread_ids: Vec<String>,
+        target_name: String,
+        target_label: String,
+    ) {
+        self.inbox.selected_threads.clear();
+        let Some(gmail) = self.gmail.clone() else {
+            self.footer.toast = Some(Toast::warning("Offline — cannot move category"));
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.pending_syncs += 1;
+        tokio::spawn(async move {
+            let mut updated = Vec::new();
+            let mut failed = None;
+            for id in &thread_ids {
+                match gmail.move_thread_to_category(id, &target_label).await {
+                    Ok(()) => {
+                        if let Ok(t) = gmail.get_thread(id, ThreadFormat::Full).await {
+                            updated.push(t);
+                        }
+                    }
+                    Err(e) => failed = Some(e.to_string()),
+                }
+            }
+            if let Some(err) = failed {
+                let _ = tx.send(AppEvent::ActionFailed(format!(
+                    "Move category failed: {err}"
+                )));
+            } else {
+                let _ = tx.send(AppEvent::ActionSucceeded {
+                    toast: format!("Moved {} thread(s) to {target_name}", thread_ids.len()),
+                    updated_threads: updated,
+                    removed_ids: Vec::new(),
+                });
+            }
+            let _ = tx.send(AppEvent::SyncTaskDone);
+        });
+    }
+
+    fn spawn_count_filter_matches(&mut self, query: String) {
+        let Some(gmail) = self.gmail.clone() else {
+            self.create_filter.counting = false;
+            return;
+        };
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            if let Ok((count, thread_ids)) = gmail.count_matching_inbox_threads(&query, 100).await {
+                let _ = tx.send(AppEvent::FilterMatchCount {
+                    query,
+                    count,
+                    thread_ids,
+                });
+            }
+        });
+    }
+
+    fn spawn_create_filter_and_move(
+        &mut self,
+        thread_ids: Vec<String>,
+        target_name: String,
+        target_label: String,
+        query: String,
+        apply_existing: bool,
+        matching_thread_ids: Vec<String>,
+    ) {
+        self.inbox.selected_threads.clear();
+        let Some(gmail) = self.gmail.clone() else {
+            self.footer.toast = Some(Toast::warning("Offline — cannot create filter"));
+            return;
+        };
+        let has_scope = self.has_filter_scope;
+        let tx = self.event_tx.clone();
+        self.pending_syncs += 1;
+        tokio::spawn(async move {
+            let mut all_ids = thread_ids;
+            if apply_existing {
+                for id in matching_thread_ids {
+                    if !all_ids.contains(&id) {
+                        all_ids.push(id);
+                    }
+                }
+            }
+
+            let filter_created = if has_scope {
+                let req = build_category_filter_request(&query, &target_label);
+                match gmail.create_filter(&req).await {
+                    Ok(_) => Ok(true),
+                    Err(err) => Err(err.to_string()),
+                }
+            } else {
+                Ok(false)
+            };
+
+            let mut updated = Vec::new();
+            for id in &all_ids {
+                if gmail
+                    .move_thread_to_category(id, &target_label)
+                    .await
+                    .is_ok()
+                {
+                    if let Ok(t) = gmail.get_thread(id, ThreadFormat::Full).await {
+                        updated.push(t);
+                    }
+                }
+            }
+
+            match filter_created {
+                Ok(true) => {
+                    let _ = tx.send(AppEvent::ActionSucceeded {
+                        toast: format!(
+                            "Created filter → {target_name} & moved {} thread(s)",
+                            all_ids.len()
+                        ),
+                        updated_threads: updated,
+                        removed_ids: Vec::new(),
+                    });
+                }
+                Ok(false) => {
+                    let _ = tx.send(AppEvent::ActionSucceeded {
+                        toast: format!(
+                            "Moved {} thread(s) to {target_name} (press L + Alt-4 Filters to save persistent filter)",
+                            all_ids.len()
+                        ),
+                        updated_threads: updated,
+                        removed_ids: Vec::new(),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::ActionFailed(format!(
+                        "Moved threads, but filter creation failed: {err}"
                     )));
                 }
             }
@@ -2978,6 +3214,22 @@ impl App {
                     self.footer.toast = Some(Toast::error(format!("Login failed: {err}")));
                 }
             }
+            AppEvent::FilterScopeChecked(has_scope) => {
+                self.has_filter_scope = has_scope;
+                self.create_filter.has_filter_scope = has_scope;
+            }
+            AppEvent::FilterMatchCount {
+                query,
+                count,
+                thread_ids,
+            } => {
+                if self.create_filter.open && self.create_filter.query_input.text().trim() == query
+                {
+                    self.create_filter.counting = false;
+                    self.create_filter.match_count = Some(count);
+                    self.create_filter.matching_thread_ids = thread_ids;
+                }
+            }
             AppEvent::SyncTaskDone => {
                 self.pending_syncs = self.pending_syncs.saturating_sub(1);
             }
@@ -2988,6 +3240,12 @@ impl App {
         if self.login_modal.open {
             let action = self.login_modal.handle_paste(text);
             self.handle_login_modal_action(action);
+            return;
+        }
+        if self.create_filter.open {
+            self.create_filter.query_input.insert_str(text);
+            self.create_filter.dirty_since = Some(Instant::now());
+            self.create_filter.match_count = None;
             return;
         }
         if self.search_modal.open {
@@ -3069,10 +3327,12 @@ impl App {
                 calendar,
                 drive,
                 contacts,
+                filters,
             } => {
                 self.config.enable_calendar = calendar;
                 self.config.enable_drive = drive;
                 self.config.enable_contacts = contacts;
+                self.config.enable_filters = filters;
                 let _ = self.config.save(&self.config_path);
             }
             LoginModalAction::BackToCredentials => {

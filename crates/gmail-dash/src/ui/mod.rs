@@ -6,20 +6,22 @@ pub mod login;
 pub mod thread;
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use dash_ui::footer::SPINNER_FRAMES;
 use dash_ui::modals::{centered_fixed_rect, centered_rect, HelpEntry, HelpSection};
 use dash_ui::theme;
 use dash_ui::vi_input::{ViAction, ViInput, ViMode};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::gmail::{Label, Thread};
+use crate::gmail::{FilterPreset, Label, Thread, GMAIL_CATEGORY_LABELS};
 use crate::people::{parse_email_addresses, Contact, ContactDirectory};
 
 /// Date grouping bucket for Inbox list dividers.
@@ -956,6 +958,7 @@ pub fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("n", "Compose new email"),
                 HelpEntry::new("r", "Quick reply to selected thread"),
                 HelpEntry::new("A", "Archive thread(s)"),
+                HelpEntry::new("c", "Move Category (+ optional Create Filter)"),
                 HelpEntry::new("C", "Full label picker"),
                 HelpEntry::new("#", "Move thread(s) to Trash"),
                 HelpEntry::new("*", "Star / unstar thread(s)"),
@@ -992,7 +995,10 @@ pub fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("Y / M / N", "Calendar invite RSVP (Yes / Maybe / No)"),
                 HelpEntry::new("r / D (Docs)", "Reply to / Resolve Google Docs comment"),
                 HelpEntry::new("i", "Download & preview attachment / image"),
-                HelpEntry::new("A / C / * / #", "Archive / Labels / Star / Trash"),
+                HelpEntry::new(
+                    "A / c / C / * / #",
+                    "Archive / Move Category / Labels / Star / Trash",
+                ),
                 HelpEntry::new("U", "Undo last Archive / Trash / Read action"),
                 HelpEntry::new("m", "Mark unread & return to Inbox"),
                 HelpEntry::new("O / y / R", "Link picker / Copy message ID / Refresh"),
@@ -1014,4 +1020,593 @@ pub fn build_help_sections() -> Vec<HelpSection> {
             ],
         ),
     ]
+}
+
+// ---------------------------------------------------------------------------
+// Move Category Modal (`c`) & Create Filter Modal
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveCategoryAction {
+    None,
+    Close,
+    MoveOnly {
+        thread_ids: Vec<String>,
+        target_name: String,
+        target_label: String,
+    },
+    ProceedToFilter {
+        thread_ids: Vec<String>,
+        target_name: String,
+        target_label: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MoveCategoryModal {
+    pub open: bool,
+    pub thread_ids: Vec<String>,
+    pub selected: usize,
+    pub create_filter: bool,
+}
+
+impl MoveCategoryModal {
+    pub fn open_for_threads(&mut self, thread_ids: Vec<String>) {
+        self.thread_ids = thread_ids;
+        self.selected = 0;
+        self.create_filter = false;
+        self.open = true;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> MoveCategoryAction {
+        if !self.open {
+            return MoveCategoryAction::None;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.open = false;
+                MoveCategoryAction::Close
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.selected + 1 < GMAIL_CATEGORY_LABELS.len() {
+                    self.selected += 1;
+                }
+                MoveCategoryAction::None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected = self.selected.saturating_sub(1);
+                MoveCategoryAction::None
+            }
+            KeyCode::Char(c @ '1'..='5') => {
+                let idx = (c as usize) - ('1' as usize);
+                if idx < GMAIL_CATEGORY_LABELS.len() {
+                    self.selected = idx;
+                }
+                MoveCategoryAction::None
+            }
+            KeyCode::Char('f') | KeyCode::Char(' ') => {
+                self.create_filter = !self.create_filter;
+                MoveCategoryAction::None
+            }
+            KeyCode::Enter => {
+                let (name, label) = GMAIL_CATEGORY_LABELS[self.selected];
+                let thread_ids = self.thread_ids.clone();
+                let create_filter = self.create_filter;
+                self.open = false;
+                if create_filter {
+                    MoveCategoryAction::ProceedToFilter {
+                        thread_ids,
+                        target_name: name.to_string(),
+                        target_label: label.to_string(),
+                    }
+                } else {
+                    MoveCategoryAction::MoveOnly {
+                        thread_ids,
+                        target_name: name.to_string(),
+                        target_label: label.to_string(),
+                    }
+                }
+            }
+            _ => MoveCategoryAction::None,
+        }
+    }
+
+    pub fn render(&self, area: Rect, buf: &mut Buffer) {
+        if !self.open || area.width < 36 || area.height < 12 {
+            return;
+        }
+        let popup = centered_fixed_rect(58, 12, area);
+        Clear.render(popup, buf);
+
+        for y in popup.y..popup.y + popup.height {
+            for x in popup.x..popup.x + popup.width {
+                buf[(x, y)]
+                    .set_symbol(" ")
+                    .set_style(theme::modal_bg_style());
+            }
+        }
+
+        let block = Block::default()
+            .title(" Move to Category (1-5 / j,k · f filter · Enter apply · Esc cancel) ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::focused_border_style())
+            .style(theme::modal_bg_style());
+        let inner = block.inner(popup);
+        block.render(popup, buf);
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (i, (name, _)) in GMAIL_CATEGORY_LABELS.iter().enumerate() {
+            let is_sel = i == self.selected;
+            let row_style = if is_sel {
+                theme::cursor_row_style().add_modifier(Modifier::BOLD)
+            } else {
+                theme::modal_bg_style()
+            };
+            lines.push(
+                Line::from(vec![
+                    Span::styled(
+                        if is_sel { " ▸ " } else { "   " },
+                        Style::default().fg(theme::MOCHA_MAUVE),
+                    ),
+                    Span::styled(format!("[{}] ", i + 1), theme::key_hint_style()),
+                    Span::styled((*name).to_string(), row_style),
+                ])
+                .style(row_style),
+            );
+        }
+        lines.push(Line::default());
+        let mark = if self.create_filter { "[x]" } else { "[ ]" };
+        let mark_style = if self.create_filter {
+            theme::success_style().add_modifier(Modifier::BOLD)
+        } else {
+            theme::muted_style()
+        };
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(mark, mark_style),
+            Span::styled(
+                " Also create a persistent Gmail filter for future messages (f/Space)",
+                theme::text_style().bg(Color::Reset),
+            ),
+        ]));
+
+        Paragraph::new(lines)
+            .style(theme::modal_bg_style())
+            .render(inner, buf);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateFilterAction {
+    None,
+    Close,
+    Submit {
+        thread_ids: Vec<String>,
+        target_name: String,
+        target_label: String,
+        query: String,
+        apply_existing: bool,
+        matching_thread_ids: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateFilterModal {
+    pub open: bool,
+    pub thread_ids: Vec<String>,
+    pub target_name: String,
+    pub target_label: String,
+    pub presets: Vec<FilterPreset>,
+    pub selected_preset: usize,
+    pub query_input: ViInput,
+    pub apply_existing: bool,
+    pub has_filter_scope: bool,
+    pub counting: bool,
+    pub match_count: Option<usize>,
+    pub matching_thread_ids: Vec<String>,
+    pub dirty_since: Option<Instant>,
+    pub last_counted_query: String,
+    pub spinner_tick: usize,
+}
+
+impl Default for CreateFilterModal {
+    fn default() -> Self {
+        Self {
+            open: false,
+            thread_ids: Vec::new(),
+            target_name: String::new(),
+            target_label: String::new(),
+            presets: Vec::new(),
+            selected_preset: 0,
+            query_input: ViInput::single_line().with_placeholder("from:sender@example.com"),
+            apply_existing: true,
+            has_filter_scope: false,
+            counting: false,
+            match_count: None,
+            matching_thread_ids: Vec::new(),
+            dirty_since: None,
+            last_counted_query: String::new(),
+            spinner_tick: 0,
+        }
+    }
+}
+
+impl CreateFilterModal {
+    pub const DEBOUNCE: Duration = Duration::from_millis(350);
+
+    pub fn open_for(
+        &mut self,
+        thread_ids: Vec<String>,
+        target_name: String,
+        target_label: String,
+        presets: Vec<FilterPreset>,
+        has_filter_scope: bool,
+    ) {
+        let initial_query = presets.first().map(|p| p.query.clone()).unwrap_or_default();
+        self.thread_ids = thread_ids;
+        self.target_name = target_name;
+        self.target_label = target_label;
+        self.presets = presets;
+        self.selected_preset = 0;
+        self.query_input.set_text(&initial_query);
+        self.query_input.set_mode(ViMode::Insert);
+        self.apply_existing = true;
+        self.has_filter_scope = has_filter_scope;
+        self.counting = false;
+        self.match_count = None;
+        self.matching_thread_ids.clear();
+        self.last_counted_query.clear();
+        // Trigger immediate count on next tick
+        self.dirty_since = Some(Instant::now() - Self::DEBOUNCE);
+        self.spinner_tick = 0;
+        self.open = true;
+    }
+
+    pub fn tick(&mut self) {
+        self.spinner_tick = self.spinner_tick.wrapping_add(1);
+    }
+
+    pub fn take_due_count_query(&mut self) -> Option<String> {
+        let since = self.dirty_since?;
+        if since.elapsed() < Self::DEBOUNCE {
+            return None;
+        }
+        self.dirty_since = None;
+        let q = self.query_input.text().trim().to_string();
+        if q.is_empty() || q == self.last_counted_query {
+            return None;
+        }
+        self.last_counted_query = q.clone();
+        self.counting = true;
+        Some(q)
+    }
+
+    fn select_preset(&mut self, idx: usize) {
+        if let Some(p) = self.presets.get(idx) {
+            self.selected_preset = idx;
+            self.query_input.set_text(&p.query);
+            self.query_input.set_mode(ViMode::Insert);
+            self.dirty_since = Some(Instant::now());
+            self.match_count = None;
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> CreateFilterAction {
+        if !self.open {
+            return CreateFilterAction::None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('s') => return self.submit(),
+                KeyCode::Char('a') => {
+                    self.apply_existing = !self.apply_existing;
+                    return CreateFilterAction::None;
+                }
+                KeyCode::Char('q') => {
+                    self.open = false;
+                    return CreateFilterAction::Close;
+                }
+                _ => {}
+            }
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            if let KeyCode::Char(c @ '1'..='4') = key.code {
+                let idx = (c as usize) - ('1' as usize);
+                self.select_preset(idx);
+                return CreateFilterAction::None;
+            }
+        }
+        match key.code {
+            KeyCode::Up if !self.presets.is_empty() => {
+                let prev = self.selected_preset.saturating_sub(1);
+                self.select_preset(prev);
+                return CreateFilterAction::None;
+            }
+            KeyCode::Down if !self.presets.is_empty() => {
+                let next = (self.selected_preset + 1).min(self.presets.len() - 1);
+                self.select_preset(next);
+                return CreateFilterAction::None;
+            }
+            KeyCode::Char(' ') if self.query_input.mode() == ViMode::Normal => {
+                self.apply_existing = !self.apply_existing;
+                return CreateFilterAction::None;
+            }
+            _ => {}
+        }
+
+        let before = self.query_input.text();
+        let act = self.query_input.handle_key(key);
+        let after = self.query_input.text();
+        if before != after {
+            self.dirty_since = Some(Instant::now());
+            self.match_count = None;
+        }
+        match act {
+            ViAction::Submit => self.submit(),
+            ViAction::Escape => {
+                self.open = false;
+                CreateFilterAction::Close
+            }
+            ViAction::Handled | ViAction::Ignored => CreateFilterAction::None,
+        }
+    }
+
+    fn submit(&mut self) -> CreateFilterAction {
+        let q = self.query_input.text().trim().to_string();
+        if q.is_empty() {
+            return CreateFilterAction::None;
+        }
+        self.open = false;
+        CreateFilterAction::Submit {
+            thread_ids: self.thread_ids.clone(),
+            target_name: self.target_name.clone(),
+            target_label: self.target_label.clone(),
+            query: q,
+            apply_existing: self.apply_existing,
+            matching_thread_ids: self.matching_thread_ids.clone(),
+        }
+    }
+
+    pub fn render(&mut self, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
+        if !self.open || area.width < 42 || area.height < 14 {
+            return None;
+        }
+        let popup_w = area.width.min(76);
+        let popup_h = area.height.min(18);
+        let popup = centered_fixed_rect(popup_w, popup_h, area);
+        Clear.render(popup, buf);
+
+        for y in popup.y..popup.y + popup.height {
+            for x in popup.x..popup.x + popup.width {
+                buf[(x, y)]
+                    .set_symbol(" ")
+                    .set_style(theme::modal_bg_style());
+            }
+        }
+
+        let title = format!(" Create Gmail Filter → {} ", self.target_name);
+        let block = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::focused_border_style())
+            .style(theme::modal_bg_style());
+        let inner = block.inner(popup);
+        block.render(popup, buf);
+
+        let x = inner.x + 1;
+        let w = inner.width.saturating_sub(2);
+        let mut y = inner.y;
+        let max_y = inner.y + inner.height;
+
+        // Presets list
+        if y < max_y {
+            buf.set_line(
+                x,
+                y,
+                &Line::from(Span::styled(
+                    "Presets (↑/↓ or Alt-1..4):",
+                    theme::muted_style().bg(Color::Reset),
+                )),
+                w,
+            );
+            y += 1;
+        }
+        for (i, preset) in self.presets.iter().take(4).enumerate() {
+            if y >= max_y {
+                break;
+            }
+            let is_sel = i == self.selected_preset;
+            let row_style = if is_sel {
+                theme::cursor_row_style().add_modifier(Modifier::BOLD)
+            } else {
+                theme::modal_bg_style()
+            };
+            let line = Line::from(vec![
+                Span::styled(
+                    if is_sel { "▸ " } else { "  " },
+                    Style::default().fg(theme::MOCHA_MAUVE),
+                ),
+                Span::styled(format!("[{}] ", i + 1), theme::key_hint_style()),
+                Span::styled(
+                    truncate_width(&preset.label, usize::from(w).saturating_sub(8)),
+                    row_style,
+                ),
+            ])
+            .style(row_style);
+            buf.set_line(x, y, &line, w);
+            y += 1;
+        }
+
+        y = y.saturating_add(1);
+        let mut cursor_pos = None;
+        if y < max_y {
+            let prompt = "Query: ";
+            let pw = prompt.len() as u16;
+            buf.set_line(
+                x,
+                y,
+                &Line::from(Span::styled(
+                    prompt,
+                    theme::accent_style()
+                        .bg(Color::Reset)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                pw,
+            );
+            let field_area = Rect::new(x + pw, y, w.saturating_sub(pw), 1);
+            cursor_pos = self.query_input.render(field_area, buf, true);
+            y += 2;
+        }
+
+        // Live match count status
+        if y < max_y {
+            let status_line = if self.counting {
+                let frame = SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()];
+                Line::from(Span::styled(
+                    format!("{frame} Counting matching Inbox threads..."),
+                    theme::info_style().bg(Color::Reset),
+                ))
+            } else if let Some(n) = self.match_count {
+                Line::from(Span::styled(
+                    format!("Matches {n} thread(s) in Inbox"),
+                    theme::success_style().bg(Color::Reset),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    "Type or pick a preset to preview matching Inbox count",
+                    theme::muted_style().bg(Color::Reset),
+                ))
+            };
+            buf.set_line(x, y, &status_line, w);
+            y += 1;
+        }
+
+        // Apply to existing checkbox
+        if y < max_y {
+            let mark = if self.apply_existing { "[x]" } else { "[ ]" };
+            let mstyle = if self.apply_existing {
+                theme::success_style()
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                theme::muted_style().bg(Color::Reset)
+            };
+            let cb_line = Line::from(vec![
+                Span::styled(mark, mstyle),
+                Span::styled(
+                    " Also apply to existing matching inbox threads (Ctrl-a)",
+                    theme::text_style().bg(Color::Reset),
+                ),
+            ]);
+            buf.set_line(x, y, &cb_line, w);
+            y += 2;
+        }
+
+        // Scope warning if gmail.settings.basic is not granted
+        if !self.has_filter_scope && y < max_y {
+            let warn = "⚠ gmail.settings.basic scope not granted — category move will still apply; press L and enable Alt-4 Filters to save persistent filters";
+            let warn_area = Rect::new(x, y, w, max_y.saturating_sub(y + 1).max(1));
+            Paragraph::new(warn)
+                .style(theme::warning_style().bg(Color::Reset))
+                .wrap(Wrap { trim: false })
+                .render(warn_area, buf);
+        }
+
+        // Bottom hints
+        if inner.height >= 2 {
+            let hy = inner.y + inner.height - 1;
+            let hints = Line::from(vec![
+                Span::styled("Enter", theme::key_hint_style()),
+                Span::styled(" Apply  ", theme::key_label_style()),
+                Span::styled("↑/↓", theme::key_hint_style()),
+                Span::styled(" Preset  ", theme::key_label_style()),
+                Span::styled("Ctrl-a", theme::key_hint_style()),
+                Span::styled(" Existing  ", theme::key_label_style()),
+                Span::styled("Esc", theme::key_hint_style()),
+                Span::styled(" Cancel", theme::key_label_style()),
+            ]);
+            buf.set_line(x, hy, &hints, w);
+        }
+
+        cursor_pos
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gmail::FilterPresetKind;
+
+    fn buf_text(buf: &Buffer) -> String {
+        let mut s = String::new();
+        for y in buf.area.y..buf.area.y + buf.area.height {
+            for x in buf.area.x..buf.area.x + buf.area.width {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    #[test]
+    fn move_category_modal_renders_transparent_and_toggles_filter() {
+        let mut modal = MoveCategoryModal::default();
+        modal.open_for_threads(vec!["t1".to_string()]);
+        modal.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        modal.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert!(modal.create_filter);
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 20));
+        modal.render(buf.area, &mut buf);
+        assert_eq!(buf[(40, 10)].bg, Color::Reset);
+        assert!(buf_text(&buf).contains("Updates"));
+
+        let act = modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            act,
+            MoveCategoryAction::ProceedToFilter {
+                thread_ids: vec!["t1".to_string()],
+                target_name: "Updates".to_string(),
+                target_label: "CATEGORY_UPDATES".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn create_filter_modal_renders_transparent_switches_presets_and_warns_missing_scope() {
+        let presets = vec![
+            FilterPreset {
+                kind: FilterPresetKind::Sender,
+                label: "Sender: alice@example.com".to_string(),
+                query: "from:alice@example.com".to_string(),
+            },
+            FilterPreset {
+                kind: FilterPresetKind::Domain,
+                label: "Domain: @example.com".to_string(),
+                query: "from:@example.com".to_string(),
+            },
+        ];
+        let mut modal = CreateFilterModal::default();
+        modal.open_for(
+            vec!["t1".to_string()],
+            "Updates".to_string(),
+            "CATEGORY_UPDATES".to_string(),
+            presets,
+            false,
+        );
+        assert_eq!(modal.query_input.text(), "from:alice@example.com");
+
+        // Down switches to Domain preset
+        modal.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(modal.query_input.text(), "from:@example.com");
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 84, 22));
+        let cursor = modal.render(buf.area, &mut buf);
+        assert!(cursor.is_some());
+        assert_eq!(buf[(42, 18)].bg, Color::Reset);
+        let text = buf_text(&buf);
+        assert!(text.contains("gmail.settings.basic scope not granted"));
+    }
 }

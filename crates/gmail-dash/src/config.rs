@@ -168,6 +168,8 @@ pub struct Config {
     pub enable_drive: bool,
     #[serde(default)]
     pub enable_contacts: bool,
+    #[serde(default)]
+    pub enable_filters: bool,
     #[serde(default = "default_tabs")]
     pub tabs: Vec<TabConfig>,
 }
@@ -236,6 +238,7 @@ impl Default for Config {
             enable_calendar: false,
             enable_drive: false,
             enable_contacts: false,
+            enable_filters: false,
             tabs: default_tabs(),
         }
     }
@@ -306,6 +309,9 @@ impl Config {
         if self.enable_contacts {
             scopes.push(crate::auth::SCOPE_CONTACTS_READONLY.to_string());
             scopes.push(crate::auth::SCOPE_CONTACTS_OTHER_READONLY.to_string());
+        }
+        if self.enable_filters {
+            scopes.push(crate::auth::SCOPE_GMAIL_SETTINGS_BASIC.to_string());
         }
         scopes
     }
@@ -381,12 +387,14 @@ mod tests {
         cfg.enable_calendar = true;
         cfg.enable_drive = true;
         cfg.enable_contacts = true;
+        cfg.enable_filters = true;
         let scopes = cfg.required_scopes();
-        assert_eq!(scopes.len(), 5);
+        assert_eq!(scopes.len(), 6);
         assert!(scopes.contains(&crate::auth::SCOPE_CALENDAR_EVENTS.to_string()));
         assert!(scopes.contains(&crate::auth::SCOPE_DRIVE.to_string()));
         assert!(scopes.contains(&crate::auth::SCOPE_CONTACTS_READONLY.to_string()));
         assert!(scopes.contains(&crate::auth::SCOPE_CONTACTS_OTHER_READONLY.to_string()));
+        assert!(scopes.contains(&crate::auth::SCOPE_GMAIL_SETTINGS_BASIC.to_string()));
     }
 
     #[test]

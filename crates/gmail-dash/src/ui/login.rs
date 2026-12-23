@@ -62,6 +62,7 @@ pub enum LoginModalAction {
         calendar: bool,
         drive: bool,
         contacts: bool,
+        filters: bool,
     },
     BackToCredentials,
     RestartSession,
@@ -84,6 +85,7 @@ pub struct LoginModal {
     pub enable_calendar: bool,
     pub enable_drive: bool,
     pub enable_contacts: bool,
+    pub enable_filters: bool,
 
     pub session: AuthSessionStatus,
     pub status_note: Option<String>,
@@ -111,6 +113,7 @@ impl Default for LoginModal {
             enable_calendar: false,
             enable_drive: false,
             enable_contacts: false,
+            enable_filters: false,
             session: AuthSessionStatus::Starting,
             status_note: None,
             error: None,
@@ -127,6 +130,7 @@ impl LoginModal {
         calendar: bool,
         drive: bool,
         contacts: bool,
+        filters: bool,
     ) {
         self.open = true;
         self.use_file_path = false;
@@ -135,6 +139,7 @@ impl LoginModal {
         self.enable_calendar = calendar;
         self.enable_drive = drive;
         self.enable_contacts = contacts;
+        self.enable_filters = filters;
         self.path_input.set_value(&secret_path);
         self.client_id.input_mut().clear();
         self.client_id.input_mut().set_mode(ViMode::Insert);
@@ -263,12 +268,13 @@ impl LoginModal {
     fn handle_credentials_key(&mut self, key: KeyEvent) -> LoginModalAction {
         let is_normal = self.active_vi_mode() == Some(ViMode::Normal);
 
-        // Alt-1/2/3 (or 1/2/3 in Normal mode) toggles optional scopes
+        // Alt-1/2/3/4 (or 1/2/3/4 in Normal mode) toggles optional scopes
         let scope_digit = if key.modifiers.contains(KeyModifiers::ALT) || is_normal {
             match key.code {
                 KeyCode::Char('1') => Some(1),
                 KeyCode::Char('2') => Some(2),
                 KeyCode::Char('3') => Some(3),
+                KeyCode::Char('4') => Some(4),
                 _ => None,
             }
         } else {
@@ -279,12 +285,14 @@ impl LoginModal {
                 1 => self.enable_calendar = !self.enable_calendar,
                 2 => self.enable_drive = !self.enable_drive,
                 3 => self.enable_contacts = !self.enable_contacts,
+                4 => self.enable_filters = !self.enable_filters,
                 _ => {}
             }
             return LoginModalAction::ToggleScopes {
                 calendar: self.enable_calendar,
                 drive: self.enable_drive,
                 contacts: self.enable_contacts,
+                filters: self.enable_filters,
             };
         }
 
@@ -524,6 +532,7 @@ impl LoginModal {
         scope_spans.extend(scope_toggle("1", "Calendar", self.enable_calendar));
         scope_spans.extend(scope_toggle("2", "Drive", self.enable_drive));
         scope_spans.extend(scope_toggle("3", "Contacts", self.enable_contacts));
+        scope_spans.extend(scope_toggle("4", "Filters", self.enable_filters));
         let extra_lines = vec![Line::from(scope_spans)];
 
         let path_toggle_label = if self.use_file_path {
@@ -638,8 +647,28 @@ mod tests {
     #[test]
     fn login_wizard_renders_transparent_and_registers_osc8_links() {
         let mut modal = LoginModal::default();
-        modal.open_wizard("/tmp/missing.json".to_string(), false, false, false, false);
+        modal.open_wizard(
+            "/tmp/missing.json".to_string(),
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
         assert_eq!(modal.step, LoginStep::Credentials);
+
+        // Alt-4 toggles Gmail Filters scope
+        let toggle_act = modal.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::ALT));
+        assert_eq!(
+            toggle_act,
+            LoginModalAction::ToggleScopes {
+                calendar: false,
+                drive: false,
+                contacts: false,
+                filters: true,
+            }
+        );
+        assert!(modal.enable_filters);
 
         let mut buf = Buffer::empty(Rect::new(0, 0, 90, 26));
         let mut reg = HyperlinkRegistry::new();
