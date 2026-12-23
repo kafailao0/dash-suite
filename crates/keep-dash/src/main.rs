@@ -4,26 +4,36 @@ use std::io;
 use std::path::PathBuf;
 use std::process;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::Parser;
 use dash_ui::terminal::{enter_terminal, install_signal_handlers};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use keep_dash::app::{cleanup_terminal_on_exit, exit_code_for, App, AppExit};
+use keep_dash::backend::{CliBackend, NoteBackend};
 use keep_dash::config::{AppPaths, Config};
+use keep_dash::diff::{import_markdown_file, parse_note_id_or_url};
 
 /// Fast terminal notes and checklist dashboard built on `dash-ui`.
 #[derive(Debug, Parser)]
 #[command(name = "keep-dash", version, about)]
 struct Cli {
-    /// Focus and open a specific note ID on startup (unfolding it if folded)
+    /// Focus and open a specific note ID or Google Keep URL on startup (unfolding it if folded)
     #[arg(long)]
     note: Option<String>,
 
     /// Path to a custom config.toml file
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Background sync polling interval in seconds while focused & active (0 disables periodic polling)
+    #[arg(long = "poll-interval", default_value_t = 60)]
+    poll_interval: u64,
+
+    /// Import a local Markdown file as a new note/checklist via the configured backend and exit
+    #[arg(long)]
+    import: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -47,6 +57,30 @@ async fn real_main() -> Result<i32> {
     let config_path = cli.config.unwrap_or_else(|| paths.config_file.clone());
     let config = Config::load(&config_path)?;
 
+    let parsed_note_id = cli.note.as_deref().map(parse_note_id_or_url);
+
+    if let Some(import_path) = cli.import {
+        if config.cli.is_unconfigured() {
+            bail!(
+                "Cannot import {}: configure [cli] command in {}",
+                import_path.display(),
+                config_path.display()
+            );
+        }
+        let req = import_markdown_file(&import_path)?;
+        let backend = CliBackend::new(config.cli.clone());
+        let created = backend.create(req).await?;
+        let display_title = if created.title.trim().is_empty() {
+            "(untitled)"
+        } else {
+            created.title.trim()
+        };
+        println!("Imported note {}: {}", created.id, display_title);
+        if parsed_note_id.is_none() {
+            return Ok(0);
+        }
+    }
+
     let should_exit = install_signal_handlers()?;
     enter_terminal()?;
 
@@ -54,7 +88,13 @@ async fn real_main() -> Result<i32> {
     let mut terminal = Terminal::new(backend)?;
 
     let run_result = {
-        let mut app = App::new(config, config_path, paths, cli.note)?;
+        let mut app = App::new(
+            config,
+            config_path,
+            paths,
+            parsed_note_id,
+            cli.poll_interval,
+        )?;
         app.run(&mut terminal, should_exit).await
     };
 

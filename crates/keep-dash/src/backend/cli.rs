@@ -528,6 +528,7 @@ mod tests {
             trashed: false,
             color: NoteColor::Sky,
             labels: vec!["ops".to_string()],
+            attachments: Vec::new(),
             created_at: ts,
             updated_at: ts,
         }

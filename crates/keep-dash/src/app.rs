@@ -1,7 +1,7 @@
 //! Application state, async per-note mutation queue, debounced background sync,
 //! event loop, kitty-mux pinned-tab protocol, and keybinding dispatch for `keep-dash`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::io;
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::Utc;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use dash_ui::focus::{should_sync_on_focus_gain, FocusState};
 use dash_ui::footer::{DynamicFooter, FooterModel, Toast};
 use dash_ui::modals::{
     open_url, DiscardAction, DiscardModal, ExitAction, ExitModal, HelpModal, LinkPickerAction,
@@ -37,7 +38,9 @@ use crate::backend::{
     UpdateNoteRequest,
 };
 use crate::config::{AppPaths, Config};
-use crate::diff::{diff_checklist, export_note_to_markdown, parse_edited_markdown};
+use crate::diff::{
+    diff_checklist, export_note_to_markdown, parse_edited_markdown, unescape_keep_markdown,
+};
 use crate::model::{
     filter_and_sort_notes, pinned_unchecked_count, ChecklistItem, Note, NoteColor, NoteKind,
     NoteTab,
@@ -46,7 +49,8 @@ use crate::state::AppState;
 use crate::ui::login::{KeepLoginAction, KeepLoginModal};
 use crate::ui::modals::{
     build_help_sections, BackendSearchAction, BackendSearchModal, ColorPickerAction,
-    ColorPickerModal, PermanentDeleteAction, PermanentDeleteModal,
+    ColorPickerModal, FilterMenuAction, FilterMenuModal, PermanentDeleteAction,
+    PermanentDeleteModal,
 };
 use crate::ui::stream::{
     apply_outer_margin, build_footer_hints, build_stream_stops, render_stream, EditHintKind,
@@ -59,8 +63,10 @@ pub const PIN_ICON_LIGHTBULB: &str = "\u{f0335}";
 
 /// Debounce interval before triggering a background sync after mutations finish.
 const SYNC_DEBOUNCE: Duration = Duration::from_millis(400);
-/// Periodic background refresh interval while idle.
-const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+/// Minimum staleness before triggering an immediate sync on terminal FocusGained.
+const FOCUS_GAIN_MIN_STALE: Duration = Duration::from_secs(15);
+/// Bounded wait timeout for flushing in-flight edits before exiting.
+const FLUSH_ON_EXIT_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Format the OSC 2 window title for `keep-dash` (`"keep-dash"` or `"keep-dash·N"`).
 pub fn format_window_title(unchecked: usize) -> String {
@@ -152,6 +158,7 @@ pub struct App {
     pub discard_modal: DiscardModal,
     pub link_picker: LinkPickerModal,
     pub color_picker: ColorPickerModal,
+    pub filter_menu: FilterMenuModal,
     pub search_modal: BackendSearchModal,
     pub delete_modal: PermanentDeleteModal,
     pub login_modal: KeepLoginModal,
@@ -159,6 +166,8 @@ pub struct App {
     pub cli_unconfigured: bool,
     pub authenticated: bool,
     pub authenticated_email: Option<String>,
+    pub poll_interval_secs: u64,
+    pub focus: FocusState,
 
     pub undo_stack: Vec<UndoEntry>,
     pub footer: FooterModel,
@@ -190,11 +199,20 @@ impl App {
         config_path: PathBuf,
         paths: AppPaths,
         initial_note_id: Option<String>,
+        poll_interval_secs: u64,
     ) -> Result<Self> {
         paths.ensure_dirs()?;
         let state = AppState::load(&paths.state_file).unwrap_or_default();
         let backend = build_backend(&config);
-        Self::with_backend(config, config_path, paths, state, backend, initial_note_id)
+        Self::with_backend(
+            config,
+            config_path,
+            paths,
+            state,
+            backend,
+            initial_note_id,
+            poll_interval_secs,
+        )
     }
 
     pub fn with_backend(
@@ -204,6 +222,7 @@ impl App {
         state: AppState,
         backend: Arc<dyn NoteBackend>,
         initial_note_id: Option<String>,
+        poll_interval_secs: u64,
     ) -> Result<Self> {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let cli_unconfigured = config.cli.is_unconfigured();
@@ -221,12 +240,15 @@ impl App {
             discard_modal: DiscardModal::default(),
             link_picker: LinkPickerModal::default(),
             color_picker: ColorPickerModal::default(),
+            filter_menu: FilterMenuModal::default(),
             search_modal: BackendSearchModal::default(),
             delete_modal: PermanentDeleteModal::default(),
             login_modal: KeepLoginModal::new(),
             cli_unconfigured,
             authenticated: false,
             authenticated_email: None,
+            poll_interval_secs,
+            focus: FocusState::new(),
             undo_stack: Vec::new(),
             footer: FooterModel::default(),
             theme_watcher: ThemeWatcher::new(),
@@ -331,20 +353,27 @@ impl App {
                 }
             }
 
-            // Periodic background refresh when idle
-            if self.last_auto_sync.elapsed() >= AUTO_SYNC_INTERVAL
-                && self.authenticated
-                && !self.cli_unconfigured
-                && self.in_flight_mutations == 0
-                && !self.syncing
-                && self.stream.inline_edit.is_none()
-                && !self.login_modal.open
-            {
-                self.last_auto_sync = Instant::now();
-                self.spawn_sync(false);
+            // Focus-aware adaptive periodic background refresh (disabled when poll_interval_secs == 0)
+            if self.poll_interval_secs > 0 {
+                let focused_active = Duration::from_secs(self.poll_interval_secs);
+                let unfocused_idle =
+                    Duration::from_secs(self.poll_interval_secs.saturating_mul(5).max(300));
+                let interval = self.focus.sync_interval(focused_active, unfocused_idle);
+                if self.last_auto_sync.elapsed() >= interval
+                    && self.authenticated
+                    && !self.cli_unconfigured
+                    && self.in_flight_mutations == 0
+                    && !self.syncing
+                    && self.stream.inline_edit.is_none()
+                    && !self.login_modal.open
+                {
+                    self.last_auto_sync = Instant::now();
+                    self.spawn_sync(false);
+                }
             }
 
-            // Poll theme file and update spinner / toast state
+            // Poll theme file, focus blink, and update spinner / toast state
+            self.focus.tick();
             let theme_mode = self.theme_watcher.poll();
             self.footer.syncing = self.syncing || self.in_flight_mutations > 0;
             if self.footer.syncing {
@@ -401,18 +430,86 @@ impl App {
             if event::poll(tick_rate)? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        self.focus.on_key_interaction();
                         self.handle_key(key);
                     }
                     Event::Paste(text) => {
+                        self.focus.on_key_interaction();
                         self.handle_paste(&text);
+                    }
+                    Event::FocusGained => {
+                        self.focus.on_focus_gained();
+                        if self.poll_interval_secs > 0
+                            && self.authenticated
+                            && !self.cli_unconfigured
+                            && !self.syncing
+                            && self.in_flight_mutations == 0
+                            && self.stream.inline_edit.is_none()
+                            && !self.login_modal.open
+                            && should_sync_on_focus_gain(self.last_synced_at, FOCUS_GAIN_MIN_STALE)
+                        {
+                            self.last_auto_sync = Instant::now();
+                            self.spawn_sync(false);
+                        }
+                    }
+                    Event::FocusLost => {
+                        self.focus.on_focus_lost();
                     }
                     _ => {}
                 }
             }
         }
 
+        // Flush any queued/in-flight mutations before exiting so recent edits are never lost
+        self.debounce_sync_deadline = None;
+        self.flush_pending_mutations(terminal, FLUSH_ON_EXIT_TIMEOUT)
+            .await;
+
         self.save_state();
         Ok(self.exit_requested.unwrap_or(AppExit::Quit))
+    }
+
+    /// Gracefully flush all queued/in-flight per-note mutations before shutdown,
+    /// rendering a brief status message while waiting (bounded by `timeout`).
+    pub async fn flush_pending_mutations<B: ratatui::backend::Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        timeout: Duration,
+    ) {
+        if self.in_flight_mutations == 0 {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        while self.in_flight_mutations > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            self.footer.syncing = true;
+            self.footer.sync_label = Some("Flushing pending edits...".to_string());
+            self.footer.tick_spinner();
+            let theme_mode = self.theme_watcher.mode();
+            let _ = terminal.draw(|frame| {
+                let area = frame.area();
+                let _ = self.render_frame(area, frame.buffer_mut());
+                if theme_mode == ThemeMode::Light {
+                    remap_buffer_to_latte(frame.buffer_mut());
+                }
+            });
+
+            let step = (deadline - now).min(Duration::from_millis(80));
+            match tokio::time::timeout(step, self.event_rx.recv()).await {
+                Ok(Some(ev)) => {
+                    self.handle_app_event(ev);
+                    while let Ok(more) = self.event_rx.try_recv() {
+                        self.handle_app_event(more);
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        self.footer.sync_label = None;
     }
 
     // -----------------------------------------------------------------------
@@ -450,7 +547,8 @@ impl App {
 
     fn current_stops(&self) -> Vec<StreamStop> {
         let vis = self.visible_notes();
-        build_stream_stops(&vis, &self.state.folded_ids, self.state.hide_completed)
+        let folded_set = self.state.folded_id_set();
+        build_stream_stops(&vis, &folded_set, self.state.hide_completed)
     }
 
     fn clamp_cursor(&mut self) {
@@ -525,7 +623,7 @@ impl App {
             }
         }
         // Unfold if folded (required for --note <id>)
-        if self.state.folded_ids.remove(note_id) {
+        if self.state.unfold(note_id) {
             self.save_state();
         }
         self.save_state();
@@ -584,6 +682,7 @@ impl App {
 
         {
             let tab_counts = TabCounts::from_notes(&self.notes);
+            let folded_set = self.state.folded_id_set();
             let visible_notes: Vec<Note> = self.visible_notes().into_iter().cloned().collect();
             let note_refs: Vec<&Note> = visible_notes.iter().collect();
             let mut ctx = StreamRenderContext {
@@ -591,7 +690,7 @@ impl App {
                 tab_counts,
                 color_filter: self.state.color_filter,
                 hide_completed: self.state.hide_completed,
-                folded_ids: &self.state.folded_ids,
+                folded_ids: &folded_set,
                 visible_notes: &note_refs,
                 stops: &stops,
                 syncing: self.syncing || self.in_flight_mutations > 0,
@@ -622,6 +721,11 @@ impl App {
         }
         if self.color_picker.open {
             self.color_picker.render(area, buf);
+            cursor_pos = None;
+            active_vi_mode = None;
+        }
+        if self.filter_menu.open {
+            self.filter_menu.render(area, buf);
             cursor_pos = None;
             active_vi_mode = None;
         }
@@ -914,6 +1018,11 @@ impl App {
                             }
                         }
                         self.notes = merged;
+                        let valid_ids: HashSet<&str> =
+                            self.notes.iter().map(|n| n.id.as_str()).collect();
+                        if self.state.prune_folded_ids(&valid_ids) {
+                            self.save_state();
+                        }
                         self.publish_badges(false);
 
                         if let Some(target_id) = self.initial_note_id.take() {
@@ -1087,7 +1196,7 @@ impl App {
                     Ok(None) => {
                         self.notes.retain(|n| n.id != note_id);
                         self.stream.backend_search_notes.retain(|n| n.id != note_id);
-                        self.state.folded_ids.remove(&note_id);
+                        self.state.unfold(&note_id);
                         self.clamp_cursor();
                         self.publish_badges(false);
                         if let Some(msg) = toast {
@@ -1259,6 +1368,26 @@ impl App {
                     self.footer.toast = Some(Toast::success("Copied link to clipboard"));
                 }
                 LinkPickerAction::Close | LinkPickerAction::None => {}
+            }
+            return;
+        }
+
+        if self.filter_menu.open {
+            match self.filter_menu.handle_key(key) {
+                FilterMenuAction::SelectTab(tab) => {
+                    self.switch_tab(tab);
+                }
+                FilterMenuAction::OpenColorFilter => {
+                    self.color_picker.open_for_filter(self.state.color_filter);
+                }
+                FilterMenuAction::ClearFilter => {
+                    if self.clear_active_filters() {
+                        self.footer.toast = Some(Toast::info("Cleared active filter"));
+                    } else {
+                        self.footer.toast = Some(Toast::info("No active filters"));
+                    }
+                }
+                FilterMenuAction::Close | FilterMenuAction::None => {}
             }
             return;
         }
@@ -1590,6 +1719,7 @@ impl App {
                     trashed: false,
                     color,
                     labels: Vec::new(),
+                    attachments: Vec::new(),
                     created_at: now,
                     updated_at: now,
                 };
@@ -1676,10 +1806,16 @@ impl App {
                 self.help_modal.toggle();
             }
 
-            // Tab switching: 1-5, Tab, Shift-Tab
+            // Tab switching: 1-5, h/l/Left/Right, Tab, Shift-Tab
             KeyCode::Char(c @ '1'..='5') => {
                 let idx = (c as usize) - ('1' as usize);
                 self.switch_tab(NoteTab::from_index(idx));
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.switch_tab(self.state.active_tab.prev());
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.switch_tab(self.state.active_tab.next());
             }
             KeyCode::Tab => {
                 self.switch_tab(self.state.active_tab.next());
@@ -1736,7 +1872,9 @@ impl App {
             // Organize
             KeyCode::Char('p') => self.toggle_pin_focused(),
             KeyCode::Char('c') => self.open_color_picker_for_note(),
-            KeyCode::Char('f') => self.color_picker.open_for_filter(self.state.color_filter),
+            KeyCode::Char('f') => self
+                .filter_menu
+                .open_with(self.state.active_tab, self.state.color_filter),
             KeyCode::Char('a') => self.toggle_archive_focused(),
             KeyCode::Char('D') => self.trash_or_delete_focused(),
             KeyCode::Char('u') => self.perform_undo_or_restore(),
@@ -1892,11 +2030,11 @@ impl App {
         let any_unfolded = vis_ids.iter().any(|id| !self.state.is_folded(id));
         if any_unfolded {
             for id in vis_ids {
-                self.state.folded_ids.insert(id);
+                self.state.fold(&id);
             }
         } else {
             for id in vis_ids {
-                self.state.folded_ids.remove(&id);
+                self.state.unfold(&id);
             }
         }
         self.save_state();
@@ -2053,32 +2191,34 @@ impl App {
         };
 
         // Unfold automatically if folded
-        if self.state.folded_ids.remove(&note.id) {
+        if self.state.unfold(&note.id) {
             self.save_state();
         }
 
         match note.kind {
             NoteKind::Note => {
+                let clean_body = unescape_keep_markdown(&note.body);
                 let mut input = ViInput::new(true, ViMode::Insert);
-                input.set_text(&note.body);
+                input.set_text(&clean_body);
                 input.set_mode(ViMode::Insert);
                 self.stream.inline_edit = Some(InlineEdit::NoteBody {
                     note_id: note.id,
-                    original: note.body,
+                    original: clean_body,
                     input,
                 });
             }
             NoteKind::Checklist => {
                 if let Some(item_id) = stop.item_id {
                     if let Some(item) = note.items.iter().find(|it| it.id == item_id) {
+                        let clean_text = unescape_keep_markdown(&item.text);
                         let mut input = ViInput::single_line();
-                        input.set_text(&item.text);
+                        input.set_text(&clean_text);
                         input.set_mode(ViMode::Insert);
                         let _ = input.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
                         self.stream.inline_edit = Some(InlineEdit::ChecklistItem {
                             note_id: note.id,
                             item_id,
-                            original: item.text.clone(),
+                            original: clean_text,
                             input,
                         });
                         return;
@@ -2097,16 +2237,17 @@ impl App {
         let Some(note) = self.focused_note().cloned() else {
             return;
         };
-        if self.state.folded_ids.remove(&note.id) {
+        if self.state.unfold(&note.id) {
             self.save_state();
         }
+        let clean_title = unescape_keep_markdown(&note.title);
         let mut input = ViInput::single_line().with_placeholder("Note title...");
-        input.set_text(&note.title);
+        input.set_text(&clean_title);
         input.set_mode(ViMode::Insert);
         let _ = input.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         self.stream.inline_edit = Some(InlineEdit::NoteTitle {
             note_id: note.id,
-            original: note.title,
+            original: clean_title,
             input,
         });
     }
@@ -2121,7 +2262,7 @@ impl App {
         let Some(note) = self.find_note(&stop.note_id).cloned() else {
             return;
         };
-        if self.state.folded_ids.remove(&note.id) {
+        if self.state.unfold(&note.id) {
             self.save_state();
         }
 
@@ -2152,16 +2293,17 @@ impl App {
                 });
             }
             NoteKind::Note => {
+                let clean_body = unescape_keep_markdown(&note.body);
                 let mut input = ViInput::new(true, ViMode::Insert);
-                let new_text = if note.body.is_empty() {
+                let new_text = if clean_body.is_empty() {
                     String::new()
                 } else if below {
-                    format!("{}\n", note.body)
+                    format!("{clean_body}\n")
                 } else {
-                    format!("\n{}", note.body)
+                    format!("\n{clean_body}")
                 };
                 input.set_text(&new_text);
-                if below && !note.body.is_empty() {
+                if below && !clean_body.is_empty() {
                     // Move cursor to the newly added last line
                     let line_count = input.lines().len();
                     for _ in 1..line_count {
@@ -2171,7 +2313,7 @@ impl App {
                 input.set_mode(ViMode::Insert);
                 self.stream.inline_edit = Some(InlineEdit::NoteBody {
                     note_id: note.id,
-                    original: note.body,
+                    original: clean_body,
                     input,
                 });
             }
@@ -2204,7 +2346,15 @@ impl App {
             return;
         };
 
-        let exported = export_note_to_markdown(&original);
+        // Unescape Keep Markdown punctuation before exporting & diffing so drafts are clean
+        let mut clean_baseline = original.clone();
+        clean_baseline.title = unescape_keep_markdown(&clean_baseline.title);
+        clean_baseline.body = unescape_keep_markdown(&clean_baseline.body);
+        for item in &mut clean_baseline.items {
+            item.text = unescape_keep_markdown(&item.text);
+        }
+
+        let exported = export_note_to_markdown(&clean_baseline);
         let suffix: u64 = rand::thread_rng().gen();
         let tmp_path =
             std::env::temp_dir().join(format!("keep-dash-{}-{suffix:016x}.md", original.id));
@@ -2237,7 +2387,7 @@ impl App {
 
         match original.kind {
             NoteKind::Note => {
-                if edited.title == original.title && edited.body == original.body {
+                if edited.title == clean_baseline.title && edited.body == clean_baseline.body {
                     self.footer.toast = Some(Toast::info("No changes"));
                     return;
                 }
@@ -2267,18 +2417,18 @@ impl App {
                 );
             }
             NoteKind::Checklist => {
-                let steps = diff_checklist(&original, &edited);
+                let steps = diff_checklist(&clean_baseline, &edited);
                 if steps.is_empty() {
                     self.footer.toast = Some(Toast::info("No changes"));
                     return;
                 }
-                let rollback = Some(original.clone());
+                let rollback = Some(original);
                 let opt_items: Vec<ChecklistItem> = edited
                     .items
                     .iter()
                     .enumerate()
                     .map(|(idx, (text, checked))| ChecklistItem {
-                        id: original
+                        id: clean_baseline
                             .items
                             .iter()
                             .find(|it| it.text == *text)
@@ -2680,5 +2830,47 @@ mod tests {
         assert_eq!(exit_code_for(AppExit::Quit), 0);
         assert_eq!(exit_code_for(AppExit::Restart), EXIT_CODE_RESTART);
         assert_eq!(EXIT_CODE_RESTART, 75);
+    }
+
+    #[test]
+    fn browse_mode_h_l_and_arrow_keys_switch_tabs() {
+        let dir = std::env::temp_dir().join(format!(
+            "keep_dash_app_tab_test_{}_{}",
+            std::process::id(),
+            rand::thread_rng().gen::<u32>()
+        ));
+        let paths = AppPaths::from_roots(dir.join("cfg"), dir.join("data"));
+        let config = Config::default(); // cli_unconfigured == true, so no tokio runtime needed
+        let backend = build_backend(&config);
+        let mut app = App::with_backend(
+            config,
+            paths.config_file.clone(),
+            paths,
+            AppState::default(),
+            backend,
+            None,
+            60,
+        )
+        .unwrap();
+
+        assert_eq!(app.state.active_tab, NoteTab::All);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert_eq!(app.state.active_tab, NoteTab::Pinned);
+
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.state.active_tab, NoteTab::Lists);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(app.state.active_tab, NoteTab::Pinned);
+
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.state.active_tab, NoteTab::All);
+
+        // Wraps backwards to Trash
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(app.state.active_tab, NoteTab::Trash);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

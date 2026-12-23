@@ -1,5 +1,163 @@
-use crate::backend::ChecklistSyncStep;
-use crate::model::{Note, NoteKind};
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use crate::backend::{ChecklistSyncStep, CreateNoteRequest};
+use crate::model::{Note, NoteColor, NoteKind};
+
+/// Extract a Google Keep note ID from either a raw ID or a full/partial Google Keep URL
+/// (e.g. `https://keep.google.com/#NOTE/<id>`, `https://keep.google.com/u/0/#NOTE/<id>`,
+/// `https://keep.google.com/#LIST/<id>`, `#NOTE/<id>`, `#LIST/<id>`).
+pub fn parse_note_id_or_url(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    let extracted = if let Some(idx) = upper.find("#NOTE/") {
+        &trimmed[idx + "#NOTE/".len()..]
+    } else if let Some(idx) = upper.find("#LIST/") {
+        &trimmed[idx + "#LIST/".len()..]
+    } else if upper.starts_with("NOTE/") {
+        &trimmed["NOTE/".len()..]
+    } else if upper.starts_with("LIST/") {
+        &trimmed["LIST/".len()..]
+    } else {
+        trimmed
+    };
+
+    let without_query = extracted.split(['?', '#']).next().unwrap_or(extracted);
+    without_query.trim_matches('/').trim().to_string()
+}
+
+/// Unescape Google Keep-escaped Markdown punctuation (`\-`, `\[`, `\]`, `\*`, `\_`,
+/// `\+`, `\#`, `\.`, `\(`, `\)`, `\\`, `` \` ``, `\>`, `\!`) without mangling regular text.
+pub fn unescape_keep_markdown(input: &str) -> String {
+    if !input.contains('\\') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(&next) = chars.peek() {
+                if matches!(
+                    next,
+                    '-' | '['
+                        | ']'
+                        | '*'
+                        | '_'
+                        | '+'
+                        | '#'
+                        | '.'
+                        | '('
+                        | ')'
+                        | '\\'
+                        | '`'
+                        | '>'
+                        | '!'
+                ) {
+                    chars.next();
+                    out.push(next);
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Read a local `.md` file and construct a [`CreateNoteRequest`] ready for `backend.create`.
+///
+/// - Uses the first H1 heading (`# Title`) as the title, falling back to the filename stem.
+/// - Detects a checklist when there is at least one non-empty body line and every non-empty
+///   body line is a Markdown task item (`- [ ]` / `- [x]` / `* [ ]` / `* [x]`); otherwise
+///   imports as a regular text note.
+pub fn import_markdown_file(path: &Path) -> Result<CreateNoteRequest> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read markdown file {}", path.display()))?;
+    let normalized = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+
+    let mut title = String::new();
+    let mut content_start = 0usize;
+
+    if let Some(first_non_empty) = lines.iter().position(|l| !l.trim().is_empty()) {
+        let first = lines[first_non_empty];
+        if let Some(rest) = first.strip_prefix("# ") {
+            title = rest.trim().to_string();
+            content_start = first_non_empty + 1;
+            if content_start < lines.len() && lines[content_start].trim().is_empty() {
+                content_start += 1;
+            }
+        } else if first.trim() == "#" {
+            content_start = first_non_empty + 1;
+            if content_start < lines.len() && lines[content_start].trim().is_empty() {
+                content_start += 1;
+            }
+        }
+    }
+
+    if title.is_empty() {
+        title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+    }
+
+    let remaining = if content_start <= lines.len() {
+        &lines[content_start..]
+    } else {
+        &[]
+    };
+
+    let non_empty: Vec<&str> = remaining
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let all_checklist = !non_empty.is_empty()
+        && non_empty
+            .iter()
+            .all(|line| parse_checklist_line(line).is_some());
+
+    if all_checklist {
+        let items: Vec<(String, bool)> = non_empty
+            .into_iter()
+            .filter_map(parse_checklist_line)
+            .filter(|(text, _)| !text.is_empty())
+            .collect();
+        Ok(CreateNoteRequest {
+            title,
+            kind: NoteKind::Checklist,
+            body: String::new(),
+            items,
+            pinned: false,
+            color: NoteColor::Default,
+            labels: Vec::new(),
+        })
+    } else {
+        let mut body = remaining.join("\n");
+        while body.ends_with('\n') {
+            body.pop();
+        }
+        Ok(CreateNoteRequest {
+            title,
+            kind: NoteKind::Note,
+            body,
+            items: Vec::new(),
+            pinned: false,
+            color: NoteColor::Default,
+            labels: Vec::new(),
+        })
+    }
+}
 
 /// Parsed result of a user's `$EDITOR` Markdown buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,6 +511,7 @@ mod tests {
             trashed: false,
             color: NoteColor::Default,
             labels: Vec::new(),
+            attachments: Vec::new(),
             created_at: ts,
             updated_at: ts,
         }
@@ -434,6 +593,7 @@ mod tests {
             trashed: false,
             color: NoteColor::Default,
             labels: Vec::new(),
+            attachments: Vec::new(),
             created_at: DateTime::from_timestamp(1_735_000_000, 0).unwrap(),
             updated_at: DateTime::from_timestamp(1_735_000_000, 0).unwrap(),
         };
@@ -633,5 +793,84 @@ mod tests {
         );
         let (_, res) = simulate_steps(&orig, &clear_steps);
         assert!(res.is_empty());
+    }
+
+    #[test]
+    fn parse_note_id_or_url_extracts_id_from_urls_and_fragments() {
+        assert_eq!(parse_note_id_or_url("abc_123-XYZ"), "abc_123-XYZ");
+        assert_eq!(
+            parse_note_id_or_url("https://keep.google.com/#NOTE/1a2b3c4d"),
+            "1a2b3c4d"
+        );
+        assert_eq!(
+            parse_note_id_or_url("https://keep.google.com/u/0/#NOTE/1a2b3c4d?hl=en"),
+            "1a2b3c4d"
+        );
+        assert_eq!(
+            parse_note_id_or_url("https://keep.google.com/#LIST/list_99/"),
+            "list_99"
+        );
+        assert_eq!(parse_note_id_or_url("#NOTE/frag-1"), "frag-1");
+        assert_eq!(parse_note_id_or_url("#LIST/frag-2/"), "frag-2");
+        assert_eq!(
+            parse_note_id_or_url("  https://keep.google.com/u/1/#list/lower-id  "),
+            "lower-id"
+        );
+    }
+
+    #[test]
+    fn unescape_keep_markdown_unescapes_punctuation_and_preserves_regular_text() {
+        assert_eq!(
+            unescape_keep_markdown(r"\- \[item\] \*bold\* \_em\_ \+1 \#tag 1\. \(x\) \`c\` \>q \!"),
+            "- [item] *bold* _em_ +1 #tag 1. (x) `c` >q !"
+        );
+        assert_eq!(unescape_keep_markdown(r"a\\b"), r"a\b");
+        assert_eq!(
+            unescape_keep_markdown(r"Regular text with C:\Users\demo and 中文"),
+            r"Regular text with C:\Users\demo and 中文"
+        );
+        assert_eq!(unescape_keep_markdown("plain text"), "plain text");
+    }
+
+    #[test]
+    fn import_markdown_file_handles_text_checklist_and_stem_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "keep_dash_import_test_{}_{}",
+            std::process::id(),
+            rand::Rng::gen::<u32>(&mut rand::thread_rng())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let text_path = dir.join("meeting.md");
+        fs::write(
+            &text_path,
+            "# Sprint Sync\n\nAgenda item 1\n\n- Regular bullet\n",
+        )
+        .unwrap();
+        let text_req = import_markdown_file(&text_path).unwrap();
+        assert_eq!(text_req.title, "Sprint Sync");
+        assert_eq!(text_req.kind, NoteKind::Note);
+        assert_eq!(text_req.body, "Agenda item 1\n\n- Regular bullet");
+        assert!(text_req.items.is_empty());
+
+        let list_path = dir.join("groceries.md");
+        fs::write(&list_path, "# Groceries\n\n- [ ] Milk\n- [x] Bread\n").unwrap();
+        let list_req = import_markdown_file(&list_path).unwrap();
+        assert_eq!(list_req.title, "Groceries");
+        assert_eq!(list_req.kind, NoteKind::Checklist);
+        assert!(list_req.body.is_empty());
+        assert_eq!(
+            list_req.items,
+            vec![("Milk".to_string(), false), ("Bread".to_string(), true)]
+        );
+
+        let stem_path = dir.join("quick-ideas.md");
+        fs::write(&stem_path, "No heading here\nSecond line\n").unwrap();
+        let stem_req = import_markdown_file(&stem_path).unwrap();
+        assert_eq!(stem_req.title, "quick-ideas");
+        assert_eq!(stem_req.kind, NoteKind::Note);
+        assert_eq!(stem_req.body, "No heading here\nSecond line");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

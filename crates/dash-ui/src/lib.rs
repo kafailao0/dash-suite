@@ -8,6 +8,7 @@
 //! - [`terminal`]: OSC 8 hyperlinks, OSC 52 clipboard, OSC 1337 user vars, Kitty graphics,
 //!   external `$EDITOR` suspend/restore, and signal/panic terminal restoration.
 
+pub mod focus;
 pub mod footer;
 pub mod login;
 pub mod modals;

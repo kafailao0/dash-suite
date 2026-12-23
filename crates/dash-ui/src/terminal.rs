@@ -13,7 +13,9 @@ use anyhow::{Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use crossterm::cursor::{Hide, MoveTo, RestorePosition, SavePosition, SetCursorStyle, Show};
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+};
 use crossterm::execute;
 use crossterm::style::{
     Attribute, Color as CtColor, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
@@ -536,21 +538,39 @@ pub fn delete_kitty_images<W: Write>(writer: &mut W) -> io::Result<()> {
 // Terminal enter/restore, External $EDITOR, Signal & Panic Handling
 // ---------------------------------------------------------------------------
 
-/// Enter raw mode, the alternate screen, and bracketed-paste mode.
+/// Enable terminal focus change reporting (`FocusGained` / `FocusLost`).
+pub fn enable_focus_change<W: Write>(writer: &mut W) -> io::Result<()> {
+    execute!(writer, EnableFocusChange)?;
+    writer.flush()
+}
+
+/// Disable terminal focus change reporting.
+pub fn disable_focus_change<W: Write>(writer: &mut W) -> io::Result<()> {
+    execute!(writer, DisableFocusChange)?;
+    writer.flush()
+}
+
+/// Enter raw mode, the alternate screen, bracketed-paste mode, and focus-change reporting.
 pub fn enter_terminal() -> io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableFocusChange
+    )?;
     Ok(())
 }
 
-/// Leave alternate screen, disable bracketed paste & raw mode, restore default cursor style,
-/// and show cursor.
+/// Leave alternate screen, disable focus-change reporting, bracketed paste & raw mode,
+/// restore default cursor style, and show cursor.
 pub fn restore_terminal() -> io::Result<()> {
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
     let _ = execute!(
         stdout,
+        DisableFocusChange,
         DisableBracketedPaste,
         LeaveAlternateScreen,
         SetCursorStyle::DefaultUserShape,

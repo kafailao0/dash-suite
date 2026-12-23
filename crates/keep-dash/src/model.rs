@@ -201,6 +201,19 @@ pub struct ChecklistItem {
     pub checked: bool,
 }
 
+/// Metadata for an attachment (image, drawing, audio, or file) on a note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentInfo {
+    pub id: String,
+    #[serde(default)]
+    pub mime_type: String,
+    /// Kind classification: `"image"`, `"drawing"`, `"audio"`, or `"file"`.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 /// Core note / checklist record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
@@ -223,6 +236,8 @@ pub struct Note {
     pub color: NoteColor,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInfo>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -456,9 +471,57 @@ mod tests {
             trashed: false,
             color: NoteColor::Default,
             labels: Vec::new(),
+            attachments: Vec::new(),
             created_at: ts,
             updated_at: ts,
         }
+    }
+
+    #[test]
+    fn attachment_info_deserializes_present_and_omitted_backward_compatibly() {
+        let without_attachments = r#"{
+            "id": "n1",
+            "title": "Legacy",
+            "kind": "note",
+            "body": "Hello",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }"#;
+        let legacy: Note = serde_json::from_str(without_attachments).unwrap();
+        assert!(legacy.attachments.is_empty());
+
+        let with_attachments = r#"{
+            "id": "n2",
+            "title": "Media",
+            "kind": "note",
+            "body": "",
+            "attachments": [
+                {"id": "b1", "mime_type": "image/png", "kind": "image", "title": "receipt.png"},
+                {"id": "b2", "mime_type": "audio/3gpp", "kind": "audio"}
+            ],
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }"#;
+        let media: Note = serde_json::from_str(with_attachments).unwrap();
+        assert_eq!(media.attachments.len(), 2);
+        assert_eq!(
+            media.attachments[0],
+            AttachmentInfo {
+                id: "b1".into(),
+                mime_type: "image/png".into(),
+                kind: "image".into(),
+                title: Some("receipt.png".into()),
+            }
+        );
+        assert_eq!(
+            media.attachments[1],
+            AttachmentInfo {
+                id: "b2".into(),
+                mime_type: "audio/3gpp".into(),
+                kind: "audio".into(),
+                title: None,
+            }
+        );
     }
 
     #[test]

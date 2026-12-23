@@ -18,13 +18,19 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 use regex::Regex;
 use unicode_width::UnicodeWidthStr;
 
-use crate::model::{Note, NoteColor, NoteKind, NoteTab};
+use crate::diff::unescape_keep_markdown;
+use crate::model::{AttachmentInfo, Note, NoteColor, NoteKind, NoteTab};
 use crate::ui::{format_compact_card_date, truncate_width, wrap_text_line};
 
 /// Nerd Font `nf-md-lightbulb` (`󰌵`) icon shown in the header.
 pub const ICON_LIGHTBULB: &str = "\u{f0335}";
 /// Nerd Font `nf-md-pin` (`󰐃`) icon shown on pinned cards.
 pub const ICON_PIN: &str = "\u{f0403}";
+/// Nerd Font attachment icons (`image`, `drawing`, `audio`, `file`).
+pub const ICON_IMAGE: &str = "\u{f02e9}";
+pub const ICON_DRAWING: &str = "\u{f03eb}";
+pub const ICON_AUDIO: &str = "\u{f057e}";
+pub const ICON_FILE: &str = "\u{f0066}";
 /// Nerd Font left rounded pill cap (``).
 pub const PILL_LEFT: &str = "\u{e0b6}";
 /// Nerd Font right rounded pill cap (``).
@@ -402,7 +408,7 @@ pub fn build_footer_hints(ctx: FooterHintContext) -> Vec<KeyHint> {
         if ctx.has_active_filter_or_search {
             hints.push(KeyHint::enabled("Esc", "Clear"));
         }
-        hints.push(KeyHint::enabled("f", "Color"));
+        hints.push(KeyHint::enabled("f", "Filters"));
         hints.push(KeyHint::enabled("/", "Filter"));
         hints.push(KeyHint::enabled("S", "Search"));
         hints.push(KeyHint::enabled("R", "Sync"));
@@ -1083,8 +1089,9 @@ fn measure_note_card(
             } else if note.body.trim().is_empty() {
                 content_rows += 1;
             } else {
+                let unescaped_body = unescape_keep_markdown(&note.body);
                 let mut body_rows = 0usize;
-                for line in note.body.split('\n') {
+                for line in unescaped_body.split('\n') {
                     body_rows += wrap_text_line(line, content_width).len();
                 }
                 content_rows += body_rows.max(1);
@@ -1121,7 +1128,8 @@ fn measure_note_card(
                 let item_rows = if is_editing_item {
                     1
                 } else {
-                    wrap_text_line(&item.text, item_text_w).len().max(1)
+                    let unescaped = unescape_keep_markdown(&item.text);
+                    wrap_text_line(&unescaped, item_text_w).len().max(1)
                 };
                 content_rows += item_rows;
                 if is_focused && focused_item_id == Some(item.id.as_str()) && focus_span.is_none() {
@@ -1143,6 +1151,10 @@ fn measure_note_card(
                 content_rows += 1;
             }
         }
+    }
+
+    if !note.attachments.is_empty() {
+        content_rows += 1;
     }
 
     if !note.labels.is_empty() {
@@ -1421,10 +1433,11 @@ fn render_note_card(
         .saturating_sub(right_w + fixed_left_w + 2)
         .max(4);
 
-    let raw_title = if note.title.trim().is_empty() {
+    let unescaped_title = unescape_keep_markdown(note.title.trim());
+    let raw_title = if unescaped_title.is_empty() {
         "(untitled)"
     } else {
-        note.title.trim()
+        unescaped_title.as_str()
     };
     let display_title = truncate_width(raw_title, max_title_w);
 
@@ -1522,8 +1535,9 @@ fn render_note_card(
         }
     }
 
+    let attachments_reserve: u16 = if note.attachments.is_empty() { 0 } else { 1 };
     let labels_reserve: u16 = if note.labels.is_empty() { 0 } else { 1 };
-    let body_max_y = max_y.saturating_sub(labels_reserve);
+    let body_max_y = max_y.saturating_sub(attachments_reserve + labels_reserve);
 
     match note.kind {
         NoteKind::Note => {
@@ -1552,7 +1566,8 @@ fn render_note_card(
                 }
             } else {
                 let first_body_y = cur_y;
-                for raw_line in note.body.split('\n') {
+                let unescaped_body = unescape_keep_markdown(&note.body);
+                for raw_line in unescaped_body.split('\n') {
                     let is_heading = raw_line.trim_start().starts_with('#');
                     for wrapped in wrap_text_line(raw_line, content_w) {
                         if cur_y >= body_max_y {
@@ -1659,7 +1674,8 @@ fn render_note_card(
                     Style::default().fg(theme::MOCHA_TEXT).bg(row_bg)
                 };
 
-                let wrapped = wrap_text_line(&item.text, item_text_w);
+                let unescaped_item = unescape_keep_markdown(&item.text);
+                let wrapped = wrap_text_line(&unescaped_item, item_text_w);
                 for (w_idx, seg) in wrapped.iter().enumerate() {
                     if cur_y >= body_max_y {
                         break;
@@ -1736,8 +1752,16 @@ fn render_note_card(
         }
     }
 
+    // Optional attachment indicator pills row (same 2-space inner left / >=1-space right padding)
+    let mut footer_row_y = body_max_y;
+    if !note.attachments.is_empty() && footer_row_y < max_y {
+        let line = build_attachment_line(&note.attachments, content_w);
+        buf.set_line(pad_x, footer_row_y, &line, content_w_u16);
+        footer_row_y += 1;
+    }
+
     // Optional label tag row at bottom of card (same 2-space inner indent)
-    if !note.labels.is_empty() && body_max_y < max_y {
+    if !note.labels.is_empty() && footer_row_y < max_y {
         let tags: Vec<Span<'static>> = note
             .labels
             .iter()
@@ -1751,7 +1775,7 @@ fn render_note_card(
                 ]
             })
             .collect();
-        buf.set_line(pad_x, body_max_y, &Line::from(tags), content_w_u16);
+        buf.set_line(pad_x, footer_row_y, &Line::from(tags), content_w_u16);
     }
 
     cursor_pos
@@ -1783,27 +1807,99 @@ fn render_inline_item_input(
     input.render(field, buf, true)
 }
 
+/// Group note attachments into compact `(label, accent_color)` pill descriptors.
+pub fn format_attachment_pills(attachments: &[AttachmentInfo]) -> Vec<(String, Color)> {
+    let mut images = 0usize;
+    let mut drawings = 0usize;
+    let mut audio = 0usize;
+    let mut files = 0usize;
+
+    for att in attachments {
+        match att.kind.to_ascii_lowercase().as_str() {
+            "image" => images += 1,
+            "drawing" => drawings += 1,
+            "audio" => audio += 1,
+            _ => files += 1,
+        }
+    }
+
+    let mut pills = Vec::new();
+    if images > 0 {
+        let noun = if images == 1 { "image" } else { "images" };
+        pills.push((format!("{ICON_IMAGE} {images} {noun}"), theme::MOCHA_SKY));
+    }
+    if drawings > 0 {
+        let noun = if drawings == 1 { "drawing" } else { "drawings" };
+        pills.push((
+            format!("{ICON_DRAWING} {drawings} {noun}"),
+            theme::MOCHA_MAUVE,
+        ));
+    }
+    if audio > 0 {
+        pills.push((format!("{ICON_AUDIO} {audio} audio"), theme::MOCHA_PEACH));
+    }
+    if files > 0 {
+        let noun = if files == 1 { "file" } else { "files" };
+        pills.push((format!("{ICON_FILE} {files} {noun}"), theme::MOCHA_SAPPHIRE));
+    }
+    pills
+}
+
+fn build_attachment_line(attachments: &[AttachmentInfo], max_width: usize) -> Line<'static> {
+    let pills = format_attachment_pills(attachments);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+
+    for (idx, (label, fg)) in pills.into_iter().enumerate() {
+        let text = format!("[{label}]");
+        let sep_w = if idx == 0 { 0 } else { 1 };
+        let w = text.width();
+        if used + sep_w + w > max_width {
+            if spans.is_empty() && max_width > 0 {
+                spans.push(Span::styled(
+                    truncate_width(&text, max_width),
+                    Style::default().fg(fg).bg(Color::Reset),
+                ));
+            }
+            break;
+        }
+        if idx > 0 {
+            spans.push(Span::styled(" ", theme::base_style()));
+            used += 1;
+        }
+        spans.push(Span::styled(text, Style::default().fg(fg).bg(Color::Reset)));
+        used += w;
+    }
+
+    Line::from(spans)
+}
+
 fn folded_summary(note: &Note) -> String {
-    match note.kind {
+    let base = match note.kind {
         NoteKind::Checklist => {
             let total = note.items.len();
             let unchecked = note.unchecked_count();
             let preview = note
                 .ordered_items()
                 .first()
-                .map(|it| it.text.as_str())
-                .unwrap_or("empty list");
+                .map(|it| unescape_keep_markdown(&it.text))
+                .unwrap_or_else(|| "empty list".to_string());
             format!("{total} items ({unchecked} unchecked) · {preview}")
         }
         NoteKind::Note => {
-            let first = note
-                .body
+            let unescaped = unescape_keep_markdown(&note.body);
+            let first = unescaped
                 .lines()
                 .map(str::trim)
                 .find(|l| !l.is_empty())
                 .unwrap_or("(empty note)");
             first.to_string()
         }
+    };
+    if note.attachments.is_empty() {
+        base
+    } else {
+        format!("{base} · {ICON_FILE} {}", note.attachments.len())
     }
 }
 
@@ -1883,6 +1979,7 @@ mod tests {
             trashed: false,
             color: NoteColor::Default,
             labels: Vec::new(),
+            attachments: Vec::new(),
             created_at: ts,
             updated_at: ts,
         }
@@ -2327,5 +2424,108 @@ mod tests {
             theme::MOCHA_SURFACE0
         );
         assert_eq!(buf[(right_border_x, top_y + 1)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn attachment_pills_and_keep_markdown_unescaping_preserve_cjk_border_alignment() {
+        let mut note = sample_note("att1", "設計筆記 \\- Design \\[v2\\]", NoteKind::Note);
+        note.body = "Review \\*bold\\_text\\* and \\- bullet 項目：東京咖啡廳照片".into();
+        note.attachments = vec![
+            AttachmentInfo {
+                id: "a1".into(),
+                mime_type: "image/jpeg".into(),
+                kind: "image".into(),
+                title: None,
+            },
+            AttachmentInfo {
+                id: "a2".into(),
+                mime_type: "image/png".into(),
+                kind: "image".into(),
+                title: None,
+            },
+            AttachmentInfo {
+                id: "a3".into(),
+                mime_type: "audio/3gpp".into(),
+                kind: "audio".into(),
+                title: Some("Voice".into()),
+            },
+            AttachmentInfo {
+                id: "a4".into(),
+                mime_type: "image/png".into(),
+                kind: "drawing".into(),
+                title: None,
+            },
+        ];
+
+        let pills = format_attachment_pills(&note.attachments);
+        assert_eq!(pills.len(), 3);
+        assert!(pills[0].0.contains("2 images"));
+        assert!(pills[1].0.contains("1 drawing"));
+        assert!(pills[2].0.contains("1 audio"));
+
+        let notes = vec![&note];
+        let folded_ids = HashSet::new();
+        let stops = build_stream_stops(&notes, &folded_ids, true);
+
+        let mut state = StreamViewState::default();
+        let mut hyperlinks = HyperlinkRegistry::new();
+        let full_area = Rect::new(0, 0, 64, 14);
+        let content_area = apply_outer_margin(full_area);
+        let mut buf = Buffer::empty(full_area);
+
+        let mut ctx = StreamRenderContext {
+            active_tab: NoteTab::All,
+            tab_counts: TabCounts::from_notes(&[note.clone()]),
+            color_filter: None,
+            hide_completed: true,
+            folded_ids: &folded_ids,
+            visible_notes: &notes,
+            stops: &stops,
+            syncing: false,
+            spinner_tick: 0,
+            last_synced_at: Some(Instant::now()),
+            state: &mut state,
+            hyperlinks: &mut hyperlinks,
+        };
+        render_stream(content_area, &mut buf, &mut ctx);
+
+        let left_x = content_area.x;
+        let right_x = content_area.x + content_area.width - 1;
+        let top_y = 1u16;
+        let bot_y = (top_y + 1..full_area.height)
+            .find(|&y| buf[(left_x, y)].symbol() == "╰")
+            .expect("bottom border");
+
+        for y in (top_y + 1)..bot_y {
+            assert_eq!(buf[(left_x, y)].symbol(), "│");
+            assert_eq!(buf[(right_x, y)].symbol(), "│");
+            assert_eq!(buf[(left_x + 1, y)].symbol(), " ");
+            assert_eq!(buf[(left_x + 2, y)].symbol(), " ");
+            assert_eq!(buf[(right_x - 1, y)].symbol(), " ");
+        }
+
+        let screen: String = (top_y..=bot_y)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = left_x;
+                while x <= right_x {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += sym.width().max(1) as u16;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Unescaped Keep Markdown punctuation appears cleanly without backslashes
+        assert!(screen.contains("設計筆記 - Design [v2]"));
+        assert!(screen.contains("Review *bold_text* and - bullet"));
+        assert!(!screen.contains("\\-"));
+        assert!(!screen.contains("\\["));
+        // Attachment pills appear cleanly
+        assert!(screen.contains("2 images"));
+        assert!(screen.contains("1 drawing"));
+        assert!(screen.contains("1 audio"));
     }
 }

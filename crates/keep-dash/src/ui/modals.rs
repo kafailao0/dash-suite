@@ -11,7 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
 
-use crate::model::NoteColor;
+use crate::model::{NoteColor, NoteTab};
 
 // ---------------------------------------------------------------------------
 // Color Picker Modal (`c` / `f`)
@@ -477,6 +477,182 @@ impl PermanentDeleteModal {
 }
 
 // ---------------------------------------------------------------------------
+// Filter Menu Modal (`f`)
+// ---------------------------------------------------------------------------
+
+/// Action emitted by [`FilterMenuModal::handle_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterMenuAction {
+    None,
+    Close,
+    SelectTab(NoteTab),
+    OpenColorFilter,
+    ClearFilter,
+}
+
+const FILTER_MENU_ITEMS: [(&str, &str); 7] = [
+    ("a", "All notes"),
+    ("p", "Pinned notes"),
+    ("l", "Checklists"),
+    ("r", "Archive"),
+    ("t", "Trash"),
+    ("c", "Filter by color..."),
+    ("x", "Clear active filters"),
+];
+
+/// Transparent floating Filter Menu modal (`f`) for quick tab switching, color filtering, and clearing.
+#[derive(Debug, Clone, Default)]
+pub struct FilterMenuModal {
+    pub open: bool,
+    pub selected: usize,
+    pub active_tab: NoteTab,
+    pub active_color: Option<NoteColor>,
+}
+
+impl FilterMenuModal {
+    pub fn open_with(&mut self, active_tab: NoteTab, active_color: Option<NoteColor>) {
+        self.active_tab = active_tab;
+        self.active_color = active_color;
+        self.selected = active_tab.index().min(FILTER_MENU_ITEMS.len() - 1);
+        self.open = true;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> FilterMenuAction {
+        if !self.open {
+            return FilterMenuAction::None;
+        }
+        let len = FILTER_MENU_ITEMS.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('f') | KeyCode::Char('q') => {
+                self.open = false;
+                FilterMenuAction::Close
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.selected = (self.selected + 1) % len;
+                FilterMenuAction::None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected = (self.selected + len - 1) % len;
+                FilterMenuAction::None
+            }
+            KeyCode::Char('g') => {
+                self.selected = 0;
+                FilterMenuAction::None
+            }
+            KeyCode::Char('G') => {
+                self.selected = len - 1;
+                FilterMenuAction::None
+            }
+            KeyCode::Char('a') => {
+                self.open = false;
+                FilterMenuAction::SelectTab(NoteTab::All)
+            }
+            KeyCode::Char('p') => {
+                self.open = false;
+                FilterMenuAction::SelectTab(NoteTab::Pinned)
+            }
+            KeyCode::Char('l') => {
+                self.open = false;
+                FilterMenuAction::SelectTab(NoteTab::Lists)
+            }
+            KeyCode::Char('r') => {
+                self.open = false;
+                FilterMenuAction::SelectTab(NoteTab::Archive)
+            }
+            KeyCode::Char('t') => {
+                self.open = false;
+                FilterMenuAction::SelectTab(NoteTab::Trash)
+            }
+            KeyCode::Char('c') => {
+                self.open = false;
+                FilterMenuAction::OpenColorFilter
+            }
+            KeyCode::Char('x') => {
+                self.open = false;
+                FilterMenuAction::ClearFilter
+            }
+            KeyCode::Enter => {
+                self.open = false;
+                match self.selected {
+                    0 => FilterMenuAction::SelectTab(NoteTab::All),
+                    1 => FilterMenuAction::SelectTab(NoteTab::Pinned),
+                    2 => FilterMenuAction::SelectTab(NoteTab::Lists),
+                    3 => FilterMenuAction::SelectTab(NoteTab::Archive),
+                    4 => FilterMenuAction::SelectTab(NoteTab::Trash),
+                    5 => FilterMenuAction::OpenColorFilter,
+                    _ => FilterMenuAction::ClearFilter,
+                }
+            }
+            _ => FilterMenuAction::None,
+        }
+    }
+
+    pub fn render(&self, area: Rect, buf: &mut Buffer) {
+        if !self.open || area.width < 26 || area.height < 9 {
+            return;
+        }
+        let height = (FILTER_MENU_ITEMS.len() as u16 + 3).min(area.height);
+        let popup = centered_fixed_rect(44, height, area);
+        Clear.render(popup, buf);
+
+        let block = Block::default()
+            .title(" Filter Menu (j/k · Enter · Esc) ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::focused_border_style())
+            .style(theme::modal_bg_style());
+        let inner = block.inner(popup);
+        block.render(popup, buf);
+
+        let lines: Vec<Line<'static>> = FILTER_MENU_ITEMS
+            .iter()
+            .enumerate()
+            .map(|(idx, (hotkey, label))| {
+                let is_sel = idx == self.selected;
+                let row_bg = if is_sel {
+                    theme::MOCHA_SURFACE0
+                } else {
+                    Color::Reset
+                };
+                let row_style = if is_sel {
+                    theme::cursor_row_style()
+                } else {
+                    theme::modal_bg_style()
+                };
+                let is_active_tab = idx < 5 && self.active_tab.index() == idx;
+                let mut spans = vec![
+                    Span::styled("  ", Style::default().bg(row_bg)),
+                    Span::styled(format!("[{hotkey}] "), theme::key_hint_style().bg(row_bg)),
+                    Span::styled((*label).to_string(), row_style),
+                ];
+                if is_active_tab {
+                    spans.push(Span::styled(
+                        "  ✓",
+                        Style::default().fg(theme::MOCHA_GREEN).bg(row_bg),
+                    ));
+                } else if idx == 5 {
+                    if let Some(color) = self.active_color {
+                        spans.push(Span::styled(
+                            format!("  ● {}", color.label()),
+                            Style::default().fg(color.mocha_rgb()).bg(row_bg),
+                        ));
+                    }
+                }
+                Line::from(spans).style(row_style)
+            })
+            .collect();
+
+        Paragraph::new(lines)
+            .style(theme::modal_bg_style())
+            .render(inner, buf);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Help Modal Sections (`?`)
 // ---------------------------------------------------------------------------
 
@@ -487,6 +663,7 @@ pub fn build_help_sections() -> Vec<HelpSection> {
             "Navigation & Tabs",
             vec![
                 HelpEntry::new("1-5", "Switch tabs (All, Pinned, Lists, Archive, Trash)"),
+                HelpEntry::new("h / l / ← / →", "Switch previous / next tab"),
                 HelpEntry::new("Tab / S-Tab", "Next / previous tab"),
                 HelpEntry::new("j / k", "Move across notes and checklist items"),
                 HelpEntry::new("J / K", "Jump directly to next / previous note"),
@@ -532,7 +709,7 @@ pub fn build_help_sections() -> Vec<HelpSection> {
             vec![
                 HelpEntry::new("p", "Toggle pin on focused note"),
                 HelpEntry::new("c", "Open Color Picker modal (Enter sets, f filters)"),
-                HelpEntry::new("f", "Filter stream by color (0 clears filter)"),
+                HelpEntry::new("f", "Open Filter Menu (tabs, color filter, clear)"),
                 HelpEntry::new("a", "Toggle archive on focused note"),
                 HelpEntry::new("D", "Move note to Trash (or permanently delete in Trash)"),
                 HelpEntry::new("u", "Undo last delete / item removal, or restore in Trash"),
@@ -663,5 +840,66 @@ mod tests {
         let s_popup = centered_fixed_rect(64, 5, area);
         assert_eq!(buf2[(s_popup.x, s_popup.y)].bg, Color::Reset);
         assert_eq!(buf2[(s_popup.x + 1, s_popup.y + 1)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn filter_menu_modal_renders_transparent_and_handles_shortcuts() {
+        let mut menu = FilterMenuModal::default();
+        menu.open_with(NoteTab::Pinned, Some(NoteColor::Yellow));
+        assert!(menu.open);
+        assert_eq!(menu.selected, 1);
+
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        for y in 0..area.height {
+            for x in 0..area.width {
+                buf[(x, y)].set_bg(Color::Rgb(15, 15, 15));
+            }
+        }
+        menu.render(area, &mut buf);
+
+        let height = (FILTER_MENU_ITEMS.len() as u16 + 3).min(area.height);
+        let popup = centered_fixed_rect(44, height, area);
+        assert_eq!(buf[(popup.x, popup.y)].bg, Color::Reset);
+        assert_eq!(buf[(popup.x + 1, popup.y + 1)].bg, Color::Reset);
+        assert_eq!(buf[(popup.x + 1, popup.y + 2)].bg, theme::MOCHA_SURFACE0);
+
+        assert_eq!(
+            menu.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)),
+            FilterMenuAction::SelectTab(NoteTab::Lists)
+        );
+        assert!(!menu.open);
+
+        menu.open_with(NoteTab::All, None);
+        assert_eq!(
+            menu.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
+            FilterMenuAction::OpenColorFilter
+        );
+
+        menu.open_with(NoteTab::All, Some(NoteColor::Blue));
+        assert_eq!(
+            menu.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            FilterMenuAction::ClearFilter
+        );
+
+        menu.open_with(NoteTab::All, None);
+        assert_eq!(
+            menu.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)),
+            FilterMenuAction::Close
+        );
+
+        menu.open_with(NoteTab::All, None);
+        assert_eq!(
+            menu.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+            FilterMenuAction::None
+        );
+        assert_eq!(
+            menu.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+            FilterMenuAction::None
+        );
+        assert_eq!(
+            menu.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            FilterMenuAction::SelectTab(NoteTab::Lists)
+        );
     }
 }
