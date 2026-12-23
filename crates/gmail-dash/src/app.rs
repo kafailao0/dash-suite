@@ -55,9 +55,10 @@ use crate::ui::thread::{
     ThreadViewState,
 };
 use crate::ui::{
-    build_help_sections, format_participants, CreateFilterAction, CreateFilterModal,
-    DocsReplyAction, DocsReplyModal, ImagePreviewOverlay, LabelPickerAction, LabelPickerModal,
-    MoveCategoryAction, MoveCategoryModal, SearchModal, SearchModalAction,
+    build_help_sections, format_participants, format_relative_sync, user_label_names,
+    CreateFilterAction, CreateFilterModal, DocsReplyAction, DocsReplyModal, ImagePreviewOverlay,
+    LabelPickerAction, LabelPickerModal, MoveCategoryAction, MoveCategoryModal, SearchModal,
+    SearchModalAction,
 };
 
 /// Nerd Font `nf-md-email` (`󰇮`) icon for kitty-mux pinned tab pills.
@@ -602,10 +603,6 @@ impl App {
                     .map(|t| t.name.as_str())
                     .unwrap_or("Inbox");
 
-                let thread_count = items
-                    .iter()
-                    .filter(|i| matches!(i, InboxItem::Thread(_)))
-                    .count();
                 let unread_count = items
                     .iter()
                     .filter(|i| match i {
@@ -619,11 +616,26 @@ impl App {
                     })
                     .count();
 
-                self.footer.summary = if let Some(ref sq) = self.inbox.server_search_query {
-                    format!("Search \"{sq}\" · {thread_count} threads")
+                let pos = if items.is_empty() {
+                    0
                 } else {
-                    format!("{active_tab_name} · {thread_count} threads ({unread_count} unread)")
+                    (self.inbox.cursor + 1).min(items.len())
                 };
+                self.footer.summary = if let Some(ref sq) = self.inbox.server_search_query {
+                    format!(
+                        "Search \"{sq}\"  ·  {} of {}  ·  {}",
+                        pos,
+                        items.len(),
+                        self.state.layout.label()
+                    )
+                } else {
+                    format!(
+                        "{pos} of {}  ·  {unread_count} unread  ·  {}",
+                        items.len(),
+                        self.state.layout.label()
+                    )
+                };
+                self.footer.right_text = format_relative_sync(self.last_sync_at);
                 self.footer.selected_count = self.inbox.selected_threads.len();
 
                 let focused_item = items.get(self.inbox.cursor);
@@ -656,10 +668,12 @@ impl App {
                     tab_unread_counts: &tab_counts,
                     items: &items,
                     threads: &self.cache.data.threads,
+                    labels: &self.cache.data.labels,
                     layout: self.state.layout,
                     unread_only: self.state.unread_only,
                     syncing: self.pending_syncs > 0,
                     loading_more,
+                    cursor_visible: self.focus.cursor_visible,
                     state: &mut self.inbox,
                 };
                 if let Some(c) = render_inbox(main_area, buf, &mut ctx) {
@@ -686,6 +700,8 @@ impl App {
                         thread,
                         labels: &self.cache.data.labels,
                         reading_width: self.state.reading_width,
+                        syncing: self.pending_syncs > 0,
+                        spinner_tick: self.footer.spinner_tick,
                         parsed_cache: &self.parsed_cache,
                         hyperlinks: &mut self.hyperlinks,
                         state: &mut self.thread_view,
@@ -696,11 +712,13 @@ impl App {
                     }
 
                     self.footer.summary = format!(
-                        "Thread · {} msgs · msg {}/{}",
-                        thread.messages.len(),
+                        "Msg {} of {}  ·  {}%  ·  W:{}",
                         (self.thread_view.focused_msg + 1).min(thread.messages.len()),
-                        thread.messages.len()
+                        thread.messages.len(),
+                        self.thread_view.scroll_percent(),
+                        self.state.reading_width
                     );
+                    self.footer.right_text = format_relative_sync(self.last_sync_at);
                     self.footer.selected_count = 0;
                     self.footer.hints = if self.composer.open {
                         self.composer.footer_hints()
@@ -836,7 +854,12 @@ impl App {
                             .map(|t| TeaserPreview {
                                 sender: format_participants(t),
                                 subject: t.subject().to_string(),
+                                snippet: t.snippet().to_string(),
                                 internal_date_ms: t.latest_internal_date_ms(),
+                                msg_count: t.messages.len(),
+                                has_draft: t.has_draft(),
+                                is_starred: t.is_starred(),
+                                user_labels: user_label_names(t, &self.cache.data.labels, 2),
                             })
                             .collect();
                         items.push(InboxItem::Teaser {

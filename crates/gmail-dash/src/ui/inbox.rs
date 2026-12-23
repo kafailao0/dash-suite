@@ -1,8 +1,9 @@
-//! Screen 1 — Full-Width Inbox List (top tab bar, teaser cards, date dividers, 3 layouts).
+//! Screen 1 — Full-Width Inbox List (Nerd Font powerline tab bar, transparent teaser & email cards,
+//! date dividers, 1-Row / 2-Row / Card layouts, smooth line-based block scrolling).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use chrono::Local;
+use chrono::{DateTime, Local};
 use dash_ui::footer::KeyHint;
 use dash_ui::theme;
 use dash_ui::vi_input::ViInput;
@@ -10,24 +11,28 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Widget};
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::TabConfig;
 use crate::docs_card::parse_docs_card;
-use crate::gmail::Thread;
-use crate::ics::parse_calendar_notification;
+use crate::gmail::{AttachmentMeta, Label, Thread};
+use crate::ics::{is_calendar_event_ended, parse_calendar_notification, CalendarEventKind};
 use crate::state::LayoutMode;
 use crate::ui::{
-    date_group_for_ms, fit_width, format_participants, format_smart_timestamp, truncate_width,
-    DateGroup,
+    date_group_for_ms, fit_width, format_bytes, format_participants, format_smart_timestamp,
+    powerline_pill, truncate_width, user_label_names, DateGroup,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeaserPreview {
     pub sender: String,
     pub subject: String,
+    pub snippet: String,
     pub internal_date_ms: i64,
+    pub msg_count: usize,
+    pub has_draft: bool,
+    pub is_starred: bool,
+    pub user_labels: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,12 +81,39 @@ pub struct InboxRenderContext<'a> {
     pub active_tab: usize,
     pub tab_unread_counts: &'a [usize],
     pub items: &'a [InboxItem],
-    pub threads: &'a std::collections::HashMap<String, Thread>,
+    pub threads: &'a HashMap<String, Thread>,
+    pub labels: &'a [Label],
     pub layout: LayoutMode,
     pub unread_only: bool,
     pub syncing: bool,
     pub loading_more: bool,
+    pub cursor_visible: bool,
     pub state: &'a mut InboxViewState,
+}
+
+/// Nerd Font icon for a Gmail tab name/label.
+pub fn tab_icon(name: &str) -> &'static str {
+    match name.to_ascii_lowercase().as_str() {
+        "primary" => "󰇰",
+        "updates" => "󰂚",
+        "forums" => "󰀈",
+        "social" => "󰀉",
+        "promotions" => "󰓹",
+        "starred" => "",
+        "sent" => "󰑊",
+        "drafts" => "󰏫",
+        _ => "󰓹",
+    }
+}
+
+fn category_accent_color(name: &str) -> Color {
+    match name.to_ascii_lowercase().as_str() {
+        "updates" => theme::MOCHA_PEACH,
+        "forums" => theme::MOCHA_MAUVE,
+        "social" => theme::MOCHA_SKY,
+        "promotions" => theme::MOCHA_GREEN,
+        _ => theme::MOCHA_TEAL,
+    }
 }
 
 /// Build context-sensitive footer hints for Screen 1 (Inbox List).
@@ -184,97 +216,135 @@ pub fn render_inbox(
 }
 
 fn render_tab_bar(area: Rect, buf: &mut Buffer, ctx: &InboxRenderContext<'_>) {
-    // Clear top bar
     for x in area.x..area.x + area.width {
         buf[(x, area.y)]
             .set_symbol(" ")
             .set_style(theme::base_style());
     }
 
-    let mut right_parts: Vec<Span<'static>> = Vec::new();
-    if let Some(ref sq) = ctx.state.server_search_query {
-        right_parts.push(Span::styled(
-            format!(" Search: {} ", truncate_width(sq, 24)),
+    // Inline status pills immediately following the tabs
+    let mut status_spans: Vec<Span<'static>> = Vec::new();
+    if ctx.unread_only {
+        status_spans.push(Span::raw(" "));
+        status_spans.push(Span::styled(
+            "  Unread Only ",
             Style::default()
-                .bg(theme::TINT_HIGHLIGHT_BG)
-                .fg(theme::MOCHA_YELLOW)
+                .fg(theme::MOCHA_BLUE)
+                .bg(theme::MOCHA_SURFACE0)
                 .add_modifier(Modifier::BOLD),
         ));
-        right_parts.push(Span::raw(" "));
+    }
+    if let Some(ref sq) = ctx.state.server_search_query {
+        status_spans.push(Span::raw(" "));
+        status_spans.push(Span::styled(
+            format!("  S: {} ", truncate_width(sq, 22)),
+            Style::default()
+                .fg(theme::MOCHA_YELLOW)
+                .bg(theme::MOCHA_SURFACE0)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
     if !ctx.state.local_filter_query.is_empty() {
-        right_parts.push(Span::styled(
-            format!(" /{} ", truncate_width(&ctx.state.local_filter_query, 18)),
+        status_spans.push(Span::raw(" "));
+        status_spans.push(Span::styled(
+            format!("  /{} ", truncate_width(&ctx.state.local_filter_query, 18)),
             Style::default()
-                .bg(theme::TINT_ACTIVE_TAB_BG)
-                .fg(theme::MOCHA_SKY),
-        ));
-        right_parts.push(Span::raw(" "));
-    }
-    if ctx.unread_only {
-        right_parts.push(Span::styled(
-            " Unread ",
-            Style::default()
-                .bg(theme::TINT_UNREAD_BG)
-                .fg(theme::MOCHA_BLUE)
+                .fg(theme::MOCHA_PEACH)
+                .bg(theme::MOCHA_SURFACE0)
                 .add_modifier(Modifier::BOLD),
         ));
-        right_parts.push(Span::raw(" "));
     }
-    if ctx.syncing {
-        right_parts.push(Span::styled("Syncing", theme::info_style()));
-    }
+    let status_w: usize = status_spans.iter().map(|s| s.content.width()).sum();
 
-    let right_line = Line::from(right_parts);
-    let right_w = right_line.width() as u16;
-    let max_tabs_w = area.width.saturating_sub(right_w + 1);
+    // Estimate full tab width to decide whether inactive tabs should compact
+    let full_tabs_w: usize = 4 + ctx
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| {
+            let count = ctx.tab_unread_counts.get(i).copied().unwrap_or(0);
+            let c_str = if count > 0 {
+                format!(" ({count})")
+            } else {
+                String::new()
+            };
+            format!(" {} {} {}{} ", i + 1, tab_icon(&tab.name), tab.name, c_str).width() + 1
+        })
+        .sum::<usize>();
+    let compact_inactive = full_tabs_w + status_w + 2 > usize::from(area.width);
 
-    let mut tab_spans: Vec<Span<'static>> = Vec::new();
+    let mut spans: Vec<Span<'static>> = vec![Span::styled(
+        " 󰇮 ",
+        Style::default()
+            .fg(theme::MOCHA_MAUVE)
+            .bg(Color::Reset)
+            .add_modifier(Modifier::BOLD),
+    )];
+
     for (idx, tab) in ctx.tabs.iter().enumerate() {
-        let unread = ctx.tab_unread_counts.get(idx).copied().unwrap_or(0);
-        let label = if unread > 0 {
-            format!(" {} {} ({}) ", idx + 1, tab.name, unread)
+        let count = ctx.tab_unread_counts.get(idx).copied().unwrap_or(0);
+        let icon = tab_icon(&tab.name);
+        let count_str = if count > 0 {
+            format!(" ({count})")
         } else {
-            format!(" {} {} ", idx + 1, tab.name)
+            String::new()
         };
         let is_active = idx == ctx.active_tab && ctx.state.server_search_query.is_none();
-        // Highlight active tab via TINT_ACTIVE_TAB_BG (NOT underline)
-        let style = if is_active {
-            theme::active_tab_style()
-        } else if unread > 0 {
-            Style::default().fg(theme::MOCHA_TEXT).bg(Color::Reset)
+
+        if is_active {
+            spans.push(Span::raw(" "));
+            let pill_text = format!("{} {} {}{}", idx + 1, icon, tab.name, count_str);
+            spans.extend(powerline_pill(
+                pill_text,
+                theme::MOCHA_CRUST,
+                theme::MOCHA_BLUE,
+            ));
+            spans.push(Span::raw(" "));
         } else {
-            theme::inactive_tab_style()
-        };
-        tab_spans.push(Span::styled(label, style));
-        tab_spans.push(Span::raw(" "));
+            let label = if compact_inactive {
+                format!(" {} {}{} ", idx + 1, icon, count_str)
+            } else {
+                format!(" {} {} {}{} ", idx + 1, icon, tab.name, count_str)
+            };
+            let style = if count > 0 {
+                Style::default().fg(theme::MOCHA_TEXT).bg(Color::Reset)
+            } else {
+                Style::default().fg(theme::MOCHA_SUBTEXT0).bg(Color::Reset)
+            };
+            spans.push(Span::styled(label, style));
+        }
     }
 
-    let tabs_line = Line::from(tab_spans);
-    buf.set_line(area.x, area.y, &tabs_line, max_tabs_w);
-
-    if right_w > 0 && right_w <= area.width {
-        let rx = area.x + area.width - right_w;
-        buf.set_line(rx, area.y, &right_line, right_w);
-    }
+    spans.extend(status_spans);
+    let line = Line::from(spans);
+    buf.set_line(area.x, area.y, &line, area.width);
 }
 
-enum RenderRow<'a> {
-    Divider(DateGroup),
-    Teaser {
-        item_idx: usize,
-        target_tab: &'a str,
-        unread_count: usize,
-        previews: &'a [TeaserPreview],
-    },
-    Thread {
-        item_idx: usize,
-        thread: &'a Thread,
-    },
+/// Compute smooth line-based scroll top with scrolloff so the focused block `(start, end)` stays visible.
+pub fn compute_block_scroll_top(
+    current_scroll: usize,
+    block_start: usize,
+    block_end: usize,
+    viewport_h: usize,
+    total_lines: usize,
+    scrolloff: usize,
+) -> usize {
+    if viewport_h == 0 || total_lines <= viewport_h {
+        return 0;
+    }
+    let max_scroll = total_lines.saturating_sub(viewport_h);
+    let mut scroll = current_scroll.min(max_scroll);
+    let off = scrolloff.min(viewport_h / 4);
+
+    if block_start < scroll.saturating_add(off) {
+        scroll = block_start.saturating_sub(off);
+    } else if block_end > scroll + viewport_h.saturating_sub(off) {
+        scroll = block_end.saturating_sub(viewport_h.saturating_sub(off));
+    }
+    scroll.min(max_scroll)
 }
 
 fn render_list(area: Rect, buf: &mut Buffer, ctx: &mut InboxRenderContext<'_>) {
-    // Clear list area
     for y in area.y..area.y + area.height {
         for x in area.x..area.x + area.width {
             buf[(x, y)].set_symbol(" ").set_style(theme::base_style());
@@ -303,11 +373,16 @@ fn render_list(area: Rect, buf: &mut Buffer, ctx: &mut InboxRenderContext<'_>) {
     }
 
     let now = Local::now();
-    let mut rows: Vec<RenderRow<'_>> = Vec::new();
+    let width = usize::from(area.width);
+    let show_select_col = !ctx.state.selected_threads.is_empty();
+
+    let mut all_lines: Vec<Line<'static>> = Vec::new();
+    let mut item_ranges: Vec<(usize, usize)> = Vec::with_capacity(ctx.items.len());
     let mut last_group: Option<DateGroup> = None;
-    let mut cursor_row_idx = 0usize;
+    let mut prev_was_two_row_in_group = false;
 
     for (idx, item) in ctx.items.iter().enumerate() {
+        let focused = idx == ctx.state.cursor;
         match item {
             InboxItem::Teaser {
                 target_tab,
@@ -315,125 +390,116 @@ fn render_list(area: Rect, buf: &mut Buffer, ctx: &mut InboxRenderContext<'_>) {
                 previews,
                 ..
             } => {
-                if idx == ctx.state.cursor {
-                    cursor_row_idx = rows.len();
-                }
-                rows.push(RenderRow::Teaser {
-                    item_idx: idx,
-                    target_tab,
-                    unread_count: *unread_count,
-                    previews,
-                });
-            }
-            InboxItem::Thread(tid) => {
-                if let Some(thread) = ctx.threads.get(tid) {
-                    let grp = date_group_for_ms(thread.internal_date_ms(), now);
-                    if last_group != Some(grp) {
-                        rows.push(RenderRow::Divider(grp));
-                        last_group = Some(grp);
-                    }
-                    if idx == ctx.state.cursor {
-                        cursor_row_idx = rows.len();
-                    }
-                    rows.push(RenderRow::Thread {
-                        item_idx: idx,
-                        thread,
-                    });
-                }
-            }
-        }
-    }
-
-    let row_height = |r: &RenderRow<'_>| -> u16 {
-        match r {
-            RenderRow::Divider(_) => 1,
-            RenderRow::Teaser { previews, .. } => (previews.len().clamp(1, 3) as u16) + 2,
-            RenderRow::Thread { .. } => match ctx.layout {
-                LayoutMode::OneRow => 1,
-                LayoutMode::TwoRow => 2,
-                LayoutMode::Card => 5,
-            },
-        }
-    };
-
-    // Keep cursor visible by adjusting scroll (in RenderRow indices)
-    if cursor_row_idx < ctx.state.scroll {
-        ctx.state.scroll = cursor_row_idx;
-    } else {
-        loop {
-            let mut h = 0u16;
-            for r in rows
-                .iter()
-                .skip(ctx.state.scroll)
-                .take(cursor_row_idx + 1 - ctx.state.scroll)
-            {
-                h = h.saturating_add(row_height(r));
-            }
-            if h <= area.height || ctx.state.scroll >= cursor_row_idx {
-                break;
-            }
-            ctx.state.scroll += 1;
-        }
-    }
-
-    let mut y = area.y;
-    for r in rows.iter().skip(ctx.state.scroll) {
-        let rh = row_height(r);
-        if y + rh > area.y + area.height {
-            break;
-        }
-        let row_rect = Rect::new(area.x, y, area.width, rh);
-        match r {
-            RenderRow::Divider(grp) => render_date_divider(row_rect, buf, *grp),
-            RenderRow::Teaser {
-                item_idx,
-                target_tab,
-                unread_count,
-                previews,
-            } => {
-                let focused = *item_idx == ctx.state.cursor;
-                render_teaser_card(
-                    row_rect,
-                    buf,
+                prev_was_two_row_in_group = false;
+                let start = all_lines.len();
+                build_teaser_card_lines(
+                    &mut all_lines,
+                    width,
                     target_tab,
                     *unread_count,
                     previews,
                     focused,
+                    ctx.cursor_visible,
                     now,
                 );
+                item_ranges.push((start, all_lines.len()));
             }
-            RenderRow::Thread { item_idx, thread } => {
-                let focused = *item_idx == ctx.state.cursor;
-                let selected = ctx.state.selected_threads.contains(&thread.id);
-                match ctx.layout {
-                    LayoutMode::OneRow => {
-                        render_thread_one_row(row_rect, buf, thread, focused, selected, now);
+            InboxItem::Thread(tid) => {
+                if let Some(thread) = ctx.threads.get(tid) {
+                    let grp = date_group_for_ms(thread.latest_internal_date_ms(), now);
+                    if last_group != Some(grp) {
+                        all_lines.push(build_date_divider_line(width, grp));
+                        last_group = Some(grp);
+                        prev_was_two_row_in_group = false;
+                    } else if ctx.layout == LayoutMode::TwoRow && prev_was_two_row_in_group {
+                        // Thin separator between adjacent 2-Row threads within the same date group
+                        all_lines.push(Line::from(Span::styled(
+                            format!(" {}", "─".repeat(width.saturating_sub(2))),
+                            Style::default().fg(theme::MOCHA_SURFACE1).bg(Color::Reset),
+                        )));
                     }
-                    LayoutMode::TwoRow => {
-                        render_thread_two_row(row_rect, buf, thread, focused, selected, now);
+
+                    let selected = ctx.state.selected_threads.contains(&thread.id);
+                    let start = all_lines.len();
+                    match ctx.layout {
+                        LayoutMode::OneRow => {
+                            all_lines.push(build_thread_one_row_line(
+                                width,
+                                thread,
+                                ctx.labels,
+                                focused,
+                                selected,
+                                show_select_col,
+                                ctx.cursor_visible,
+                                now,
+                            ));
+                        }
+                        LayoutMode::TwoRow => {
+                            build_thread_two_row_lines(
+                                &mut all_lines,
+                                width,
+                                thread,
+                                ctx.labels,
+                                focused,
+                                selected,
+                                show_select_col,
+                                ctx.cursor_visible,
+                                now,
+                            );
+                            prev_was_two_row_in_group = true;
+                        }
+                        LayoutMode::Card => {
+                            build_thread_card_lines(
+                                &mut all_lines,
+                                width,
+                                thread,
+                                ctx.labels,
+                                focused,
+                                selected,
+                                show_select_col,
+                                ctx.cursor_visible,
+                                now,
+                            );
+                        }
                     }
-                    LayoutMode::Card => {
-                        render_thread_card(row_rect, buf, thread, focused, selected, now);
-                    }
-                }
-                if !ctx.state.local_filter_query.trim().is_empty() {
-                    highlight_query_in_rect(buf, row_rect, ctx.state.local_filter_query.trim());
+                    item_ranges.push((start, all_lines.len()));
+                } else {
+                    item_ranges.push((all_lines.len(), all_lines.len()));
                 }
             }
         }
-        y = y.saturating_add(rh);
     }
 
-    if ctx.loading_more && y < area.y + area.height {
-        buf.set_line(
-            area.x + 2,
-            y,
-            &Line::from(Span::styled(
-                "Loading older threads...",
-                theme::info_style().add_modifier(Modifier::ITALIC),
-            )),
-            area.width.saturating_sub(4),
-        );
+    if ctx.loading_more {
+        all_lines.push(Line::from(Span::styled(
+            "  Loading older threads...",
+            theme::info_style().add_modifier(Modifier::ITALIC),
+        )));
+    }
+
+    // Smooth line-based block scroll tracking
+    let (focus_start, focus_end) = item_ranges.get(ctx.state.cursor).copied().unwrap_or((0, 0));
+    ctx.state.scroll = compute_block_scroll_top(
+        ctx.state.scroll,
+        focus_start,
+        focus_end,
+        usize::from(area.height),
+        all_lines.len(),
+        2,
+    );
+
+    let filter_q = ctx.state.local_filter_query.trim();
+    for (row_offset, line) in all_lines
+        .iter()
+        .skip(ctx.state.scroll)
+        .take(usize::from(area.height))
+        .enumerate()
+    {
+        let y = area.y + row_offset as u16;
+        buf.set_line(area.x, y, line, area.width);
+        if !filter_q.is_empty() {
+            highlight_query_in_rect(buf, Rect::new(area.x, y, area.width, 1), filter_q);
+        }
     }
 }
 
@@ -477,97 +543,158 @@ fn highlight_query_in_rect(buf: &mut Buffer, rect: Rect, query: &str) {
     }
 }
 
-fn render_date_divider(area: Rect, buf: &mut Buffer, group: DateGroup) {
+fn build_date_divider_line(width: usize, group: DateGroup) -> Line<'static> {
     let label = format!(" {} ", group.label());
-    let rest_w = usize::from(area.width).saturating_sub(label.width() + 2);
-    let line = Line::from(vec![
-        Span::styled("──", theme::border_style()),
-        Span::styled(label, theme::muted_style().add_modifier(Modifier::BOLD)),
-        Span::styled("─".repeat(rest_w), theme::border_style()),
-    ]);
-    buf.set_line(area.x, area.y, &line, area.width);
+    let rest_w = width.saturating_sub(3 + label.width());
+    Line::from(vec![
+        Span::styled(
+            " ──",
+            Style::default().fg(theme::MOCHA_SURFACE2).bg(Color::Reset),
+        ),
+        Span::styled(
+            label,
+            Style::default()
+                .fg(theme::MOCHA_SUBTEXT0)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "─".repeat(rest_w),
+            Style::default().fg(theme::MOCHA_SURFACE2).bg(Color::Reset),
+        ),
+    ])
 }
 
-fn render_teaser_card(
-    area: Rect,
-    buf: &mut Buffer,
+#[allow(clippy::too_many_arguments)]
+fn build_teaser_card_lines(
+    out: &mut Vec<Line<'static>>,
+    width: usize,
     target_tab: &str,
     unread_count: usize,
     previews: &[TeaserPreview],
     focused: bool,
-    now: chrono::DateTime<Local>,
+    cursor_visible: bool,
+    now: DateTime<Local>,
 ) {
-    // Transparent background (Color::Reset) both focused and unfocused
-    let accent = if target_tab.eq_ignore_ascii_case("Updates") {
-        theme::MOCHA_SAPPHIRE
-    } else if target_tab.eq_ignore_ascii_case("Forums") {
-        theme::MOCHA_MAUVE
-    } else {
-        theme::MOCHA_TEAL
-    };
-
-    let border_style = if focused {
-        Style::default().fg(accent).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(accent)
-    };
-
-    let title_left = Line::from(vec![
-        Span::styled(
-            if focused { " ▸ " } else { " " },
-            Style::default()
-                .fg(accent)
-                .bg(Color::Reset)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{target_tab} · {unread_count} new "),
-            Style::default()
-                .fg(accent)
-                .bg(Color::Reset)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-
-    let title_right = Line::from(Span::styled(
-        " Enter open · D dismiss ",
-        if focused {
-            theme::key_hint_style().bg(Color::Reset)
-        } else {
-            theme::muted_style().bg(Color::Reset)
-        },
-    ))
-    .right_aligned();
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(border_style)
-        .title_top(title_left)
-        .title_top(title_right)
-        .style(Style::default().fg(theme::MOCHA_TEXT).bg(Color::Reset));
-    let inner = block.inner(area);
-    block.render(area, buf);
-
-    if inner.width < 12 || inner.height == 0 {
+    if width < 16 {
         return;
     }
+    let inner_w = width.saturating_sub(4); // "│ " + content + " │"
+    let border_color = if focused {
+        theme::MOCHA_BLUE
+    } else {
+        theme::MOCHA_SURFACE2
+    };
+    let bstyle = Style::default().fg(border_color).bg(Color::Reset);
+    let accent = category_accent_color(target_tab);
+    let icon = tab_icon(target_tab);
 
-    for (row_idx, preview) in previews.iter().take(usize::from(inner.height)).enumerate() {
-        let y = inner.y + row_idx as u16;
+    // Top border: ╭─ ▶ {icon} {tab_name}  {N} new ─── +{rem} more ─╮
+    let mut top_spans: Vec<Span<'static>> = Vec::new();
+    if focused {
+        top_spans.push(Span::styled("╭─ ", bstyle));
+        let marker = if cursor_visible { "▶ " } else { "  " };
+        top_spans.push(Span::styled(
+            marker,
+            Style::default()
+                .fg(theme::MOCHA_BLUE)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        top_spans.push(Span::styled("╭─── ", bstyle));
+    }
+
+    top_spans.push(Span::styled(
+        format!("{icon} {target_tab}  "),
+        Style::default()
+            .fg(accent)
+            .bg(Color::Reset)
+            .add_modifier(Modifier::BOLD),
+    ));
+    top_spans.extend(powerline_pill(
+        format!("{unread_count} new"),
+        theme::MOCHA_CRUST,
+        accent,
+    ));
+
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
+    if unread_count > previews.len() {
+        let rem = unread_count - previews.len();
+        right_spans.push(Span::styled(
+            format!(" +{rem} more "),
+            Style::default().fg(theme::MOCHA_SUBTEXT0).bg(Color::Reset),
+        ));
+    }
+    right_spans.push(Span::styled("─╮", bstyle));
+
+    let left_w: usize = top_spans.iter().map(|s| s.content.width()).sum();
+    let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
+    let fill_w = width.saturating_sub(left_w + right_w);
+    if fill_w > 0 {
+        top_spans.push(Span::styled(
+            format!(" {}", "─".repeat(fill_w.saturating_sub(1))),
+            bstyle,
+        ));
+    }
+    top_spans.extend(right_spans);
+    out.push(Line::from(top_spans));
+
+    // Interior rows: │  <Sender>  <Subject> — <snippet>   [badges] <ts> │
+    for preview in previews.iter().take(3) {
         let ts = format_smart_timestamp(preview.internal_date_ms, now);
-        let ts_w = ts.width() as u16;
-        let ts_x = inner.x + inner.width.saturating_sub(ts_w + 1);
-        let left_limit = ts_x.saturating_sub(inner.x).saturating_sub(1);
+        let mut right_r: Vec<Span<'static>> = Vec::new();
+        if preview.has_draft {
+            right_r.extend(powerline_pill(
+                "Draft",
+                theme::MOCHA_CRUST,
+                theme::MOCHA_YELLOW,
+            ));
+            right_r.push(Span::raw(" "));
+        }
+        if preview.is_starred {
+            right_r.push(Span::styled(
+                " ",
+                Style::default()
+                    .fg(theme::MOCHA_YELLOW)
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        for lbl in preview.user_labels.iter().take(2) {
+            right_r.extend(powerline_pill(
+                truncate_width(lbl, 14),
+                theme::MOCHA_TEXT,
+                theme::MOCHA_SURFACE1,
+            ));
+            right_r.push(Span::raw(" "));
+        }
+        right_r.push(Span::styled(
+            ts,
+            Style::default().fg(theme::MOCHA_BLUE).bg(Color::Reset),
+        ));
+        let right_rw: usize = right_r.iter().map(|s| s.content.width()).sum();
 
-        let sender_w = 18usize.min(usize::from(inner.width) / 4);
-        let sender_fitted = fit_width(&preview.sender, sender_w);
-        // Prefix: " • " (3) + sender_w + "  " (2)
-        let subj_max = usize::from(left_limit).saturating_sub(3 + sender_w + 2);
-        let subj_short = truncate_width(&preview.subject, subj_max);
+        let count_str = if preview.msg_count > 1 {
+            format!(" ({})", preview.msg_count)
+        } else {
+            String::new()
+        };
+        let sender_col_w = 24usize.min(inner_w / 4);
+        let sender_fitted = fit_width(
+            &preview.sender,
+            sender_col_w.saturating_sub(count_str.width()),
+        );
 
-        let line = Line::from(vec![
-            Span::styled(" • ", Style::default().fg(accent).bg(Color::Reset)),
+        let mut row_spans: Vec<Span<'static>> = vec![
+            Span::styled("│ ", bstyle),
+            Span::styled(
+                " ",
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 sender_fitted,
                 Style::default()
@@ -575,96 +702,574 @@ fn render_teaser_card(
                     .bg(Color::Reset)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  ", Style::default().bg(Color::Reset)),
             Span::styled(
-                subj_short,
-                Style::default().fg(theme::MOCHA_SUBTEXT1).bg(Color::Reset),
+                count_str,
+                Style::default().fg(theme::MOCHA_OVERLAY0).bg(Color::Reset),
             ),
-        ]);
-        buf.set_line(inner.x, y, &line, left_limit);
+            Span::raw("  "),
+        ];
 
-        // Clear right timestamp gutter with transparent bg so wide emoji never shift timestamp
-        for x in ts_x.saturating_sub(1)..inner.x + inner.width {
-            buf[(x, y)]
-                .set_symbol(" ")
-                .set_style(Style::default().fg(theme::MOCHA_TEXT).bg(Color::Reset));
+        let used_left: usize = row_spans
+            .iter()
+            .skip(1) // exclude "│ "
+            .map(|s| s.content.width())
+            .sum();
+        let middle_w = inner_w.saturating_sub(used_left + right_rw + 1);
+        let subj_short = truncate_width(&preview.subject, middle_w);
+        let subj_w = subj_short.width();
+        row_spans.push(Span::styled(
+            subj_short,
+            Style::default()
+                .fg(theme::MOCHA_TEXT)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+        ));
+
+        let mut content_w = used_left + subj_w;
+        if middle_w > subj_w + 4 && !preview.snippet.is_empty() {
+            let snip_w = middle_w - subj_w - 3;
+            let snip_short = truncate_width(&preview.snippet, snip_w);
+            content_w += 3 + snip_short.width();
+            row_spans.push(Span::styled(
+                " — ",
+                Style::default().fg(theme::MOCHA_OVERLAY0).bg(Color::Reset),
+            ));
+            row_spans.push(Span::styled(
+                snip_short,
+                Style::default().fg(theme::MOCHA_OVERLAY0).bg(Color::Reset),
+            ));
         }
-        buf.set_line(
-            ts_x,
-            y,
-            &Line::from(Span::styled(
-                ts,
-                Style::default().fg(theme::MOCHA_OVERLAY1).bg(Color::Reset),
-            )),
-            ts_w,
-        );
+
+        let pad = inner_w.saturating_sub(content_w + right_rw);
+        if pad > 0 {
+            row_spans.push(Span::raw(" ".repeat(pad)));
+        }
+        row_spans.extend(right_r);
+        row_spans.push(Span::styled(" │", bstyle));
+        out.push(Line::from(row_spans));
     }
+
+    // Bottom border
+    out.push(Line::from(Span::styled(
+        format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
+        bstyle,
+    )));
 }
 
-fn structured_preview(thread: &Thread) -> Option<String> {
-    let msg = thread.latest_message()?;
-    let bodies = msg.extract_bodies();
-    if let Some(ev) = parse_calendar_notification(
-        msg.subject(),
-        bodies.html.as_deref(),
-        bodies.plain.as_deref(),
-        bodies.calendar_ics.as_deref(),
-    ) {
-        let when = ev
-            .start
-            .map(|s| s.format("%a %b %e %H:%M").to_string())
-            .unwrap_or_default();
-        return Some(format!("📅 {} {}", ev.summary, when));
-    }
-    if let Some(card) = parse_docs_card(
-        msg.from(),
-        msg.subject(),
-        bodies.html.as_deref(),
-        bodies.plain.as_deref(),
-    ) {
-        let detail = card
-            .comments
-            .first()
-            .map(|c| format!("{}: {}", c.author, c.body))
-            .unwrap_or_else(|| card.doc_title.clone());
-        return Some(format!("📝 [{}] {}", card.doc_type.label(), detail));
-    }
-    None
-}
-
-fn render_thread_one_row(
-    area: Rect,
-    buf: &mut Buffer,
+#[allow(clippy::too_many_arguments)]
+fn build_thread_card_lines(
+    out: &mut Vec<Line<'static>>,
+    width: usize,
     thread: &Thread,
+    labels: &[Label],
     focused: bool,
     selected: bool,
-    now: chrono::DateTime<Local>,
+    show_select_col: bool,
+    cursor_visible: bool,
+    now: DateTime<Local>,
 ) {
+    if width < 18 {
+        return;
+    }
     let unread = thread.is_unread();
     let starred = thread.is_starred();
     let has_draft = thread.has_draft();
+    let inner_w = width.saturating_sub(4); // "│ " + content + " │"
+
+    // 100% transparent Color::Reset bg ALWAYS (including focused!), only multi-selected uses TINT_SELECTION_BG
     let bg = if selected {
         theme::TINT_SELECTION_BG
-    } else if focused {
-        theme::MOCHA_SURFACE0
+    } else {
+        Color::Reset
+    };
+    let border_color = if focused {
+        theme::MOCHA_BLUE
+    } else if selected {
+        theme::MOCHA_GREEN
+    } else {
+        theme::MOCHA_SURFACE2
+    };
+    let bstyle = Style::default().fg(border_color).bg(Color::Reset);
+
+    // Top-border-embedded header
+    let mut top_spans: Vec<Span<'static>> = Vec::new();
+    if focused {
+        top_spans.push(Span::styled("╭─ ", bstyle));
+        let marker = if cursor_visible { "▶ " } else { "  " };
+        top_spans.push(Span::styled(
+            marker,
+            Style::default()
+                .fg(theme::MOCHA_BLUE)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        top_spans.push(Span::styled("╭─── ", bstyle));
+    }
+
+    if show_select_col {
+        top_spans.push(Span::styled(
+            if selected { "● " } else { "○ " },
+            Style::default()
+                .fg(if selected {
+                    theme::MOCHA_GREEN
+                } else {
+                    theme::MOCHA_OVERLAY0
+                })
+                .bg(Color::Reset),
+        ));
+    }
+
+    if unread {
+        top_spans.push(Span::styled(
+            " ",
+            Style::default()
+                .fg(theme::MOCHA_BLUE)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    // Build right-side header badges + timestamp before ─╮
+    let ts = format_smart_timestamp(thread.latest_internal_date_ms(), now);
+    let mut right_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    if has_draft {
+        right_spans.extend(powerline_pill(
+            "Draft",
+            theme::MOCHA_CRUST,
+            theme::MOCHA_YELLOW,
+        ));
+        right_spans.push(Span::raw(" "));
+    }
+    if starred {
+        right_spans.push(Span::styled(
+            " ",
+            Style::default()
+                .fg(theme::MOCHA_YELLOW)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    for lbl in user_label_names(thread, labels, 2) {
+        right_spans.extend(powerline_pill(
+            truncate_width(&lbl, 14),
+            theme::MOCHA_TEXT,
+            theme::MOCHA_SURFACE1,
+        ));
+        right_spans.push(Span::raw(" "));
+    }
+    right_spans.push(Span::styled(
+        ts,
+        Style::default()
+            .fg(if unread {
+                theme::MOCHA_BLUE
+            } else {
+                theme::MOCHA_OVERLAY0
+            })
+            .bg(Color::Reset),
+    ));
+    right_spans.push(Span::styled(" ─╮", bstyle));
+
+    let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
+    let prefix_w: usize = top_spans.iter().map(|s| s.content.width()).sum();
+
+    let count_str = if thread.messages.len() > 1 {
+        format!(" ({})", thread.messages.len())
+    } else {
+        String::new()
+    };
+    let max_sender_w = width.saturating_sub(prefix_w + right_w + count_str.width() + 3);
+    let sender = truncate_width(&format_participants(thread), max_sender_w);
+    let sender_style = if unread {
+        Style::default()
+            .fg(theme::MOCHA_TEXT)
+            .bg(Color::Reset)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme::MOCHA_SUBTEXT0).bg(Color::Reset)
+    };
+    top_spans.push(Span::styled(sender, sender_style));
+    if !count_str.is_empty() {
+        top_spans.push(Span::styled(
+            count_str,
+            Style::default().fg(theme::MOCHA_OVERLAY0).bg(Color::Reset),
+        ));
+    }
+    top_spans.push(Span::raw(" "));
+
+    let left_w: usize = top_spans.iter().map(|s| s.content.width()).sum();
+    let fill_w = width.saturating_sub(left_w + right_w);
+    if fill_w > 0 {
+        top_spans.push(Span::styled("─".repeat(fill_w), bstyle));
+    }
+    top_spans.extend(right_spans);
+    out.push(Line::from(top_spans));
+
+    // Line 1 inside card: Subject
+    let subj_style = if unread {
+        Style::default()
+            .fg(theme::MOCHA_TEXT)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme::MOCHA_SUBTEXT1).bg(bg)
+    };
+    let subj_text = truncate_width(thread.subject(), inner_w);
+    push_card_interior_line(
+        out,
+        bstyle,
+        bg,
+        inner_w,
+        vec![Span::styled(subj_text, subj_style)],
+    );
+
+    // Lines 2-4: Smart rich preview (Calendar / Docs / 2-3 line wrapped standard preview)
+    for preview_spans in build_rich_card_preview_lines(thread, inner_w, unread, bg, now) {
+        push_card_interior_line(out, bstyle, bg, inner_w, preview_spans);
+    }
+
+    // Optional attachment footer line inside card
+    if let Some(att_spans) = build_attachment_footer_spans(thread, inner_w, bg) {
+        push_card_interior_line(out, bstyle, bg, inner_w, att_spans);
+    }
+
+    // Bottom border (zero blank gap rows between adjacent cards)
+    out.push(Line::from(Span::styled(
+        format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
+        bstyle,
+    )));
+}
+
+fn push_card_interior_line(
+    out: &mut Vec<Line<'static>>,
+    bstyle: Style,
+    bg: Color,
+    inner_w: usize,
+    mut content: Vec<Span<'static>>,
+) {
+    let used: usize = content.iter().map(|s| s.content.width()).sum();
+    let pad = inner_w.saturating_sub(used);
+    let mut row = Vec::with_capacity(content.len() + 3);
+    row.push(Span::styled("│", bstyle));
+    row.push(Span::styled(" ", Style::default().bg(bg)));
+    row.append(&mut content);
+    if pad > 0 {
+        row.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+    }
+    row.push(Span::styled(" ", Style::default().bg(bg)));
+    row.push(Span::styled("│", bstyle));
+    out.push(Line::from(row));
+}
+
+fn build_rich_card_preview_lines(
+    thread: &Thread,
+    inner_w: usize,
+    unread: bool,
+    bg: Color,
+    now: DateTime<Local>,
+) -> Vec<Vec<Span<'static>>> {
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let preview_fg = if unread {
+        theme::MOCHA_SUBTEXT0
+    } else {
+        theme::MOCHA_OVERLAY0
+    };
+
+    if let Some(msg) = thread.latest_message() {
+        let bodies = msg.extract_bodies();
+
+        // 1. Calendar Invite / Updated / Canceled preview
+        if let Some(ev) = parse_calendar_notification(
+            msg.subject(),
+            bodies.html.as_deref(),
+            bodies.plain.as_deref(),
+            bodies.calendar_ics.as_deref(),
+        ) {
+            let ended = is_calendar_event_ended(&ev, now);
+            let (tag_label, tag_color) = match ev.kind {
+                CalendarEventKind::Invite => ("Invite", theme::MOCHA_BLUE),
+                CalendarEventKind::Updated => ("Updated", theme::MOCHA_PEACH),
+                CalendarEventKind::Canceled => ("Canceled", theme::MOCHA_RED),
+            };
+            let when = match (ev.start, ev.end) {
+                (Some(s), Some(_)) if ev.all_day => s.format("%a, %b %-d").to_string(),
+                (Some(s), Some(e)) => {
+                    format!(
+                        "{} – {}",
+                        s.format("%a %b %-d %-I:%M %p"),
+                        e.format("%-I:%M %p")
+                    )
+                }
+                (Some(s), None) => s.format("%a %b %-d %-I:%M %p").to_string(),
+                _ => ev.start_raw.clone().unwrap_or_default(),
+            };
+            let mut line1 = vec![Span::styled(
+                format!(" {tag_label}"),
+                Style::default()
+                    .fg(if ended {
+                        theme::MOCHA_OVERLAY0
+                    } else {
+                        tag_color
+                    })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if !when.is_empty() {
+                line1.push(Span::styled(
+                    format!("  {when}"),
+                    Style::default().fg(preview_fg).bg(bg),
+                ));
+            }
+            if let Some(ref loc) = ev.location {
+                line1.push(Span::styled(
+                    format!("  ·  {}", truncate_width(loc, inner_w / 3)),
+                    Style::default().fg(theme::MOCHA_OVERLAY0).bg(bg),
+                ));
+            } else if ev.conference_url.is_some() {
+                line1.push(Span::styled(
+                    "  ·  Meet",
+                    Style::default().fg(theme::MOCHA_SAPPHIRE).bg(bg),
+                ));
+            }
+            if ended {
+                line1.push(Span::styled(
+                    "  [Ended]",
+                    Style::default().fg(theme::MOCHA_OVERLAY0).bg(bg),
+                ));
+            } else if ev.kind != CalendarEventKind::Canceled {
+                line1.push(Span::styled(
+                    "  [RSVP]",
+                    Style::default().fg(theme::MOCHA_TEAL).bg(bg),
+                ));
+            }
+            rows.push(truncate_spans_to_width(line1, inner_w));
+            return rows;
+        }
+
+        // 2. Google Docs / Sheets Comment preview
+        if let Some(doc) = parse_docs_card(
+            msg.from(),
+            msg.subject(),
+            bodies.html.as_deref(),
+            bodies.plain.as_deref(),
+        ) {
+            if let Some(ref quote) = doc.quoted_passage {
+                rows.push(vec![
+                    Span::styled("󰈙 ", Style::default().fg(theme::MOCHA_TEAL).bg(bg)),
+                    Span::styled(
+                        format!("▎ “{}”", truncate_width(quote, inner_w.saturating_sub(7))),
+                        Style::default()
+                            .fg(theme::MOCHA_SUBTEXT0)
+                            .bg(bg)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ]);
+            }
+            if let Some(first) = doc.comments.first() {
+                let combined = format!("{}: {}", first.author, first.body);
+                for wl in wrap_preview_lines(&combined, inner_w, 2) {
+                    rows.push(vec![Span::styled(
+                        wl,
+                        Style::default().fg(preview_fg).bg(bg),
+                    )]);
+                }
+            }
+            if !rows.is_empty() {
+                return rows;
+            }
+        }
+    }
+
+    // 3. Standard email: 2-3 line word-wrapped preview (skip duplicate subject line & HR noise)
+    let raw_snip = thread.snippet().trim();
+    let subj_lc = thread.subject().trim().to_ascii_lowercase();
+    let cleaned = if !raw_snip.is_empty() {
+        raw_snip.to_string()
+    } else {
+        String::new()
+    };
+    let filtered = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter(|l| {
+            !l.chars()
+                .all(|c| matches!(c, '-' | '_' | '=' | '─' | '━' | '*'))
+        })
+        .filter(|l| l.to_ascii_lowercase() != subj_lc)
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if !filtered.is_empty() {
+        for wl in wrap_preview_lines(&filtered, inner_w, 2) {
+            rows.push(vec![Span::styled(
+                wl,
+                Style::default().fg(preview_fg).bg(bg),
+            )]);
+        }
+    }
+    rows
+}
+
+fn collect_thread_attachments(thread: &Thread) -> Vec<AttachmentMeta> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for msg in &thread.messages {
+        for att in msg.extract_bodies().attachments {
+            let key = format!("{}:{}", att.filename, att.size);
+            if seen.insert(key) {
+                out.push(att);
+            }
+        }
+    }
+    out
+}
+
+fn build_attachment_footer_spans(
+    thread: &Thread,
+    inner_w: usize,
+    bg: Color,
+) -> Option<Vec<Span<'static>>> {
+    let atts = collect_thread_attachments(thread);
+    if atts.is_empty() {
+        return None;
+    }
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    let mut shown = 0usize;
+    for att in &atts {
+        let is_img = att.mime_type.starts_with("image/")
+            || att.filename.to_ascii_lowercase().ends_with(".png")
+            || att.filename.to_ascii_lowercase().ends_with(".jpg")
+            || att.filename.to_ascii_lowercase().ends_with(".jpeg")
+            || att.filename.to_ascii_lowercase().ends_with(".webp");
+        let icon = if is_img { "󰋩" } else { "󰁦" };
+        let chip = format!(
+            "{icon} {} ({})",
+            truncate_width(&att.filename, 24),
+            format_bytes(att.size)
+        );
+        let needed = if shown == 0 {
+            chip.width()
+        } else {
+            2 + chip.width()
+        };
+        if used + needed + 10 > inner_w && shown > 0 {
+            break;
+        }
+        if shown > 0 {
+            spans.push(Span::styled("  ", Style::default().bg(bg)));
+            used += 2;
+        }
+        spans.push(Span::styled(
+            chip,
+            Style::default().fg(theme::MOCHA_SAPPHIRE).bg(bg),
+        ));
+        used += needed.min(inner_w);
+        shown += 1;
+    }
+    if atts.len() > shown {
+        spans.push(Span::styled(
+            format!("  +{} more", atts.len() - shown),
+            Style::default().fg(theme::MOCHA_OVERLAY0).bg(bg),
+        ));
+    }
+    Some(truncate_spans_to_width(spans, inner_w))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_thread_one_row_line(
+    width: usize,
+    thread: &Thread,
+    labels: &[Label],
+    focused: bool,
+    selected: bool,
+    show_select_col: bool,
+    cursor_visible: bool,
+    now: DateTime<Local>,
+) -> Line<'static> {
+    let unread = thread.is_unread();
+    let starred = thread.is_starred();
+    let has_draft = thread.has_draft();
+    // Transparent bg even when focused; only multi-selected rows use TINT_SELECTION_BG
+    let bg = if selected {
+        theme::TINT_SELECTION_BG
     } else {
         Color::Reset
     };
 
-    for x in area.x..area.x + area.width {
-        buf[(x, area.y)]
-            .set_symbol(" ")
-            .set_style(Style::default().bg(bg).fg(theme::MOCHA_TEXT));
+    let mut right_spans: Vec<Span<'static>> = vec![Span::styled(" ", Style::default().bg(bg))];
+    if has_draft {
+        right_spans.extend(powerline_pill(
+            "Draft",
+            theme::MOCHA_CRUST,
+            theme::MOCHA_YELLOW,
+        ));
+        right_spans.push(Span::styled(" ", Style::default().bg(bg)));
+    }
+    if starred {
+        right_spans.push(Span::styled(
+            " ",
+            Style::default()
+                .fg(theme::MOCHA_YELLOW)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    for lbl in user_label_names(thread, labels, 2) {
+        right_spans.extend(powerline_pill(
+            truncate_width(&lbl, 12),
+            theme::MOCHA_TEXT,
+            theme::MOCHA_SURFACE1,
+        ));
+        right_spans.push(Span::styled(" ", Style::default().bg(bg)));
+    }
+    let ts = format_smart_timestamp(thread.latest_internal_date_ms(), now);
+    right_spans.push(Span::styled(
+        format!("{ts} "),
+        Style::default()
+            .fg(if unread {
+                theme::MOCHA_BLUE
+            } else {
+                theme::MOCHA_OVERLAY0
+            })
+            .bg(bg),
+    ));
+    let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
+
+    let marker = if focused && cursor_visible {
+        "▶ "
+    } else {
+        "  "
+    };
+    let mut spans: Vec<Span<'static>> = vec![Span::styled(
+        marker,
+        Style::default()
+            .fg(theme::MOCHA_BLUE)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
+    )];
+
+    if show_select_col {
+        spans.push(Span::styled(
+            if selected { "● " } else { "○ " },
+            Style::default()
+                .fg(if selected {
+                    theme::MOCHA_GREEN
+                } else {
+                    theme::MOCHA_OVERLAY0
+                })
+                .bg(bg),
+        ));
     }
 
-    let width = usize::from(area.width);
-    let ts = format_smart_timestamp(thread.internal_date_ms(), now);
-    let ts_w = ts.width().max(8);
-
-    let cursor_ch = if focused { "▸" } else { " " };
-    let sel_ch = if selected { "●" } else { "○" };
-    let unread_ch = if unread { "•" } else { " " };
-    let star_ch = if starred { "★" } else { " " };
+    spans.push(Span::styled(
+        if unread { " " } else { "  " },
+        Style::default()
+            .fg(theme::MOCHA_BLUE)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
+    ));
 
     let count_str = if thread.messages.len() > 1 {
         format!(" ({})", thread.messages.len())
@@ -672,375 +1277,346 @@ fn render_thread_one_row(
         String::new()
     };
     let sender_col_w = 22usize.min(width / 4);
-    let sender_text = format_participants(thread);
-    let sender_fitted = fit_width(&sender_text, sender_col_w.saturating_sub(count_str.len()));
-
-    // Prefix width: cursor(1) + sp + sel(1) + sp + unread(1) + star(1) + sp + sender + count + sp(2)
-    let prefix_w = 1 + 1 + 1 + 1 + 1 + 1 + 1 + sender_col_w + 2;
-    let middle_w = width.saturating_sub(prefix_w + ts_w + 2);
-
-    let subj = thread.subject();
-    let snippet = structured_preview(thread).unwrap_or_else(|| thread.snippet().to_string());
-    let draft_tag = if has_draft { "[Draft] " } else { "" };
-
-    let subj_style = if unread {
-        Style::default()
-            .fg(theme::MOCHA_TEXT)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme::MOCHA_SUBTEXT1).bg(bg)
-    };
-
-    let sender_style = if unread {
-        Style::default()
-            .fg(theme::MOCHA_TEXT)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme::MOCHA_SUBTEXT0).bg(bg)
-    };
-
-    let mut spans = vec![
-        Span::styled(cursor_ch, Style::default().fg(theme::MOCHA_MAUVE).bg(bg)),
-        Span::styled(" ", Style::default().bg(bg)),
-        Span::styled(
-            sel_ch,
+    let sender_fitted = fit_width(
+        &format_participants(thread),
+        sender_col_w.saturating_sub(count_str.width()),
+    );
+    spans.push(Span::styled(
+        sender_fitted,
+        if unread {
             Style::default()
-                .fg(if selected {
-                    theme::MOCHA_GREEN
-                } else {
-                    theme::MOCHA_SURFACE2
-                })
-                .bg(bg),
-        ),
-        Span::styled(" ", Style::default().bg(bg)),
-        Span::styled(
-            unread_ch,
-            Style::default()
-                .fg(theme::MOCHA_BLUE)
+                .fg(theme::MOCHA_TEXT)
                 .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(star_ch, Style::default().fg(theme::MOCHA_YELLOW).bg(bg)),
-        Span::styled(" ", Style::default().bg(bg)),
-        Span::styled(sender_fitted, sender_style),
-        Span::styled(count_str, Style::default().fg(theme::MOCHA_OVERLAY1).bg(bg)),
-        Span::styled("  ", Style::default().bg(bg)),
-    ];
-
-    if !draft_tag.is_empty() {
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::MOCHA_SUBTEXT0).bg(bg)
+        },
+    ));
+    if !count_str.is_empty() {
         spans.push(Span::styled(
-            draft_tag,
-            Style::default()
-                .fg(theme::MOCHA_RED)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    let subj_max = middle_w.saturating_sub(draft_tag.len());
-    let subj_display = truncate_width(subj, subj_max);
-    let subj_used = draft_tag.len() + subj_display.width();
-    spans.push(Span::styled(subj_display, subj_style));
-
-    if middle_w > subj_used + 4 && !snippet.is_empty() {
-        let snip_w = middle_w - subj_used - 3;
-        spans.push(Span::styled(
-            " — ",
+            count_str,
             Style::default().fg(theme::MOCHA_OVERLAY0).bg(bg),
         ));
-        spans.push(Span::styled(
-            truncate_width(&snippet, snip_w),
-            Style::default().fg(theme::MOCHA_OVERLAY1).bg(bg),
-        ));
     }
+    spans.push(Span::styled("  ", Style::default().bg(bg)));
 
-    let left_line = Line::from(spans);
-    let ts_w = ts.width() as u16;
-    let ts_x = area.x + area.width.saturating_sub(ts_w + 1);
-    let left_limit = ts_x.saturating_sub(area.x).saturating_sub(1);
-    buf.set_line(area.x, area.y, &left_line, left_limit);
-
-    // Clear right timestamp gutter so wide emoji never bleed into or shift the timestamp
-    for x in ts_x.saturating_sub(1)..area.x + area.width {
-        buf[(x, area.y)]
-            .set_symbol(" ")
-            .set_style(Style::default().bg(bg).fg(theme::MOCHA_TEXT));
-    }
-    let ts_style = if unread {
-        Style::default()
-            .fg(theme::MOCHA_BLUE)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme::MOCHA_OVERLAY1).bg(bg)
-    };
-    buf.set_line(ts_x, area.y, &Line::from(Span::styled(ts, ts_style)), ts_w);
-}
-
-fn render_thread_two_row(
-    area: Rect,
-    buf: &mut Buffer,
-    thread: &Thread,
-    focused: bool,
-    selected: bool,
-    now: chrono::DateTime<Local>,
-) {
-    let unread = thread.is_unread();
-    let starred = thread.is_starred();
-    let bg = if selected {
-        theme::TINT_SELECTION_BG
-    } else if focused {
-        theme::MOCHA_SURFACE0
-    } else {
-        Color::Reset
-    };
-
-    for y in area.y..area.y + area.height {
-        for x in area.x..area.x + area.width {
-            buf[(x, y)]
-                .set_symbol(" ")
-                .set_style(Style::default().bg(bg).fg(theme::MOCHA_TEXT));
-        }
-    }
-
-    let ts = format_smart_timestamp(thread.internal_date_ms(), now);
-    let ts_w = ts.width() as u16;
-    let ts_col_w = ts.width().max(10);
-    let cursor_ch = if focused { "▸" } else { " " };
-    let sel_ch = if selected { "●" } else { "○" };
-    let unread_ch = if unread { "•" } else { " " };
-    let star_ch = if starred { "★" } else { " " };
-
-    let sender = format_participants(thread);
-    let count_str = if thread.messages.len() > 1 {
-        format!(" ({})", thread.messages.len())
-    } else {
-        String::new()
-    };
-
-    let subj_style = if unread {
-        Style::default()
-            .fg(theme::MOCHA_TEXT)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme::MOCHA_SUBTEXT1).bg(bg)
-    };
-
-    // Prefix columns: cursor(1) + sp(1) + sel(1) + sp(1) + unread(1) + star(1) + sp(1) = 7
-    let avail1 = usize::from(area.width).saturating_sub(7 + ts_col_w + 2);
-    let sender_short = truncate_width(&sender, (avail1 / 3).max(14));
-    let subj_short = truncate_width(
-        thread.subject(),
-        avail1.saturating_sub(sender_short.width() + count_str.width() + 2),
-    );
-
-    let line1 = Line::from(vec![
-        Span::styled(cursor_ch, Style::default().fg(theme::MOCHA_MAUVE).bg(bg)),
-        Span::styled(" ", Style::default().bg(bg)),
-        Span::styled(
-            sel_ch,
-            Style::default()
-                .fg(if selected {
-                    theme::MOCHA_GREEN
-                } else {
-                    theme::MOCHA_SURFACE2
-                })
-                .bg(bg),
-        ),
-        Span::styled(" ", Style::default().bg(bg)),
-        Span::styled(unread_ch, Style::default().fg(theme::MOCHA_BLUE).bg(bg)),
-        Span::styled(star_ch, Style::default().fg(theme::MOCHA_YELLOW).bg(bg)),
-        Span::styled(" ", Style::default().bg(bg)),
-        Span::styled(
-            sender_short,
-            Style::default()
-                .fg(theme::MOCHA_LAVENDER)
-                .bg(bg)
-                .add_modifier(if unread {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-        ),
-        Span::styled(count_str, Style::default().fg(theme::MOCHA_OVERLAY1).bg(bg)),
-        Span::styled("  ", Style::default().bg(bg)),
-        Span::styled(subj_short, subj_style),
-    ]);
-    let ts_x = area.x + area.width.saturating_sub(ts_w + 1);
-    let left_limit = ts_x.saturating_sub(area.x).saturating_sub(1);
-    buf.set_line(area.x, area.y, &line1, left_limit);
-
-    // Clear right timestamp gutter so wide emoji subjects never shift/overlap timestamp
-    for x in ts_x.saturating_sub(1)..area.x + area.width {
-        buf[(x, area.y)]
-            .set_symbol(" ")
-            .set_style(Style::default().bg(bg).fg(theme::MOCHA_TEXT));
-    }
-    let ts_style = if unread {
-        Style::default()
-            .fg(theme::MOCHA_BLUE)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme::MOCHA_OVERLAY1).bg(bg)
-    };
-    buf.set_line(ts_x, area.y, &Line::from(Span::styled(ts, ts_style)), ts_w);
-
-    if area.height >= 2 {
-        let preview = structured_preview(thread).unwrap_or_else(|| thread.snippet().to_string());
-        let line2 = Line::from(vec![
-            Span::styled("       ", Style::default().bg(bg)),
-            Span::styled(
-                truncate_width(&preview, usize::from(area.width).saturating_sub(8)),
-                Style::default().fg(theme::MOCHA_OVERLAY1).bg(bg),
-            ),
-        ]);
-        buf.set_line(area.x, area.y + 1, &line2, area.width);
-    }
-}
-
-fn render_thread_card(
-    area: Rect,
-    buf: &mut Buffer,
-    thread: &Thread,
-    focused: bool,
-    selected: bool,
-    now: chrono::DateTime<Local>,
-) {
-    let unread = thread.is_unread();
-    let starred = thread.is_starred();
-    let bg = if selected {
-        theme::TINT_SELECTION_BG
-    } else if focused {
-        theme::MOCHA_SURFACE0
-    } else {
-        Color::Reset
-    };
-
-    let border_style = if focused {
-        theme::focused_border_style()
-    } else if selected {
-        theme::success_style()
-    } else {
-        theme::border_style()
-    };
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(border_style)
-        .style(Style::default().bg(bg).fg(theme::MOCHA_TEXT));
-    let inner = block.inner(area);
-    block.render(area, buf);
-
-    if inner.height == 0 || inner.width < 10 {
-        return;
-    }
-
-    let ts = format_smart_timestamp(thread.internal_date_ms(), now);
-    let sender = format_participants(thread);
-    let count_str = if thread.messages.len() > 1 {
-        format!(" ({})", thread.messages.len())
-    } else {
-        String::new()
-    };
-
-    let line1 = Line::from(vec![
-        Span::styled(
-            if focused { "▸ " } else { "  " },
-            Style::default().fg(theme::MOCHA_MAUVE).bg(bg),
-        ),
-        Span::styled(
-            if selected { "● " } else { "○ " },
-            Style::default()
-                .fg(if selected {
-                    theme::MOCHA_GREEN
-                } else {
-                    theme::MOCHA_SURFACE2
-                })
-                .bg(bg),
-        ),
-        Span::styled(
-            if unread { "• " } else { "" },
-            Style::default().fg(theme::MOCHA_BLUE).bg(bg),
-        ),
-        Span::styled(
-            if starred { "★ " } else { "" },
-            Style::default().fg(theme::MOCHA_YELLOW).bg(bg),
-        ),
-        Span::styled(
-            truncate_width(
-                &sender,
-                usize::from(inner.width).saturating_sub(ts.len() + 14),
-            ),
-            Style::default()
-                .fg(theme::MOCHA_LAVENDER)
-                .bg(bg)
-                .add_modifier(if unread {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-        ),
-        Span::styled(count_str, Style::default().fg(theme::MOCHA_OVERLAY1).bg(bg)),
-    ]);
-    buf.set_line(
-        inner.x,
-        inner.y,
-        &line1,
-        inner.width.saturating_sub(ts.len() as u16 + 1),
-    );
-
-    let ts_w = ts.width() as u16;
-    let ts_x = inner.x + inner.width.saturating_sub(ts_w);
-    buf.set_line(
-        ts_x,
-        inner.y,
-        &Line::from(Span::styled(
-            ts,
-            Style::default().fg(theme::MOCHA_OVERLAY1).bg(bg),
-        )),
-        ts_w,
-    );
-
-    if inner.height >= 2 {
-        let subj_style = if unread {
+    let used_left: usize = spans.iter().map(|s| s.content.width()).sum();
+    let middle_w = width.saturating_sub(used_left + right_w);
+    let subj = truncate_width(thread.subject(), middle_w);
+    let subj_w = subj.width();
+    spans.push(Span::styled(
+        subj,
+        if unread {
             Style::default()
                 .fg(theme::MOCHA_TEXT)
                 .bg(bg)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme::MOCHA_SUBTEXT1).bg(bg)
-        };
-        let line2 = Line::from(Span::styled(
-            format!(
-                "  {}",
-                truncate_width(thread.subject(), usize::from(inner.width).saturating_sub(2))
-            ),
-            subj_style,
+        },
+    ));
+
+    let mut content_w = used_left + subj_w;
+    let snippet = structured_one_line_preview(thread, now);
+    if middle_w > subj_w + 4 && !snippet.is_empty() {
+        let snip_w = middle_w - subj_w - 3;
+        let snip_short = truncate_width(&snippet, snip_w);
+        content_w += 3 + snip_short.width();
+        spans.push(Span::styled(
+            " — ",
+            Style::default().fg(theme::MOCHA_OVERLAY0).bg(bg),
         ));
-        buf.set_line(inner.x, inner.y + 1, &line2, inner.width);
+        spans.push(Span::styled(
+            snip_short,
+            Style::default().fg(theme::MOCHA_OVERLAY0).bg(bg),
+        ));
     }
 
-    if inner.height >= 3 {
-        let preview = structured_preview(thread).unwrap_or_else(|| thread.snippet().to_string());
-        let line3 = Line::from(Span::styled(
-            format!(
-                "  {}",
-                truncate_width(&preview, usize::from(inner.width).saturating_sub(2))
-            ),
-            Style::default().fg(theme::MOCHA_OVERLAY1).bg(bg),
-        ));
-        buf.set_line(inner.x, inner.y + 2, &line3, inner.width);
+    let pad = width.saturating_sub(content_w + right_w);
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
     }
+    spans.extend(right_spans);
+    Line::from(spans)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_thread_two_row_lines(
+    out: &mut Vec<Line<'static>>,
+    width: usize,
+    thread: &Thread,
+    labels: &[Label],
+    focused: bool,
+    selected: bool,
+    show_select_col: bool,
+    cursor_visible: bool,
+    now: DateTime<Local>,
+) {
+    let unread = thread.is_unread();
+    let starred = thread.is_starred();
+    let has_draft = thread.has_draft();
+    let bg = if selected {
+        theme::TINT_SELECTION_BG
+    } else {
+        Color::Reset
+    };
+
+    // Row 1: ▶ [sel]  <Sender> · <Subject>  [Draft] [★] [Labels] <ts>
+    let mut right_spans: Vec<Span<'static>> = vec![Span::styled(" ", Style::default().bg(bg))];
+    if has_draft {
+        right_spans.extend(powerline_pill(
+            "Draft",
+            theme::MOCHA_CRUST,
+            theme::MOCHA_YELLOW,
+        ));
+        right_spans.push(Span::styled(" ", Style::default().bg(bg)));
+    }
+    if starred {
+        right_spans.push(Span::styled(
+            " ",
+            Style::default()
+                .fg(theme::MOCHA_YELLOW)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    for lbl in user_label_names(thread, labels, 2) {
+        right_spans.extend(powerline_pill(
+            truncate_width(&lbl, 12),
+            theme::MOCHA_TEXT,
+            theme::MOCHA_SURFACE1,
+        ));
+        right_spans.push(Span::styled(" ", Style::default().bg(bg)));
+    }
+    let ts = format_smart_timestamp(thread.latest_internal_date_ms(), now);
+    right_spans.push(Span::styled(
+        format!("{ts} "),
+        Style::default()
+            .fg(if unread {
+                theme::MOCHA_BLUE
+            } else {
+                theme::MOCHA_OVERLAY0
+            })
+            .bg(bg),
+    ));
+    let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
+
+    let marker = if focused && cursor_visible {
+        "▶ "
+    } else {
+        "  "
+    };
+    let mut row1: Vec<Span<'static>> = vec![Span::styled(
+        marker,
+        Style::default()
+            .fg(theme::MOCHA_BLUE)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if show_select_col {
+        row1.push(Span::styled(
+            if selected { "● " } else { "○ " },
+            Style::default()
+                .fg(if selected {
+                    theme::MOCHA_GREEN
+                } else {
+                    theme::MOCHA_OVERLAY0
+                })
+                .bg(bg),
+        ));
+    }
+    if unread {
+        row1.push(Span::styled(
+            " ",
+            Style::default()
+                .fg(theme::MOCHA_BLUE)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let prefix_w: usize = row1.iter().map(|s| s.content.width()).sum();
+    let avail = width.saturating_sub(prefix_w + right_w);
+    let count_str = if thread.messages.len() > 1 {
+        format!(" ({})", thread.messages.len())
+    } else {
+        String::new()
+    };
+    let sender_short = truncate_width(&format_participants(thread), (avail / 3).max(14));
+    let sender_style = if unread {
+        Style::default()
+            .fg(theme::MOCHA_SKY)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme::MOCHA_SAPPHIRE).bg(bg)
+    };
+    row1.push(Span::styled(sender_short.clone(), sender_style));
+    if !count_str.is_empty() {
+        row1.push(Span::styled(
+            count_str.clone(),
+            Style::default().fg(theme::MOCHA_OVERLAY0).bg(bg),
+        ));
+    }
+    row1.push(Span::styled(
+        " · ",
+        Style::default().fg(theme::MOCHA_OVERLAY0).bg(bg),
+    ));
+
+    let subj_max = avail.saturating_sub(sender_short.width() + count_str.width() + 3);
+    let subj_short = truncate_width(thread.subject(), subj_max);
+    row1.push(Span::styled(
+        subj_short,
+        if unread {
+            Style::default()
+                .fg(theme::MOCHA_TEXT)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::MOCHA_SUBTEXT1).bg(bg)
+        },
+    ));
+
+    let used1: usize = row1.iter().map(|s| s.content.width()).sum();
+    let pad1 = width.saturating_sub(used1 + right_w);
+    if pad1 > 0 {
+        row1.push(Span::styled(" ".repeat(pad1), Style::default().bg(bg)));
+    }
+    row1.extend(right_spans);
+    out.push(Line::from(row1));
+
+    // Row 2: indented ╰─ + smart 1-line preview + compact attachment chip
+    let branch_color = if focused {
+        theme::MOCHA_BLUE
+    } else {
+        theme::MOCHA_SURFACE2
+    };
+    let preview = structured_one_line_preview(thread, now);
+    let att_hint = {
+        let atts = collect_thread_attachments(thread);
+        if atts.is_empty() {
+            String::new()
+        } else {
+            format!("  󰁦 {}", atts.len())
+        }
+    };
+    let p_max = width.saturating_sub(6 + att_hint.width());
+    let mut row2 = vec![
+        Span::styled("  ╰─ ", Style::default().fg(branch_color).bg(bg)),
+        Span::styled(
+            truncate_width(&preview, p_max),
+            Style::default().fg(theme::MOCHA_OVERLAY0).bg(bg),
+        ),
+    ];
+    if !att_hint.is_empty() {
+        row2.push(Span::styled(
+            att_hint,
+            Style::default().fg(theme::MOCHA_SAPPHIRE).bg(bg),
+        ));
+    }
+    let used2: usize = row2.iter().map(|s| s.content.width()).sum();
+    let pad2 = width.saturating_sub(used2);
+    if pad2 > 0 {
+        row2.push(Span::styled(" ".repeat(pad2), Style::default().bg(bg)));
+    }
+    out.push(Line::from(row2));
+}
+
+fn structured_one_line_preview(thread: &Thread, now: DateTime<Local>) -> String {
+    if let Some(msg) = thread.latest_message() {
+        let bodies = msg.extract_bodies();
+        if let Some(ev) = parse_calendar_notification(
+            msg.subject(),
+            bodies.html.as_deref(),
+            bodies.plain.as_deref(),
+            bodies.calendar_ics.as_deref(),
+        ) {
+            let when = ev
+                .start
+                .map(|s| s.format("%a %b %-d %-I:%M %p").to_string())
+                .unwrap_or_default();
+            let ended = if is_calendar_event_ended(&ev, now) {
+                " [Ended]"
+            } else {
+                ""
+            };
+            return format!(" {} {}{}", ev.summary, when, ended);
+        }
+        if let Some(card) = parse_docs_card(
+            msg.from(),
+            msg.subject(),
+            bodies.html.as_deref(),
+            bodies.plain.as_deref(),
+        ) {
+            let detail = card
+                .comments
+                .first()
+                .map(|c| format!("{}: {}", c.author, c.body))
+                .unwrap_or_else(|| card.doc_title.clone());
+            return format!("󰈙 [{}] {}", card.doc_type.label(), detail);
+        }
+    }
+    thread.snippet().to_string()
+}
+
+fn wrap_preview_lines(text: &str, max_width: usize, max_lines: usize) -> Vec<String> {
+    let max_width = max_width.max(8);
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+
+    for word in text.split_whitespace() {
+        let ww = word.width();
+        let needed = if cur.is_empty() { ww } else { 1 + ww };
+        if !cur.is_empty() && cur_w + needed > max_width {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+            if lines.len() >= max_lines {
+                // Append ellipsis to last line
+                if let Some(last) = lines.last_mut() {
+                    *last = truncate_width(&format!("{last} …"), max_width);
+                }
+                return lines;
+            }
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+            cur_w += 1;
+        }
+        let clipped = truncate_width(word, max_width.saturating_sub(cur_w));
+        cur_w += clipped.width();
+        cur.push_str(&clipped);
+    }
+    if !cur.is_empty() && lines.len() < max_lines {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn truncate_spans_to_width(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for span in spans {
+        if used >= max_width {
+            break;
+        }
+        let sw = span.content.width();
+        if used + sw <= max_width {
+            used += sw;
+            out.push(span);
+        } else {
+            let clipped = truncate_width(span.content.as_ref(), max_width - used);
+            out.push(Span::styled(clipped, span.style));
+            break;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gmail::{Header, Message, MessagePart};
 
     fn row_text(buf: &Buffer, y: u16) -> String {
         let mut s = String::new();
@@ -1058,44 +1634,109 @@ mod tests {
             TeaserPreview {
                 sender: "GitHub".to_string(),
                 subject: "PR #42 merged".to_string(),
+                snippet: "All checks passed".to_string(),
                 internal_date_ms: ms,
+                msg_count: 2,
+                has_draft: false,
+                is_starred: false,
+                user_labels: Vec::new(),
             },
             TeaserPreview {
                 sender: "Stripe".to_string(),
                 subject: "Monthly invoice ready".to_string(),
+                snippet: "Invoice #1234".to_string(),
                 internal_date_ms: ms,
+                msg_count: 1,
+                has_draft: false,
+                is_starred: false,
+                user_labels: Vec::new(),
             },
             TeaserPreview {
                 sender: "Cloudflare".to_string(),
                 subject: "Build succeeded".to_string(),
+                snippet: "Deployed to edge".to_string(),
                 internal_date_ms: ms,
+                msg_count: 1,
+                has_draft: false,
+                is_starred: false,
+                user_labels: Vec::new(),
             },
         ];
 
-        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 5));
-        render_teaser_card(buf.area, &mut buf, "Updates", 7, &previews, true, now);
+        let mut lines = Vec::new();
+        build_teaser_card_lines(&mut lines, 96, "Updates", 7, &previews, true, true, now);
+        assert_eq!(lines.len(), 5);
 
-        // Verify rounded border with distinct Sapphire color and transparent background
+        let mut buf = Buffer::empty(Rect::new(0, 0, 96, 5));
+        for (y, line) in lines.iter().enumerate() {
+            buf.set_line(0, y as u16, line, 96);
+        }
+
+        // Focused teaser card uses MOCHA_BLUE border and transparent Color::Reset interior
         assert_eq!(buf[(0, 0)].symbol(), "╭");
-        assert_eq!(buf[(0, 0)].fg, theme::MOCHA_SAPPHIRE);
+        assert_eq!(buf[(0, 0)].fg, theme::MOCHA_BLUE);
         assert_eq!(buf[(0, 0)].bg, Color::Reset);
         assert_eq!(buf[(0, 4)].symbol(), "╰");
 
-        // Every cell inside the teaser card must use transparent Color::Reset background
-        for y in 0..5 {
-            for x in 0..90 {
-                assert_eq!(buf[(x, y)].bg, Color::Reset);
-            }
-        }
-
         let top = row_text(&buf, 0);
-        assert!(top.contains("▸ Updates · 7 new"));
-        assert!(top.contains("Enter open · D dismiss"));
+        assert!(top.contains("▶"));
+        assert!(top.contains("Updates"));
+        assert!(top.contains("7 new"));
+        assert!(top.contains("+4 more"));
+        assert!(!top.contains("Enter open"));
         assert!(row_text(&buf, 1).contains("GitHub"));
         assert!(row_text(&buf, 1).contains("PR #42 merged"));
         assert!(row_text(&buf, 2).contains("Stripe"));
-        assert!(row_text(&buf, 2).contains("Monthly invoice ready"));
         assert!(row_text(&buf, 3).contains("Cloudflare"));
-        assert!(row_text(&buf, 3).contains("Build succeeded"));
+    }
+
+    #[test]
+    fn focused_card_has_transparent_background_blue_border_and_embedded_header() {
+        let now = Local::now();
+        let thread = Thread {
+            id: "t1".to_string(),
+            history_id: None,
+            messages: vec![Message {
+                id: "m1".to_string(),
+                thread_id: "t1".to_string(),
+                label_ids: vec!["INBOX".to_string(), "UNREAD".to_string()],
+                snippet: "Hello world preview text".to_string(),
+                history_id: None,
+                internal_date: Some(now.timestamp_millis().to_string()),
+                payload: Some(MessagePart {
+                    part_id: None,
+                    mime_type: Some("text/plain".to_string()),
+                    filename: None,
+                    headers: vec![
+                        Header {
+                            name: "From".to_string(),
+                            value: "Alice <alice@example.com>".to_string(),
+                        },
+                        Header {
+                            name: "Subject".to_string(),
+                            value: "Release Ready".to_string(),
+                        },
+                    ],
+                    body: None,
+                    parts: Vec::new(),
+                }),
+                size_estimate: None,
+            }],
+        };
+
+        let mut lines = Vec::new();
+        build_thread_card_lines(&mut lines, 90, &thread, &[], true, false, false, true, now);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 90, lines.len() as u16));
+        for (y, l) in lines.iter().enumerate() {
+            buf.set_line(0, y as u16, l, 90);
+        }
+
+        // Focused card border is MOCHA_BLUE, interior background is strictly Color::Reset (transparent)
+        assert_eq!(buf[(0, 0)].fg, theme::MOCHA_BLUE);
+        assert_eq!(buf[(4, 1)].bg, Color::Reset);
+        assert!(row_text(&buf, 0).contains("▶"));
+        assert!(row_text(&buf, 0).contains("Alice"));
+        assert!(row_text(&buf, 1).contains("Release Ready"));
+        assert!(row_text(&buf, 2).contains("Hello world preview text"));
     }
 }

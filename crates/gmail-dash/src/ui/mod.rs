@@ -67,7 +67,7 @@ pub fn date_group_for_ms(ms: i64, now: DateTime<Local>) -> DateGroup {
     }
 }
 
-/// Format a smart local timestamp (HH:MM today, Mon/Tue this week, MMM DD this year, YYYY-MM-DD older).
+/// Format a smart local 12h AM/PM timestamp (`%-I:%M %p` today, `%b %-d` this year, `%Y-%m-%d` prior years).
 pub fn format_smart_timestamp(ms: i64, now: DateTime<Local>) -> String {
     let Some(dt) = ms_to_local(ms) else {
         return String::new();
@@ -75,14 +75,68 @@ pub fn format_smart_timestamp(ms: i64, now: DateTime<Local>) -> String {
     let today = now.date_naive();
     let d = dt.date_naive();
     if d == today {
-        dt.format("%H:%M").to_string()
-    } else if (today - d).num_days() < 7 && d < today {
-        dt.format("%a %H:%M").to_string()
+        dt.format("%-I:%M %p").to_string()
     } else if dt.year() == now.year() {
-        dt.format("%b %e").to_string()
+        dt.format("%b %-d").to_string()
     } else {
         dt.format("%Y-%m-%d").to_string()
     }
+}
+
+/// Format a full 12h AM/PM timestamp for Thread Detail message headers.
+pub fn format_full_timestamp(ms: i64, now: DateTime<Local>) -> String {
+    let Some(dt) = ms_to_local(ms) else {
+        return String::new();
+    };
+    let today = now.date_naive();
+    let d = dt.date_naive();
+    if d == today {
+        format!("Today, {}", dt.format("%-I:%M %p"))
+    } else if dt.year() == now.year() {
+        dt.format("%b %-d, %-I:%M %p").to_string()
+    } else {
+        dt.format("%b %-d, %Y, %-I:%M %p").to_string()
+    }
+}
+
+/// Format relative time since the last background sync for footer `right_text`.
+pub fn format_relative_sync(last_sync: Option<Instant>) -> Option<String> {
+    let elapsed = last_sync?.elapsed().as_secs();
+    if elapsed < 60 {
+        Some("synced just now ".to_string())
+    } else if elapsed < 3600 {
+        Some(format!("synced {}m ago ", elapsed / 60))
+    } else {
+        Some(format!("synced {}h ago ", elapsed / 3600))
+    }
+}
+
+/// Build a Nerd Font powerline pill (`{text}`) with transparent outer caps.
+pub fn powerline_pill(text: impl Into<String>, fg: Color, bg: Color) -> Vec<Span<'static>> {
+    vec![
+        Span::styled("", Style::default().fg(bg).bg(Color::Reset)),
+        Span::styled(
+            text.into(),
+            Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("", Style::default().fg(bg).bg(Color::Reset)),
+    ]
+}
+
+/// Return up to `max_labels` user-defined Gmail label names for a thread.
+pub fn user_label_names(thread: &Thread, labels: &[Label], max_labels: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for lid in thread.all_label_ids() {
+        if let Some(l) = labels.iter().find(|l| l.id == lid) {
+            if l.label_type.as_deref() == Some("user") && !out.contains(&l.name) {
+                out.push(l.name.clone());
+                if out.len() >= max_labels {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Format a short participant summary for a thread (e.g. "Alice, Bob").
@@ -1115,7 +1169,8 @@ impl MoveCategoryModal {
         if !self.open || area.width < 36 || area.height < 12 {
             return;
         }
-        let popup = centered_fixed_rect(58, 12, area);
+        let popup_w = area.width.saturating_sub(2).min(74);
+        let popup = centered_fixed_rect(popup_w, 12, area);
         Clear.render(popup, buf);
 
         for y in popup.y..popup.y + popup.height {

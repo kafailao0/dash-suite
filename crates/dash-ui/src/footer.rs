@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthStr;
@@ -141,6 +141,8 @@ pub struct FooterModel {
     pub selected_count: usize,
     /// Optional transient toast; hidden automatically once expired.
     pub toast: Option<Toast>,
+    /// Optional right-aligned metadata text on Row 1 (e.g., `"synced just now "`).
+    pub right_text: Option<String>,
     /// Context-sensitive navigation hints (only `enabled == true` are rendered).
     pub hints: Vec<KeyHint>,
     /// Right-pinned help hint (defaults to `? Help`).
@@ -156,6 +158,7 @@ impl Default for FooterModel {
             summary: String::new(),
             selected_count: 0,
             toast: None,
+            right_text: None,
             hints: Vec::new(),
             help_hint: KeyHint::enabled("?", "Help"),
         }
@@ -163,6 +166,12 @@ impl Default for FooterModel {
 }
 
 impl FooterModel {
+    /// Builder helper to set right-aligned Row 1 text (e.g. `"synced just now "`).
+    pub fn with_right_text(mut self, text: impl Into<String>) -> Self {
+        self.right_text = Some(text.into());
+        self
+    }
+
     /// Advance the spinner animation by one frame.
     pub fn tick_spinner(&mut self) {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
@@ -183,10 +192,11 @@ impl FooterModel {
 
 /// 2-Row Dynamic Footer widget.
 ///
-/// - **Row 1 (status bar)**: animated braille spinner while syncing or `✔ Ready`,
-///   view/count summary, selection count when non-empty, and transient toast.
+/// - **Row 1 (status bar)**: animated braille spinner in bold Teal while syncing,
+///   transient toast when active, or quiet muted summary + selection count when idle,
+///   plus optional right-aligned `right_text` in muted `Overlay0`.
 /// - **Row 2 (navigation bar)**: 100% context-sensitive enabled `KeyHint` entries
-///   separated by two spaces (bold Peach keys, Subtext0 labels, no mode pills or
+///   separated by two spaces (bold Blue keys, Subtext1 labels, no mode pills or
 ///   `│` dividers), truncating left-to-right at terminal width while keeping
 ///   `? Help` pinned to the right.
 pub struct DynamicFooter<'a> {
@@ -273,33 +283,51 @@ impl Widget for DynamicFooter<'_> {
 
 impl DynamicFooter<'_> {
     fn render_status_row(&self, area: Rect, buf: &mut Buffer) {
+        let muted = Style::default().fg(theme::MOCHA_OVERLAY0);
+        let selected_style = Style::default()
+            .fg(theme::MOCHA_GREEN)
+            .add_modifier(Modifier::BOLD);
+        let syncing_style = Style::default()
+            .fg(theme::MOCHA_TEAL)
+            .add_modifier(Modifier::BOLD);
+
         let mut left_spans: Vec<Span<'_>> = Vec::new();
+        let active_toast = self.model.active_toast();
+        let mut right_toast: Option<&Toast> = None;
 
         if self.model.syncing {
             let frame = SPINNER_FRAMES[self.model.spinner_tick % SPINNER_FRAMES.len()];
-            let label = self.model.sync_label.as_deref().unwrap_or("Syncing...");
-            left_spans.push(Span::styled(
-                format!("{frame} {label}"),
-                theme::info_style(),
-            ));
+            let label = self.model.sync_label.as_deref().unwrap_or("Syncing");
+            left_spans.push(Span::styled(format!(" {frame} {label}"), syncing_style));
+            if !self.model.summary.is_empty() {
+                left_spans.push(Span::raw("  "));
+                left_spans.push(Span::styled(self.model.summary.as_str(), muted));
+            }
+            if self.model.selected_count > 0 {
+                left_spans.push(Span::styled("  ·  ", muted));
+                left_spans.push(Span::styled(
+                    format!("{} selected", self.model.selected_count),
+                    selected_style,
+                ));
+            }
+            right_toast = active_toast;
+        } else if let Some(toast) = active_toast {
+            left_spans.push(Span::styled(format!(" {}", toast.message), toast.style()));
         } else {
-            left_spans.push(Span::styled("✔ Ready", theme::success_style()));
-        }
-
-        if !self.model.summary.is_empty() {
-            left_spans.push(Span::raw("  "));
-            left_spans.push(Span::styled(
-                self.model.summary.as_str(),
-                theme::subtext_style(),
-            ));
-        }
-
-        if self.model.selected_count > 0 {
-            left_spans.push(Span::raw("  "));
-            left_spans.push(Span::styled(
-                format!("{} selected", self.model.selected_count),
-                theme::success_style(),
-            ));
+            if !self.model.summary.is_empty() {
+                left_spans.push(Span::styled(format!(" {}", self.model.summary), muted));
+            }
+            if self.model.selected_count > 0 {
+                if !self.model.summary.is_empty() {
+                    left_spans.push(Span::styled("  ·  ", muted));
+                } else {
+                    left_spans.push(Span::raw(" "));
+                }
+                left_spans.push(Span::styled(
+                    format!("{} selected", self.model.selected_count),
+                    selected_style,
+                ));
+            }
         }
 
         let left_line = Line::from(left_spans);
@@ -308,10 +336,10 @@ impl DynamicFooter<'_> {
         // Render left status segments
         buf.set_line(area.x, area.y, &left_line, area.width);
 
-        // Render active toast right-aligned if space allows
-        if let Some(toast) = self.model.active_toast() {
+        // Render right-aligned toast (when syncing) or right_text if space allows without collision
+        let max_w = usize::from(area.width);
+        if let Some(toast) = right_toast {
             let toast_w = toast.message.width();
-            let max_w = usize::from(area.width);
             if toast_w > 0 && max_w > left_width + 2 {
                 let avail = max_w - left_width - 2;
                 let display_msg = truncate_to_width(&toast.message, avail);
@@ -319,6 +347,13 @@ impl DynamicFooter<'_> {
                 let start_x = area.x + area.width.saturating_sub(msg_w as u16);
                 let toast_line = Line::from(Span::styled(display_msg, toast.style()));
                 buf.set_line(start_x, area.y, &toast_line, msg_w as u16);
+            }
+        } else if let Some(right_text) = self.model.right_text.as_deref() {
+            let right_w = right_text.width();
+            if right_w > 0 && left_width + 2 + right_w <= max_w {
+                let start_x = area.x + area.width.saturating_sub(right_w as u16);
+                let right_line = Line::from(Span::styled(right_text, muted));
+                buf.set_line(start_x, area.y, &right_line, right_w as u16);
             }
         }
     }
@@ -328,14 +363,19 @@ impl DynamicFooter<'_> {
         let (visible, show_help) =
             layout_nav_hints(&self.model.hints, &self.model.help_hint, width);
 
+        let key_style = Style::default()
+            .fg(theme::MOCHA_BLUE)
+            .add_modifier(Modifier::BOLD);
+        let label_style = Style::default().fg(theme::MOCHA_SUBTEXT1);
+
         let mut left_spans: Vec<Span<'_>> = Vec::new();
         for (idx, hint) in visible.iter().enumerate() {
             if idx > 0 {
                 left_spans.push(Span::raw("  "));
             }
-            left_spans.push(Span::styled(hint.key.as_ref(), theme::key_hint_style()));
+            left_spans.push(Span::styled(hint.key.as_ref(), key_style));
             left_spans.push(Span::raw(" "));
-            left_spans.push(Span::styled(hint.label.as_ref(), theme::key_label_style()));
+            left_spans.push(Span::styled(hint.label.as_ref(), label_style));
         }
 
         let left_line = Line::from(left_spans);
@@ -346,9 +386,9 @@ impl DynamicFooter<'_> {
             let help_w = help.display_width() as u16;
             let start_x = area.x + area.width.saturating_sub(help_w);
             let help_line = Line::from(vec![
-                Span::styled(help.key.as_ref(), theme::key_hint_style()),
+                Span::styled(help.key.as_ref(), key_style),
                 Span::raw(" "),
-                Span::styled(help.label.as_ref(), theme::key_label_style()),
+                Span::styled(help.label.as_ref(), label_style),
             ]);
             buf.set_line(start_x, area.y, &help_line, help_w);
         }
@@ -394,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_disabled_hints_and_pins_help_right() {
+    fn filters_disabled_hints_and_pins_help_right_with_blue_keys_and_right_text() {
         let model = FooterModel {
             syncing: false,
             summary: "Primary · 12 threads".to_string(),
@@ -407,15 +447,17 @@ mod tests {
                 KeyHint::enabled("r", "Reply"),
             ],
             ..Default::default()
-        };
+        }
+        .with_right_text("synced just now ");
 
-        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 2));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 70, 2));
         DynamicFooter::new(&model).render(buf.area, &mut buf);
 
         let row1 = row_text(&buf, 0);
-        assert!(row1.contains("✔ Ready"));
+        assert!(!row1.contains("✔ Ready"));
         assert!(row1.contains("Primary · 12 threads"));
-        assert!(row1.contains("2 selected"));
+        assert!(row1.contains("·  2 selected"));
+        assert!(row1.ends_with("synced just now "));
 
         let row2 = row_text(&buf, 1);
         assert!(row2.starts_with("j/k Move  c Compose  r Reply"));
@@ -424,6 +466,15 @@ mod tests {
         assert!(!row2.contains('│'));
         assert!(!row2.contains("NORMAL"));
         assert!(row2.ends_with("? Help"));
+
+        // Verify bold MOCHA_BLUE key and MOCHA_SUBTEXT1 label colors on Row 2
+        assert_eq!(buf[(0, 1)].fg, theme::MOCHA_BLUE);
+        assert!(buf[(0, 1)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(4, 1)].fg, theme::MOCHA_SUBTEXT1);
+        // Verify pinned `? Help` key uses bold MOCHA_BLUE
+        let help_x = 70 - "? Help".len() as u16;
+        assert_eq!(buf[(help_x, 1)].fg, theme::MOCHA_BLUE);
+        assert!(buf[(help_x, 1)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]

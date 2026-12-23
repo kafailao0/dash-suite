@@ -85,6 +85,21 @@ pub const TINT_DRAFT_BG: Color = Color::Rgb(54, 44, 42);
 /// Subtle warm draft card background tint (Latte).
 pub const LATTE_TINT_DRAFT_BG: Color = Color::Rgb(245, 234, 222);
 
+/// Warm draft unfocused background tint (Mocha).
+pub const TINT_DRAFT_UNFOCUSED_BG: Color = Color::Rgb(38, 33, 24);
+/// Warm draft unfocused background tint (Latte).
+pub const LATTE_TINT_DRAFT_UNFOCUSED_BG: Color = Color::Rgb(245, 240, 228);
+
+/// Warm draft focused background tint (Mocha).
+pub const TINT_DRAFT_FOCUSED_BG: Color = Color::Rgb(49, 42, 29);
+/// Warm draft focused background tint (Latte).
+pub const LATTE_TINT_DRAFT_FOCUSED_BG: Color = Color::Rgb(240, 232, 212);
+
+/// Warm draft muted gold accent (Mocha).
+pub const MOCHA_DRAFT_MUTED_GOLD: Color = Color::Rgb(166, 142, 94);
+/// Warm draft muted gold accent (Latte).
+pub const LATTE_DRAFT_MUTED_GOLD: Color = Color::Rgb(168, 128, 48);
+
 /// Active tab background tint (Mocha).
 pub const TINT_ACTIVE_TAB_BG: Color = Color::Rgb(56, 58, 82);
 /// Active tab background tint (Latte).
@@ -391,6 +406,9 @@ pub const fn mocha_to_latte(color: Color) -> Color {
         // Custom tints
         TINT_SELECTION_BG => LATTE_TINT_SELECTION_BG,
         TINT_DRAFT_BG => LATTE_TINT_DRAFT_BG,
+        TINT_DRAFT_UNFOCUSED_BG => LATTE_TINT_DRAFT_UNFOCUSED_BG,
+        TINT_DRAFT_FOCUSED_BG => LATTE_TINT_DRAFT_FOCUSED_BG,
+        MOCHA_DRAFT_MUTED_GOLD => LATTE_DRAFT_MUTED_GOLD,
         TINT_ACTIVE_TAB_BG => LATTE_TINT_ACTIVE_TAB_BG,
         TINT_QUOTE_BG => LATTE_TINT_QUOTE_BG,
         TINT_UNREAD_BG => LATTE_TINT_UNREAD_BG,
@@ -467,6 +485,30 @@ mod tests {
 
         assert_eq!(buf[(3, 0)].fg, LATTE_GREEN);
         assert_eq!(buf[(3, 0)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn remaps_warm_draft_tints_and_muted_gold_to_latte() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 2, 1));
+        buf[(0, 0)]
+            .set_char('D')
+            .set_fg(MOCHA_DRAFT_MUTED_GOLD)
+            .set_bg(TINT_DRAFT_UNFOCUSED_BG);
+        buf[(0, 0)].underline_color = TINT_DRAFT_FOCUSED_BG;
+
+        buf[(1, 0)]
+            .set_char('F')
+            .set_fg(MOCHA_TEXT)
+            .set_bg(TINT_DRAFT_FOCUSED_BG);
+
+        remap_buffer_to_latte(&mut buf);
+
+        assert_eq!(buf[(0, 0)].fg, LATTE_DRAFT_MUTED_GOLD);
+        assert_eq!(buf[(0, 0)].bg, LATTE_TINT_DRAFT_UNFOCUSED_BG);
+        // underline_color must remain untouched
+        assert_eq!(buf[(0, 0)].underline_color, TINT_DRAFT_FOCUSED_BG);
+        assert_eq!(buf[(1, 0)].fg, LATTE_TEXT);
+        assert_eq!(buf[(1, 0)].bg, LATTE_TINT_DRAFT_FOCUSED_BG);
     }
 
     #[test]

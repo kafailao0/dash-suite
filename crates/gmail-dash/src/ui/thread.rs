@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::Local;
-use dash_ui::footer::KeyHint;
+use dash_ui::footer::{KeyHint, SPINNER_FRAMES};
 use dash_ui::modals::LinkItem;
 use dash_ui::terminal::HyperlinkRegistry;
 use dash_ui::theme;
@@ -24,7 +24,9 @@ use crate::parse::{
     highlight_code_line, parse_message_body, CodeTokenKind, ContentBlock, DataTable, ParsedMessage,
     StyledSpan,
 };
-use crate::ui::{format_bytes, format_smart_timestamp, friendly_label_name, truncate_width};
+use crate::ui::{
+    format_bytes, format_full_timestamp, powerline_pill, truncate_width, user_label_names,
+};
 
 /// Cached parsed representation of a single Gmail message.
 #[derive(Debug, Clone)]
@@ -254,6 +256,8 @@ pub struct ThreadRenderContext<'a> {
     pub thread: &'a Thread,
     pub labels: &'a [Label],
     pub reading_width: u16,
+    pub syncing: bool,
+    pub spinner_tick: usize,
     pub parsed_cache: &'a HashMap<String, ParsedMsgCache>,
     pub hyperlinks: &'a mut HyperlinkRegistry,
     pub state: &'a mut ThreadViewState,
@@ -280,7 +284,7 @@ pub fn render_thread(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
+            Constraint::Length(1),
             Constraint::Length(find_h),
             Constraint::Min(1),
         ])
@@ -323,87 +327,158 @@ pub fn render_thread(
         let is_focused = idx == ctx.state.focused_msg;
         let is_expanded = ctx.state.expanded_msgs.contains(&idx);
         let is_draft = msg.is_draft();
-        let rail = if is_focused { "┃ " } else { "│ " };
+        let rail = if is_focused { " ┃ " } else { " │ " };
         let rail_style = if is_draft {
-            Style::default().fg(theme::MOCHA_PEACH)
+            Style::default()
+                .fg(if is_focused {
+                    theme::MOCHA_YELLOW
+                } else {
+                    theme::MOCHA_DRAFT_MUTED_GOLD
+                })
+                .bg(Color::Reset)
         } else if is_focused {
             Style::default()
-                .fg(theme::MOCHA_LAVENDER)
+                .fg(theme::MOCHA_BLUE)
+                .bg(Color::Reset)
                 .add_modifier(Modifier::BOLD)
         } else {
-            theme::border_style()
+            Style::default().fg(theme::MOCHA_SURFACE2).bg(Color::Reset)
         };
 
         let ts = msg
             .internal_date_ms()
-            .map(|ms| format_smart_timestamp(ms, now))
+            .map(|ms| format_full_timestamp(ms, now))
             .unwrap_or_else(|| msg.date_header().to_string());
 
+        // Transparent Color::Reset bg on regular message headers (even when focused!);
+        // warm amber draft tint for draft bubbles.
         let header_bg = if is_draft {
-            theme::TINT_DRAFT_BG
-        } else if is_focused {
-            theme::MOCHA_SURFACE0
+            if is_focused {
+                theme::TINT_DRAFT_FOCUSED_BG
+            } else {
+                theme::TINT_DRAFT_UNFOCUSED_BG
+            }
         } else {
             Color::Reset
         };
+        let msg_num = idx + 1;
+        let star_suffix = if msg.is_starred() { " ★" } else { "" };
 
         if !is_expanded {
-            // 1-line collapsed summary card
-            let summary = format!(
-                "{} — {}",
-                truncate_width(msg.from(), 28),
-                truncate_width(&msg.snippet, body_width.saturating_sub(42))
-            );
-            lines.push(Line::from(vec![
+            // 1-line collapsed summary card (transparent bg)
+            let marker = format!(" ▸ #{msg_num}  ");
+            let marker_style = if is_focused {
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .bg(header_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme::MOCHA_OVERLAY0).bg(header_bg)
+            };
+            let sender = truncate_width(msg.from(), 26);
+            let right_w = ts.width() + star_suffix.width() + 2;
+            let snip_max = body_width.saturating_sub(marker.width() + sender.width() + right_w + 5);
+            let snip = truncate_width(&msg.snippet, snip_max);
+            let left_w = marker.width() + sender.width() + 3 + snip.width();
+            let pad = body_width.saturating_sub(left_w + right_w);
+            let mut spans = vec![
                 Span::styled(rail, rail_style),
+                Span::styled(marker, marker_style),
                 Span::styled(
-                    "▸ ",
-                    Style::default().fg(theme::MOCHA_OVERLAY1).bg(header_bg),
+                    sender,
+                    Style::default()
+                        .fg(theme::MOCHA_TEXT)
+                        .bg(header_bg)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    summary,
+                    " — ",
+                    Style::default().fg(theme::MOCHA_OVERLAY0).bg(header_bg),
+                ),
+                Span::styled(
+                    snip,
                     Style::default().fg(theme::MOCHA_SUBTEXT0).bg(header_bg),
                 ),
-                Span::styled(
-                    format!("  {ts}"),
-                    Style::default().fg(theme::MOCHA_OVERLAY1).bg(header_bg),
-                ),
-            ]));
+                Span::styled(" ".repeat(pad.max(2)), Style::default().bg(header_bg)),
+                Span::styled(ts, Style::default().fg(theme::MOCHA_OVERLAY0).bg(header_bg)),
+            ];
+            if !star_suffix.is_empty() {
+                spans.push(Span::styled(
+                    star_suffix,
+                    Style::default()
+                        .fg(theme::MOCHA_YELLOW)
+                        .bg(header_bg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.push(Line::from(spans));
             lines.push(Line::default());
             continue;
         }
 
-        // Expanded message header
+        // Expanded message header (transparent bg for normal messages, warm draft tint for drafts)
+        let marker = format!(" ▾ #{msg_num}  ");
+        let marker_style = if is_draft {
+            Style::default()
+                .fg(theme::MOCHA_YELLOW)
+                .bg(header_bg)
+                .add_modifier(Modifier::BOLD)
+        } else if is_focused {
+            Style::default()
+                .fg(theme::MOCHA_BLUE)
+                .bg(header_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::MOCHA_OVERLAY0).bg(header_bg)
+        };
+
         let mut hdr_spans = vec![
             Span::styled(rail, rail_style),
-            Span::styled(
-                if is_draft { "✎ DRAFT  " } else { "▾ " },
-                Style::default()
-                    .fg(if is_draft {
-                        theme::MOCHA_PEACH
-                    } else {
-                        theme::MOCHA_MAUVE
-                    })
-                    .bg(header_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                truncate_width(msg.from(), body_width.saturating_sub(24)),
-                Style::default()
-                    .fg(theme::MOCHA_TEXT)
-                    .bg(header_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("  {ts}"),
-                Style::default().fg(theme::MOCHA_OVERLAY1).bg(header_bg),
-            ),
+            Span::styled(marker.clone(), marker_style),
         ];
+        if is_draft {
+            hdr_spans.extend(powerline_pill(
+                "󰙏 Draft",
+                theme::MOCHA_CRUST,
+                theme::MOCHA_YELLOW,
+            ));
+            hdr_spans.push(Span::styled("  ", Style::default().bg(header_bg)));
+        }
+        let right_w = ts.width() + star_suffix.width() + 2;
+        let sender_max =
+            body_width.saturating_sub(marker.width() + right_w + if is_draft { 14 } else { 4 });
+        let sender = truncate_width(msg.from(), sender_max);
+        hdr_spans.push(Span::styled(
+            sender.clone(),
+            Style::default()
+                .fg(theme::MOCHA_TEXT)
+                .bg(header_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
         if msg.is_unread() {
             hdr_spans.push(Span::styled(
-                "  ● UNREAD",
+                "  ",
                 Style::default()
                     .fg(theme::MOCHA_BLUE)
+                    .bg(header_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        let used_left: usize = hdr_spans.iter().skip(1).map(|s| s.content.width()).sum();
+        let pad = body_width.saturating_sub(used_left + right_w);
+        hdr_spans.push(Span::styled(
+            " ".repeat(pad.max(2)),
+            Style::default().bg(header_bg),
+        ));
+        hdr_spans.push(Span::styled(
+            ts,
+            Style::default().fg(theme::MOCHA_OVERLAY0).bg(header_bg),
+        ));
+        if !star_suffix.is_empty() {
+            hdr_spans.push(Span::styled(
+                star_suffix,
+                Style::default()
+                    .fg(theme::MOCHA_YELLOW)
                     .bg(header_bg)
                     .add_modifier(Modifier::BOLD),
             ));
@@ -413,20 +488,20 @@ pub fn render_thread(
         if !msg.to().is_empty() {
             lines.push(Line::from(vec![
                 Span::styled(rail, rail_style),
-                Span::styled("  To: ", theme::muted_style()),
+                Span::styled("  To: ", theme::muted_style().bg(header_bg)),
                 Span::styled(
                     truncate_width(msg.to(), body_width.saturating_sub(8)),
-                    theme::subtext_style(),
+                    theme::subtext_style().bg(header_bg),
                 ),
             ]));
         }
         if !msg.cc().is_empty() {
             lines.push(Line::from(vec![
                 Span::styled(rail, rail_style),
-                Span::styled("  Cc: ", theme::muted_style()),
+                Span::styled("  Cc: ", theme::muted_style().bg(header_bg)),
                 Span::styled(
                     truncate_width(msg.cc(), body_width.saturating_sub(8)),
-                    theme::subtext_style(),
+                    theme::subtext_style().bg(header_bg),
                 ),
             ]));
         }
@@ -437,8 +512,8 @@ pub fn render_thread(
                 Span::styled(
                     "  [e] Edit inline  [v] $EDITOR  [S] Send draft  [D] Discard draft",
                     Style::default()
-                        .fg(theme::MOCHA_PEACH)
-                        .bg(theme::TINT_DRAFT_BG)
+                        .fg(theme::MOCHA_YELLOW)
+                        .bg(header_bg)
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
@@ -621,80 +696,100 @@ pub fn render_thread(
 }
 
 fn render_sticky_header(area: Rect, buf: &mut Buffer, ctx: &ThreadRenderContext<'_>) {
-    let pct = ctx.state.scroll_percent();
-    let msg_count = ctx.thread.messages.len();
-    let right_meta = format!(
-        " {} msg{} · {}% · W:{} ",
-        msg_count,
-        if msg_count == 1 { "" } else { "s" },
-        pct,
-        ctx.reading_width
-    );
-    let right_w = right_meta.width() as u16;
+    // Single-row transparent top header bar
+    for x in area.x..area.x + area.width {
+        buf[(x, area.y)]
+            .set_symbol(" ")
+            .set_style(theme::base_style());
+    }
 
-    let mut row1_spans = vec![
+    let msg_count = ctx.thread.messages.len();
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
+    if ctx.syncing {
+        let frame = SPINNER_FRAMES[ctx.spinner_tick % SPINNER_FRAMES.len()];
+        right_spans.push(Span::styled(
+            format!("{frame} "),
+            Style::default()
+                .fg(theme::MOCHA_TEAL)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if msg_count > 1 {
+        right_spans.push(Span::styled(
+            format!(
+                "Msg {} of {} ",
+                (ctx.state.focused_msg + 1).min(msg_count),
+                msg_count
+            ),
+            Style::default().fg(theme::MOCHA_SUBTEXT0).bg(Color::Reset),
+        ));
+    }
+    let right_line = Line::from(right_spans);
+    let right_w = right_line.width() as u16;
+
+    let mut left_spans: Vec<Span<'static>> = vec![
         Span::styled(
-            if ctx.thread.is_starred() {
-                " ★ "
-            } else {
-                " "
-            },
-            Style::default().fg(theme::MOCHA_YELLOW),
+            " 󰁍 ",
+            Style::default().fg(theme::MOCHA_SUBTEXT0).bg(Color::Reset),
         ),
         Span::styled(
-            truncate_width(
-                ctx.thread.subject(),
-                usize::from(area.width).saturating_sub(usize::from(right_w) + 6),
-            ),
-            theme::heading_style(),
+            "Esc",
+            Style::default()
+                .fg(theme::MOCHA_BLUE)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " Back   ",
+            Style::default().fg(theme::MOCHA_SUBTEXT0).bg(Color::Reset),
         ),
     ];
 
-    // Label pills on row 1 (or row 2)
-    let mut pill_spans = vec![Span::raw(" ")];
-    for lid in ctx.thread.all_label_ids() {
-        if let Some(name) = friendly_label_name(&lid, ctx.labels) {
-            pill_spans.push(Span::styled(
-                format!(" {name} "),
-                Style::default()
-                    .bg(theme::TINT_ACTIVE_TAB_BG)
-                    .fg(theme::MOCHA_LAVENDER),
-            ));
-            pill_spans.push(Span::raw(" "));
-        }
+    if ctx.thread.has_draft() {
+        left_spans.extend(powerline_pill(
+            "Draft",
+            theme::MOCHA_CRUST,
+            theme::MOCHA_YELLOW,
+        ));
+        left_spans.push(Span::raw(" "));
+    }
+    if ctx.thread.is_starred() {
+        left_spans.push(Span::styled(
+            " ",
+            Style::default()
+                .fg(theme::MOCHA_YELLOW)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    for lbl in user_label_names(ctx.thread, ctx.labels, 2) {
+        left_spans.extend(powerline_pill(
+            truncate_width(&lbl, 14),
+            theme::MOCHA_TEXT,
+            theme::MOCHA_SURFACE1,
+        ));
+        left_spans.push(Span::raw(" "));
     }
 
-    if pill_spans.len() == 1 {
-        row1_spans.push(Span::raw(""));
-    }
+    let prefix_w: usize = left_spans.iter().map(|s| s.content.width()).sum();
+    let subj_max = usize::from(area.width).saturating_sub(prefix_w + usize::from(right_w) + 2);
+    left_spans.push(Span::styled(
+        truncate_width(ctx.thread.subject(), subj_max),
+        Style::default()
+            .fg(theme::MOCHA_TEXT)
+            .bg(Color::Reset)
+            .add_modifier(Modifier::BOLD),
+    ));
 
     buf.set_line(
         area.x,
         area.y,
-        &Line::from(row1_spans),
+        &Line::from(left_spans),
         area.width.saturating_sub(right_w),
     );
-    if right_w <= area.width {
-        buf.set_line(
-            area.x + area.width - right_w,
-            area.y,
-            &Line::from(Span::styled(right_meta, theme::muted_style())),
-            right_w,
-        );
-    }
-
-    if area.height >= 2 {
-        if pill_spans.len() > 1 {
-            buf.set_line(area.x, area.y + 1, &Line::from(pill_spans), area.width);
-        } else {
-            let div = "─".repeat(usize::from(area.width));
-            buf.set_line(
-                area.x,
-                area.y + 1,
-                &Line::from(Span::styled(div, theme::border_style())),
-                area.width,
-            );
-        }
+    if right_w > 0 && right_w <= area.width {
+        buf.set_line(area.x + area.width - right_w, area.y, &right_line, right_w);
     }
 }
 
@@ -1492,14 +1587,17 @@ mod tests {
             thread: &thread,
             labels: &[],
             reading_width: 88,
+            syncing: false,
+            spinner_tick: 0,
             parsed_cache: &parsed_cache,
             hyperlinks: &mut hyperlinks,
             state: &mut state,
         };
         render_thread(buf.area, &mut buf, &mut ctx);
 
-        // Rail `┃` must be at x = 1 (left-aligned), NOT centered at x = 40
-        assert_eq!(buf[(1, 2)].symbol(), "┃");
+        // Rail ` ┃ ` starts at x = 1 (so `┃` is at x = 2), NOT centered at x = 40
+        assert_eq!(buf[(2, 1)].symbol(), "┃");
+        assert_eq!(buf[(2, 1)].fg, theme::MOCHA_BLUE);
         assert!(buffer_text(&buf).contains("Fallback snippet text"));
     }
 
@@ -1523,6 +1621,8 @@ mod tests {
             thread: &thread,
             labels: &[],
             reading_width: 88,
+            syncing: false,
+            spinner_tick: 0,
             parsed_cache: &parsed_cache,
             hyperlinks: &mut hyperlinks,
             state: &mut state,
@@ -1567,6 +1667,8 @@ mod tests {
             thread: &thread,
             labels: &[],
             reading_width: 88,
+            syncing: false,
+            spinner_tick: 0,
             parsed_cache: &parsed_cache,
             hyperlinks: &mut hyperlinks,
             state: &mut state,
@@ -1616,6 +1718,8 @@ mod tests {
             thread: &thread,
             labels: &[],
             reading_width: 88,
+            syncing: false,
+            spinner_tick: 0,
             parsed_cache: &parsed_cache,
             hyperlinks: &mut hyperlinks,
             state: &mut state,
