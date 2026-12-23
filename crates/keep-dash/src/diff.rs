@@ -1,0 +1,616 @@
+use crate::backend::markdown::parse_checklist_line;
+use crate::backend::ChecklistSyncStep;
+use crate::model::{Note, NoteKind};
+
+/// Parsed result of a user's `$EDITOR` Markdown buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditedNote {
+    pub title: String,
+    pub body: String,
+    pub items: Vec<(String, bool)>,
+}
+
+/// Export a [`Note`] into pure human-readable Markdown for `$EDITOR` editing
+/// (no YAML frontmatter and no hidden item IDs).
+pub fn export_note_to_markdown(note: &Note) -> String {
+    let mut out = String::new();
+    out.push_str("# ");
+    out.push_str(&note.title);
+    out.push_str("\n\n");
+
+    match note.kind {
+        NoteKind::Checklist => {
+            for item in &note.items {
+                let mark = if item.checked { 'x' } else { ' ' };
+                out.push_str(&format!("- [{mark}] {}\n", item.text));
+            }
+        }
+        NoteKind::Note => {
+            if !note.body.is_empty() {
+                out.push_str(&note.body);
+                if !note.body.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Parse an edited pure-Markdown buffer back into an [`EditedNote`].
+pub fn parse_edited_markdown(raw: &str, kind: NoteKind) -> EditedNote {
+    let normalized = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+
+    let mut title = String::new();
+    let mut content_start = 0usize;
+
+    // Locate first non-empty line to check for `# Title`
+    if let Some(first_non_empty) = lines.iter().position(|l| !l.trim().is_empty()) {
+        let first = lines[first_non_empty];
+        if let Some(rest) = first.strip_prefix("# ") {
+            title = rest.trim().to_string();
+            content_start = first_non_empty + 1;
+            if content_start < lines.len() && lines[content_start].trim().is_empty() {
+                content_start += 1;
+            }
+        } else if first.trim() == "#" {
+            title = String::new();
+            content_start = first_non_empty + 1;
+            if content_start < lines.len() && lines[content_start].trim().is_empty() {
+                content_start += 1;
+            }
+        }
+    }
+
+    let remaining = if content_start <= lines.len() {
+        &lines[content_start..]
+    } else {
+        &[]
+    };
+
+    match kind {
+        NoteKind::Note => {
+            let mut body = remaining.join("\n");
+            while body.ends_with('\n') {
+                body.pop();
+            }
+            EditedNote {
+                title,
+                body,
+                items: Vec::new(),
+            }
+        }
+        NoteKind::Checklist => {
+            let mut items = Vec::new();
+            for line in remaining {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((text, checked)) = parse_checklist_line(trimmed) {
+                    if !text.is_empty() {
+                        items.push((text, checked));
+                    }
+                } else if let Some(rest) = trimmed
+                    .strip_prefix("- ")
+                    .or_else(|| trimmed.strip_prefix("* "))
+                {
+                    let text = rest.trim();
+                    if !text.is_empty() {
+                        items.push((text.to_string(), false));
+                    }
+                } else {
+                    items.push((trimmed.to_string(), false));
+                }
+            }
+            EditedNote {
+                title,
+                body: String::new(),
+                items,
+            }
+        }
+    }
+}
+
+/// Deterministically reconcile an edited checklist against the original [`Note`],
+/// emitting minimal [`ChecklistSyncStep`] operations.
+///
+/// Strategy:
+/// 1. Match unchanged text items first (preferring exact `(text, checked)` matches
+///    before text-only matches so duplicates avoid spurious check toggles).
+/// 2. Pair remaining unmatched items as in-place text edits within monotone anchor
+///    segments (positional pairing between LIS-ordered anchors).
+/// 3. Emit steps in an order guaranteed to converge identically on both local and
+///    remote backends (even when newly added items receive server-assigned IDs):
+///    `UpdateTitle` -> `RemoveItems` -> `UpdateItem` -> `SetItemsChecked` ->
+///    `ReorderItems` (only if kept items changed relative order) -> `AddItem`
+///    (in ascending target index order).
+pub fn diff_checklist(original: &Note, edited: &EditedNote) -> Vec<ChecklistSyncStep> {
+    let orig = &original.items;
+    let edit = &edited.items;
+    let orig_len = orig.len();
+    let edit_len = edit.len();
+
+    let mut orig_to_edit: Vec<Option<usize>> = vec![None; orig_len];
+    let mut edit_to_orig: Vec<Option<usize>> = vec![None; edit_len];
+
+    // Pass 1a: Exact (text, checked) match
+    for (e_idx, (e_text, e_checked)) in edit.iter().enumerate() {
+        if let Some(o_idx) = orig.iter().enumerate().position(|(idx, item)| {
+            orig_to_edit[idx].is_none() && item.text == *e_text && item.checked == *e_checked
+        }) {
+            orig_to_edit[o_idx] = Some(e_idx);
+            edit_to_orig[e_idx] = Some(o_idx);
+        }
+    }
+
+    // Pass 1b: Exact text match (checked state toggled)
+    for (e_idx, (e_text, _)) in edit.iter().enumerate() {
+        if edit_to_orig[e_idx].is_some() {
+            continue;
+        }
+        if let Some(o_idx) = orig
+            .iter()
+            .enumerate()
+            .position(|(idx, item)| orig_to_edit[idx].is_none() && item.text == *e_text)
+        {
+            orig_to_edit[o_idx] = Some(e_idx);
+            edit_to_orig[e_idx] = Some(o_idx);
+        }
+    }
+
+    // Pass 2: In-place text edits paired positionally within monotone anchor segments.
+    // Anchors are the Longest Increasing Subsequence of matched `(e_idx, o_idx)` pairs.
+    let matched_pairs: Vec<(usize, usize)> = edit_to_orig
+        .iter()
+        .enumerate()
+        .filter_map(|(e_idx, maybe_o)| maybe_o.map(|o_idx| (e_idx, o_idx)))
+        .collect();
+    let anchors = longest_increasing_anchors(&matched_pairs);
+
+    let mut prev_e = 0usize;
+    let mut prev_o = 0usize;
+    let mut segments: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(anchors.len() + 1);
+    for &(ae, ao) in &anchors {
+        segments.push((prev_e, ae, prev_o, ao));
+        prev_e = ae + 1;
+        prev_o = ao + 1;
+    }
+    segments.push((prev_e, edit_len, prev_o, orig_len));
+
+    for (e_start, e_end, o_start, o_end) in segments {
+        let unmatched_e: Vec<usize> = (e_start..e_end)
+            .filter(|&e| edit_to_orig[e].is_none())
+            .collect();
+        let unmatched_o: Vec<usize> = (o_start..o_end)
+            .filter(|&o| orig_to_edit[o].is_none())
+            .collect();
+        for (&e_idx, &o_idx) in unmatched_e.iter().zip(unmatched_o.iter()) {
+            orig_to_edit[o_idx] = Some(e_idx);
+            edit_to_orig[e_idx] = Some(o_idx);
+        }
+    }
+
+    let mut steps = Vec::new();
+
+    // 1. Title update
+    if edited.title != original.title {
+        steps.push(ChecklistSyncStep::UpdateTitle(edited.title.clone()));
+    }
+
+    // 2. Removed items
+    let removed_ids: Vec<String> = orig
+        .iter()
+        .enumerate()
+        .filter(|(o_idx, _)| orig_to_edit[*o_idx].is_none())
+        .map(|(_, item)| item.id.clone())
+        .collect();
+    if !removed_ids.is_empty() {
+        steps.push(ChecklistSyncStep::RemoveItems(removed_ids));
+    }
+
+    // 3. In-place text updates
+    for (e_idx, (e_text, _)) in edit.iter().enumerate() {
+        if let Some(o_idx) = edit_to_orig[e_idx] {
+            if orig[o_idx].text != *e_text {
+                steps.push(ChecklistSyncStep::UpdateItem {
+                    item_id: orig[o_idx].id.clone(),
+                    text: e_text.clone(),
+                });
+            }
+        }
+    }
+
+    // 4. Checked-state updates
+    let checked_updates: Vec<(String, bool)> = edit
+        .iter()
+        .enumerate()
+        .filter_map(|(e_idx, (_, e_checked))| {
+            let o_idx = edit_to_orig[e_idx]?;
+            if orig[o_idx].checked != *e_checked {
+                Some((orig[o_idx].id.clone(), *e_checked))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !checked_updates.is_empty() {
+        steps.push(ChecklistSyncStep::SetItemsChecked(checked_updates));
+    }
+
+    // 5. Reorder kept items only if their relative order changed
+    let kept_original_order: Vec<&str> = orig
+        .iter()
+        .enumerate()
+        .filter(|(o_idx, _)| orig_to_edit[*o_idx].is_some())
+        .map(|(_, item)| item.id.as_str())
+        .collect();
+    let kept_target_order: Vec<String> = edit_to_orig
+        .iter()
+        .filter_map(|maybe_o| maybe_o.map(|o_idx| orig[o_idx].id.clone()))
+        .collect();
+    let kept_target_refs: Vec<&str> = kept_target_order.iter().map(String::as_str).collect();
+    if kept_original_order != kept_target_refs {
+        steps.push(ChecklistSyncStep::ReorderItems(kept_target_order));
+    }
+
+    // 6. Newly added items inserted in ascending final index order
+    for (e_idx, (e_text, e_checked)) in edit.iter().enumerate() {
+        if edit_to_orig[e_idx].is_none() {
+            steps.push(ChecklistSyncStep::AddItem {
+                text: e_text.clone(),
+                checked: *e_checked,
+                index: Some(e_idx),
+            });
+        }
+    }
+
+    steps
+}
+
+/// Compute a deterministic Longest Increasing Subsequence over `o_idx` for pairs
+/// already ordered by `e_idx`.
+fn longest_increasing_anchors(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let n = pairs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut dp = vec![1usize; n];
+    let mut prev: Vec<Option<usize>> = vec![None; n];
+    let mut best_len = 1usize;
+    let mut best_end = 0usize;
+
+    for i in 0..n {
+        for j in 0..i {
+            if pairs[j].1 < pairs[i].1 && dp[j] + 1 > dp[i] {
+                dp[i] = dp[j] + 1;
+                prev[i] = Some(j);
+            }
+        }
+        if dp[i] > best_len {
+            best_len = dp[i];
+            best_end = i;
+        }
+    }
+
+    let mut result = Vec::with_capacity(best_len);
+    let mut cur = Some(best_end);
+    while let Some(idx) = cur {
+        result.push(pairs[idx]);
+        cur = prev[idx];
+    }
+    result.reverse();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ChecklistItem, NoteColor};
+    use chrono::DateTime;
+    use std::collections::{HashMap, HashSet};
+
+    fn make_checklist(title: &str, items: &[(&str, &str, bool)]) -> Note {
+        let ts = DateTime::from_timestamp(1_735_000_000, 0).unwrap();
+        Note {
+            id: "cl-1".to_string(),
+            title: title.to_string(),
+            kind: NoteKind::Checklist,
+            body: String::new(),
+            items: items
+                .iter()
+                .map(|(id, text, checked)| ChecklistItem {
+                    id: (*id).to_string(),
+                    text: (*text).to_string(),
+                    checked: *checked,
+                })
+                .collect(),
+            pinned: false,
+            archived: false,
+            trashed: false,
+            color: NoteColor::Default,
+            labels: Vec::new(),
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+
+    /// Pure simulator for applying `ChecklistSyncStep`s with opaque server-assigned IDs.
+    fn simulate_steps(
+        original: &Note,
+        steps: &[ChecklistSyncStep],
+    ) -> (String, Vec<(String, bool)>) {
+        let mut title = original.title.clone();
+        let mut items = original.items.clone();
+        let mut next_server_id = 100usize;
+
+        for step in steps {
+            match step {
+                ChecklistSyncStep::UpdateTitle(t) => title = t.clone(),
+                ChecklistSyncStep::RemoveItems(ids) => {
+                    let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                    items.retain(|it| !set.contains(it.id.as_str()));
+                }
+                ChecklistSyncStep::UpdateItem { item_id, text } => {
+                    let item = items
+                        .iter_mut()
+                        .find(|it| it.id == *item_id)
+                        .expect("UpdateItem id must exist");
+                    item.text = text.clone();
+                }
+                ChecklistSyncStep::SetItemsChecked(updates) => {
+                    let map: HashMap<&str, bool> =
+                        updates.iter().map(|(id, c)| (id.as_str(), *c)).collect();
+                    for item in &mut items {
+                        if let Some(&c) = map.get(item.id.as_str()) {
+                            item.checked = c;
+                        }
+                    }
+                }
+                ChecklistSyncStep::ReorderItems(order) => {
+                    let mut by_id: HashMap<String, ChecklistItem> =
+                        items.drain(..).map(|it| (it.id.clone(), it)).collect();
+                    for id in order {
+                        items.push(by_id.remove(id).expect("ReorderItems id must exist"));
+                    }
+                    assert!(by_id.is_empty(), "ReorderItems must cover all kept items");
+                }
+                ChecklistSyncStep::AddItem {
+                    text,
+                    checked,
+                    index,
+                } => {
+                    next_server_id += 1;
+                    let pos = index.map_or(items.len(), |i| i.min(items.len()));
+                    items.insert(
+                        pos,
+                        ChecklistItem {
+                            id: format!("srv-{next_server_id}"),
+                            text: text.clone(),
+                            checked: *checked,
+                        },
+                    );
+                }
+            }
+        }
+
+        let final_items = items.into_iter().map(|it| (it.text, it.checked)).collect();
+        (title, final_items)
+    }
+
+    #[test]
+    fn export_and_parse_round_trip_for_note_and_checklist() {
+        let note = Note {
+            id: "n1".to_string(),
+            title: "Meeting Notes".to_string(),
+            kind: NoteKind::Note,
+            body: "Line one\n\nLine two".to_string(),
+            items: Vec::new(),
+            pinned: false,
+            archived: false,
+            trashed: false,
+            color: NoteColor::Default,
+            labels: Vec::new(),
+            created_at: DateTime::from_timestamp(1_735_000_000, 0).unwrap(),
+            updated_at: DateTime::from_timestamp(1_735_000_000, 0).unwrap(),
+        };
+        let exported = export_note_to_markdown(&note);
+        assert_eq!(exported, "# Meeting Notes\n\nLine one\n\nLine two\n");
+        let parsed = parse_edited_markdown(&exported, NoteKind::Note);
+        assert_eq!(parsed.title, "Meeting Notes");
+        assert_eq!(parsed.body, "Line one\n\nLine two");
+
+        let cl = make_checklist("Todo", &[("i1", "Alpha", false), ("i2", "Beta", true)]);
+        let cl_md = export_note_to_markdown(&cl);
+        assert_eq!(cl_md, "# Todo\n\n- [ ] Alpha\n- [x] Beta\n");
+        assert!(!cl_md.contains("<!--"));
+        let cl_parsed = parse_edited_markdown(&cl_md, NoteKind::Checklist);
+        assert_eq!(cl_parsed.title, "Todo");
+        assert_eq!(
+            cl_parsed.items,
+            vec![("Alpha".to_string(), false), ("Beta".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn diff_checklist_individual_operations_are_minimal() {
+        let orig = make_checklist(
+            "Shop",
+            &[
+                ("a", "Milk", false),
+                ("b", "Eggs", false),
+                ("c", "Bread", true),
+            ],
+        );
+
+        // No-op
+        let noop = EditedNote {
+            title: "Shop".into(),
+            body: String::new(),
+            items: vec![
+                ("Milk".into(), false),
+                ("Eggs".into(), false),
+                ("Bread".into(), true),
+            ],
+        };
+        assert!(diff_checklist(&orig, &noop).is_empty());
+
+        // Title change only
+        let mut title_only = noop.clone();
+        title_only.title = "Groceries".into();
+        assert_eq!(
+            diff_checklist(&orig, &title_only),
+            vec![ChecklistSyncStep::UpdateTitle("Groceries".into())]
+        );
+
+        // Toggle check only
+        let mut toggle = noop.clone();
+        toggle.items[1].1 = true;
+        assert_eq!(
+            diff_checklist(&orig, &toggle),
+            vec![ChecklistSyncStep::SetItemsChecked(vec![("b".into(), true)])]
+        );
+
+        // Edit text in place only
+        let mut edit_text = noop.clone();
+        edit_text.items[1].0 = "Organic Eggs".into();
+        assert_eq!(
+            diff_checklist(&orig, &edit_text),
+            vec![ChecklistSyncStep::UpdateItem {
+                item_id: "b".into(),
+                text: "Organic Eggs".into(),
+            }]
+        );
+
+        // Add item at middle index
+        let mut add = noop.clone();
+        add.items.insert(1, ("Butter".into(), false));
+        assert_eq!(
+            diff_checklist(&orig, &add),
+            vec![ChecklistSyncStep::AddItem {
+                text: "Butter".into(),
+                checked: false,
+                index: Some(1),
+            }]
+        );
+
+        // Remove item
+        let mut remove = noop.clone();
+        remove.items.remove(0);
+        assert_eq!(
+            diff_checklist(&orig, &remove),
+            vec![ChecklistSyncStep::RemoveItems(vec!["a".into()])]
+        );
+
+        // Reorder items only
+        let reorder = EditedNote {
+            title: "Shop".into(),
+            body: String::new(),
+            items: vec![
+                ("Bread".into(), true),
+                ("Milk".into(), false),
+                ("Eggs".into(), false),
+            ],
+        };
+        assert_eq!(
+            diff_checklist(&orig, &reorder),
+            vec![ChecklistSyncStep::ReorderItems(vec![
+                "c".into(),
+                "a".into(),
+                "b".into(),
+            ])]
+        );
+    }
+
+    #[test]
+    fn diff_checklist_combined_edits_reconcile_identically() {
+        let orig = make_checklist(
+            "Sprint",
+            &[
+                ("1", "Spec", true),
+                ("2", "Drop me", false),
+                ("3", "Build", false),
+                ("4", "Ship", false),
+                ("5", "Verify", false),
+            ],
+        );
+
+        let edited = EditedNote {
+            title: "Sprint v2".into(),
+            body: String::new(),
+            items: vec![
+                ("Kickoff".into(), true),
+                ("Ship".into(), true),
+                ("Spec".into(), true),
+                ("Build backend".into(), false),
+                ("Retro".into(), false),
+            ],
+        };
+
+        let steps = diff_checklist(&orig, &edited);
+        assert!(!steps.is_empty());
+        let (final_title, final_items) = simulate_steps(&orig, &steps);
+        assert_eq!(final_title, edited.title);
+        assert_eq!(final_items, edited.items);
+    }
+
+    #[test]
+    fn diff_checklist_handles_duplicate_texts_and_full_replacement() {
+        let orig = make_checklist(
+            "Dupes",
+            &[
+                ("1", "Water", false),
+                ("2", "Water", true),
+                ("3", "Tea", false),
+            ],
+        );
+
+        // Swap the two duplicate Water items' checked states + add a third
+        let edited = EditedNote {
+            title: "Dupes".into(),
+            body: String::new(),
+            items: vec![
+                ("Water".into(), true),
+                ("Water".into(), false),
+                ("Water".into(), false),
+                ("Tea".into(), true),
+            ],
+        };
+        let steps = diff_checklist(&orig, &edited);
+        let (final_title, final_items) = simulate_steps(&orig, &steps);
+        assert_eq!(final_title, edited.title);
+        assert_eq!(final_items, edited.items);
+
+        // Empty checklist -> populated
+        let empty = make_checklist("New", &[]);
+        let populated = EditedNote {
+            title: "New".into(),
+            body: String::new(),
+            items: vec![("First".into(), false), ("Second".into(), true)],
+        };
+        let add_steps = diff_checklist(&empty, &populated);
+        assert_eq!(add_steps.len(), 2);
+        let (_, res) = simulate_steps(&empty, &add_steps);
+        assert_eq!(res, populated.items);
+
+        // Populated -> empty
+        let cleared = EditedNote {
+            title: "Dupes".into(),
+            body: String::new(),
+            items: Vec::new(),
+        };
+        let clear_steps = diff_checklist(&orig, &cleared);
+        assert_eq!(
+            clear_steps,
+            vec![ChecklistSyncStep::RemoveItems(vec![
+                "1".into(),
+                "2".into(),
+                "3".into(),
+            ])]
+        );
+        let (_, res) = simulate_steps(&orig, &clear_steps);
+        assert!(res.is_empty());
+    }
+}

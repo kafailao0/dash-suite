@@ -1,0 +1,25 @@
+[package]
+name = "keep-dash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Terminal notes and checklist dashboard built on dash-ui"
+
+[dependencies]
+dash-ui = { path = "../dash-ui" }
+tokio.workspace = true
+async-trait.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+regex.workspace = true
+unicode-width.workspace = true
+dirs.workspace = true
+rand.workspace = true
+libc.workspace = true
+signal-hook.workspace = true

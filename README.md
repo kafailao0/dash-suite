@@ -6,6 +6,7 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 
 - **`crates/dash-ui`** — Shared terminal UI library: Catppuccin Mocha/Latte theming with live `~/.cache/theme-mode` switching, 2-row context-sensitive footer, reusable single/multi-line `ViInput` editor, floating modals (Help, Exit/Restart, Discard, Link Picker), and terminal integrations (OSC 8 hyperlinks, OSC 52 clipboard, OSC 1337 user vars, Kitty graphics inline images, `$EDITOR` round-trip, and signal/panic cleanup).
 - **`crates/gmail-dash`** — Full-width, two-screen terminal Gmail client featuring incremental Gmail History API sync, local caching, three cycleable inbox layouts, structured HTML/Markdown/table rendering, Calendar RSVP & Google Docs comment cards, docked Markdown composer with contact autocomplete, and multi-account XDG isolation.
+- **`crates/keep-dash`** — Single-column card-stream terminal notes & checklists dashboard with in-place Vi editing, `$EDITOR` Markdown diff reconciliation, color-coded cards, offline-first Markdown storage, and a pluggable JSON-over-stdio CLI backend.
 
 ## Google Cloud Console OAuth 2.0 Setup
 
@@ -166,25 +167,130 @@ The 2-row dynamic footer always displays only the keybindings valid in the curre
 - **Kitty Graphics Protocol**: Lazily downloads and previews inline images/attachments (`i`) inside Kitty, falling back to saving/opening via `open_command` on other terminals.
 - **`$EDITOR` Round-Trip**: Cleanly suspends raw mode and alternate screen to edit drafts in `$EDITOR` (default `nvim`), then restores the TUI and reloads changes.
 
+## keep-dash (Notes & Checklists)
+
+### Why a Pluggable Backend?
+
+The official Google Keep API is restricted to Google Workspace Enterprise accounts, lacks `update`/`patch` endpoints for modifying notes, and does not grant access to personal `@gmail.com` accounts. Rather than relying on undocumented scraping APIs, `keep-dash` is built around a pluggable `NoteBackend` trait with two built-in backends:
+
+1. **Default `markdown` backend (zero setup, offline-first)**: Stores one pure human-readable `.md` file per note in `$XDG_DATA_HOME/keep-dash/notes/` (typically `~/.local/share/keep-dash/notes/`) using YAML frontmatter (`id`, `title`, `kind`, `pinned`, `archived`, `trashed`, `color`, `labels`, `created_at`, `updated_at`) and atomic temp-file + `rename` writes. Easy to version with Git or sync with Syncthing.
+2. **External `cli` backend (JSON-over-stdio protocol v1)**: Delegates note CRUD and checklist operations to any external binary or script speaking a simple versioned JSON protocol over stdin/stdout.
+
+### Configuration (`config.toml`)
+
+See [examples/keep-dash-config.toml](examples/keep-dash-config.toml) for a full template (`~/.config/keep-dash/config.toml` by default):
+
+```toml
+backend = "cli" # "markdown" (default) or "cli"
+notes_dir = "~/.local/share/keep-dash/notes"
+# editor = "nvim"
+# open_command = "xdg-open"
+
+[cli]
+command = ["my-notes-adapter", "--stdio"]
+batch_args = ["--batch"] # optional: enables JSONL multi-step batch mode
+
+[cli.env]
+MY_ADAPTER_PROFILE = "default"
+```
+
+### External CLI Protocol (Version `1`)
+
+For each operation, `keep-dash` spawns `cli.command` and writes a single JSON line to stdin:
+
+```json
+{"version":1,"op":"list","params":{}}
+```
+
+The adapter writes a single JSON response envelope to stdout:
+
+```json
+{"ok":true,"data":[...]}
+```
+
+On failure, return `{"ok":false,"error":"human-readable message"}` (or a non-zero exit code).
+
+**Supported operations (18)**:
+- Read: `list`, `get` (`note_id`), `search` (`query`)
+- Notes: `create` (`title`, `kind`, `body`, `items`, `pinned`, `color`, `labels`), `update` (`note_id`, optional `title`/`body`/`labels`)
+- Checklist items: `add-item` (`note_id`, `text`, `checked`, `index`), `update-item` (`note_id`, `item_id`, `text`), `remove-item` (`note_id`, `item_id`), `set-items-checked` (`note_id`, `updates: [[item_id, checked], ...]`), `reorder-items` (`note_id`, `item_ids`)
+- Metadata & lifecycle: `pin`, `unpin`, `set-color` (`note_id`, `color`), `archive`, `unarchive`, `trash`, `untrash`, `delete` (all take `note_id`; `delete` returns `{"ok":true}`)
+
+**Single-process batch mode (`$EDITOR` checklist reconciliation)**:
+- When `cli.batch_args` is empty, `keep-dash` sends one JSON object: `{"version":1,"op":"batch","note_id":"...","steps":[...]}` and expects a single `{"ok":true,"data":<Note>}` response.
+- When `cli.batch_args` is non-empty, `keep-dash` appends `batch_args`, writes newline-delimited v1 `CliRequest` objects (JSONL) to stdin, and parses either a single `CliResponse<Note>` or one `CliResponse<Note>` per line.
+
+Minimal working Python adapter skeleton:
+
+```python
+#!/usr/bin/env python3
+import json, sys
+
+req = json.loads(sys.stdin.readline())
+op, params = req["op"], req.get("params", {})
+
+if op == "list":
+    print(json.dumps({"ok": True, "data": []}))
+elif op == "delete":
+    print(json.dumps({"ok": True}))
+else:
+    print(json.dumps({"ok": False, "error": f"unsupported op: {op}"}))
+```
+
+### CLI Options
+
+| Flag | Description |
+| --- | --- |
+| `--note <id>` | Focus and unfold a specific note ID on startup |
+| `--config <path>` | Use a custom `config.toml` path |
+
+### Keybindings
+
+| Keys | Action |
+| --- | --- |
+| `1`–`5`, `Tab` / `Shift-Tab` | Switch tabs (`All`, `Pinned`, `Lists`, `Archive`, `Trash`) |
+| `j` / `k`, `J` / `K` | Move across notes & checklist items / jump next & previous note |
+| `g` / `G`, `Ctrl-d` / `Ctrl-u` | Top / bottom, half-page down / up |
+| `z` / `Z` | Fold/unfold focused note / all notes |
+| `Space` / `x` | Toggle checklist item checked/unchecked |
+| `H` | Toggle visibility of completed checklist items |
+| `Ctrl-j`/`Ctrl-k`, `Alt-j`/`Alt-k`, `[`/`]` | Reorder selected checklist item down / up |
+| `d` | Remove selected checklist item |
+| `Enter` / `e`, `t` | Edit selected item or body / edit note title in place (Vi Insert mode) |
+| `o` / `I`, `n` / `N` | Insert item below/above / create new text note (`n`) or checklist (`N`) |
+| `Ctrl-s` / `Esc` | Save in-place edit / exit Insert → Normal → cancel (with discard prompt) |
+| `v` / `Ctrl-v` | Edit focused note/checklist in `$EDITOR` (auto-diffs checklist changes) |
+| `p` / `c` / `f` / `a` | Pin / Color Picker / Quick color filter / Archive |
+| `D` / `u` | Move to Trash (or permanent delete in Trash) / Undo delete or restore |
+| `O` / `y` / `Y` | Link Picker / Copy item or line / Copy full Markdown (OSC 52) |
+| `/` / `S` / `R` / `?` / `Esc` | Local filter / Backend search / Sync / Help / Clear or Exit modal |
+
+### Terminal Badges (`kitty-mux` / Kitty)
+
+`keep-dash` sets OSC 1337 `pin_icon` to `󰌵` (`\u{f0335}`) and publishes the total unchecked item count across active pinned checklists via `pin_badge` (and OSC 2 window title `keep-dash` / `keep-dash·N`).
+
 ## Build & Install
 
 ```bash
-cargo build --release -p gmail-dash
-install -m 755 target/release/gmail-dash ~/.local/bin/gmail-dash
+cargo build --release -p gmail-dash -p keep-dash
+install -Dm755 target/release/gmail-dash ~/.local/bin/gmail-dash
+install -Dm755 target/release/keep-dash ~/.local/bin/keep-dash
 ```
 
 ### Optional Restart Wrapper (Exit Code `75`)
 
-Choosing **Restart** (`r`) in the Exit modal exits cleanly with code `75`. To have your shell automatically relaunch `gmail-dash` (for example after rebuilding or changing configuration), wrap it in a small function:
+Choosing **Restart** (`r`) in the Exit modal exits cleanly with code `75`. To have your shell automatically relaunch `gmail-dash` or `keep-dash` (for example after rebuilding or changing configuration), wrap them in a small function:
 
 ```bash
-gmail-dash-loop() {
+dash-loop() {
+  local bin="$1"; shift
   while true; do
-    gmail-dash "$@"
+    "$bin" "$@"
     rc=$?
     [ "$rc" -eq 75 ] || return "$rc"
   done
 }
+# Usage: dash-loop gmail-dash   or   dash-loop keep-dash
 ```
 
 ## License
