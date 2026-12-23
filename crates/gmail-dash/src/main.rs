@@ -53,6 +53,10 @@ struct Cli {
     /// Path to a custom config.toml file
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Browse cached threads offline without OAuth login or live Gmail API calls
+    #[arg(long)]
+    offline: bool,
 }
 
 #[tokio::main]
@@ -104,7 +108,7 @@ async fn real_main() -> Result<i32> {
     let mut terminal = Terminal::new(backend)?;
 
     let run_result = {
-        let mut app = App::new(config, config_path, paths, cli.thread)?;
+        let mut app = App::new(config, config_path, paths, cli.thread, cli.offline)?;
         app.run(&mut terminal, should_exit).await
     };
 

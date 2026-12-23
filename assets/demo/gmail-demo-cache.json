@@ -1,0 +1,761 @@
+{
+  "profile_email": "demo@example.com",
+  "history_id": "10042",
+  "labels": [
+    {
+      "id": "INBOX",
+      "name": "INBOX",
+      "type": "system",
+      "threadsTotal": 9,
+      "threadsUnread": 5
+    },
+    {
+      "id": "CATEGORY_PERSONAL",
+      "name": "CATEGORY_PERSONAL",
+      "type": "system",
+      "threadsTotal": 6,
+      "threadsUnread": 2
+    },
+    {
+      "id": "CATEGORY_UPDATES",
+      "name": "CATEGORY_UPDATES",
+      "type": "system",
+      "threadsTotal": 3,
+      "threadsUnread": 3
+    },
+    {
+      "id": "STARRED",
+      "name": "STARRED",
+      "type": "system",
+      "threadsTotal": 1,
+      "threadsUnread": 0
+    },
+    {
+      "id": "IMPORTANT",
+      "name": "IMPORTANT",
+      "type": "system",
+      "threadsTotal": 1,
+      "threadsUnread": 1
+    }
+  ],
+  "threads": {
+    "t_demo_01": {
+      "id": "t_demo_01",
+      "historyId": "10042",
+      "messages": [
+        {
+          "id": "m_demo_01a",
+          "threadId": "t_demo_01",
+          "labelIds": [
+            "INBOX",
+            "CATEGORY_PERSONAL"
+          ],
+          "snippet": "Sharing the baseline metrics before the v0.1.0 release cut.",
+          "historyId": "10042",
+          "internalDate": "1798025400000",
+          "payload": {
+            "mimeType": "multipart/alternative",
+            "headers": [
+              {
+                "name": "From",
+                "value": "Maya Lin <maya@example.com>"
+              },
+              {
+                "name": "To",
+                "value": "demo@example.com"
+              },
+              {
+                "name": "Subject",
+                "value": "Q4 Release Readiness & Benchmark Results"
+              },
+              {
+                "name": "Date",
+                "value": "Wed, 23 Dec 2026 11:30:00 +0000"
+              },
+              {
+                "name": "Message-ID",
+                "value": "<m_demo_01a@example.com>"
+              }
+            ],
+            "body": {
+              "size": 0
+            },
+            "parts": [
+              {
+                "partId": "0",
+                "mimeType": "text/plain",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/plain; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 105,
+                  "data": "U2hhcmluZyB0aGUgYmFzZWxpbmUgbWV0cmljcyBiZWZvcmUgdGhlIHYwLjEuMCByZWxlYXNlIGN1dC4gTGV0IG1lIGtub3cgaWYgdGhlIHN0YXJ0dXAgbnVtYmVycyBsb29rIGdvb2Qu"
+                }
+              },
+              {
+                "partId": "1",
+                "mimeType": "text/html",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/html; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 112,
+                  "data": "PHA-U2hhcmluZyB0aGUgYmFzZWxpbmUgbWV0cmljcyBiZWZvcmUgdGhlIHYwLjEuMCByZWxlYXNlIGN1dC4gTGV0IG1lIGtub3cgaWYgdGhlIHN0YXJ0dXAgbnVtYmVycyBsb29rIGdvb2QuPC9wPg"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "m_demo_01b",
+          "threadId": "t_demo_01",
+          "labelIds": [
+            "INBOX",
+            "CATEGORY_PERSONAL",
+            "UNREAD",
+            "IMPORTANT"
+          ],
+          "snippet": "All workspace crates are green across cargo fmt, clippy, and unit tests. Cold start 11-14ms.",
+          "historyId": "10042",
+          "internalDate": "1798038720000",
+          "payload": {
+            "mimeType": "multipart/alternative",
+            "headers": [
+              {
+                "name": "From",
+                "value": "Alex Rivera <alex@example.com>"
+              },
+              {
+                "name": "To",
+                "value": "demo@example.com"
+              },
+              {
+                "name": "Subject",
+                "value": "Q4 Release Readiness & Benchmark Results"
+              },
+              {
+                "name": "Date",
+                "value": "Wed, 23 Dec 2026 15:12:00 +0000"
+              },
+              {
+                "name": "Message-ID",
+                "value": "<m_demo_01b@example.com>"
+              }
+            ],
+            "body": {
+              "size": 0
+            },
+            "parts": [
+              {
+                "partId": "0",
+                "mimeType": "text/plain",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/plain; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 205,
+                  "data": "UTQgUmVsZWFzZSBSZWFkaW5lc3MgJiBCZW5jaG1hcmsgUmVzdWx0cwoKQWxsIHdvcmtzcGFjZSBjcmF0ZXMgcGFzc2VkIGNsaXBweSBhbmQgdW5pdCB0ZXN0cyB3aXRoIHplcm8gd2FybmluZ3MuIFNlZSB0aGUgbGF0ZXN0IHJlbGVhc2UgbWV0cmljcyBpbiB0aGUgdGFibGUgYW5kIGNoZWNrIHRoZSByYXRhdHVpIGRvY3MgYXQgaHR0cHM6Ly9yYXRhdHVpLnJzLg"
+                }
+              },
+              {
+                "partId": "1",
+                "mimeType": "text/html",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/html; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 1069,
+                  "data": "CjxoMj5RNCBSZWxlYXNlIFJlYWRpbmVzcyAmYW1wOyBCZW5jaG1hcmsgUmVzdWx0czwvaDI-CjxwPkFsbCB3b3Jrc3BhY2UgY3JhdGVzIGFyZSBncmVlbiBhY3Jvc3MgPGNvZGU-Y2FyZ28gZm10PC9jb2RlPiwgPGNvZGU-Y2xpcHB5IC1EIHdhcm5pbmdzPC9jb2RlPiwgYW5kIHVuaXQgdGVzdHMuIEhlcmUgYXJlIHRoZSByZWxlYXNlIGJpbmFyeSBudW1iZXJzOjwvcD4KPHRhYmxlPgogIDx0aGVhZD4KICAgIDx0cj48dGg-Q3JhdGU8L3RoPjx0aD5Db2xkIFN0YXJ0PC90aD48dGg-TWVtb3J5PC90aD48dGg-VGVzdHM8L3RoPjwvdHI-CiAgPC90aGVhZD4KICA8dGJvZHk-CiAgICA8dHI-PHRkPmRhc2gtdWk8L3RkPjx0ZD7igJQ8L3RkPjx0ZD5TaGFyZWQgbGliPC90ZD48dGQ-MjYgcGFzc2VkPC90ZD48L3RyPgogICAgPHRyPjx0ZD5nbWFpbC1kYXNoPC90ZD48dGQ-MTQgbXM8L3RkPjx0ZD4xOCBNQjwvdGQ-PHRkPjMzIHBhc3NlZDwvdGQ-PC90cj4KICAgIDx0cj48dGQ-a2VlcC1kYXNoPC90ZD48dGQ-MTEgbXM8L3RkPjx0ZD4xMiBNQjwvdGQ-PHRkPjMyIHBhc3NlZDwvdGQ-PC90cj4KICA8L3Rib2R5Pgo8L3RhYmxlPgo8dWw-CiAgPGxpPkNhdHBwdWNjaW4gTW9jaGEgJmFtcDsgTGF0dGUgYXV0by1zd2l0Y2hpbmcgdmVyaWZpZWQ8L2xpPgogIDxsaT5PU0MgOCBjbGlja2FibGUgbGlua3MgJmFtcDsgT1NDIDUyIGNsaXBib2FyZCBwYXNzdGhyb3VnaCBlbmFibGVkPC9saT4KICA8bGk-QnVpbHQgd2l0aCA8YSBocmVmPSJodHRwczovL3JhdGF0dWkucnMiPnJhdGF0dWkgZG9jczwvYT4gYW5kIGNyb3NzdGVybSAwLjI4PC9saT4KPC91bD4KPGRpdiBjbGFzcz0iZ21haWxfcXVvdGUiPgogIDxwPk9uIFdlZCwgRGVjIDIzLCAyMDI2IGF0IDEwOjE1IEFNLCBNYXlhIExpbiAmbHQ7bWF5YUBleGFtcGxlLmNvbSZndDsgd3JvdGU6PC9wPgogIDxibG9ja3F1b3RlPlNoYXJpbmcgdGhlIGJhc2VsaW5lIG1ldHJpY3MgYmVmb3JlIHRoZSB2MC4xLjAgcmVsZWFzZSBjdXQuIExldCBtZSBrbm93IGlmIHRoZSBzdGFydHVwIG51bWJlcnMgbG9vayBnb29kLjwvYmxvY2txdW90ZT4KPC9kaXY-Cg"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "t_demo_02": {
+      "id": "t_demo_02",
+      "historyId": "10041",
+      "messages": [
+        {
+          "id": "m_demo_02",
+          "threadId": "t_demo_02",
+          "labelIds": [
+            "INBOX",
+            "CATEGORY_PERSONAL",
+            "UNREAD"
+          ],
+          "snippet": "Invitation: Design Review: Terminal UX \u2014 Thu Dec 24, 17:00 UTC (Google Meet)",
+          "historyId": "10042",
+          "internalDate": "1798035000000",
+          "payload": {
+            "mimeType": "multipart/mixed",
+            "headers": [
+              {
+                "name": "From",
+                "value": "Sam Chen <sam@example.com>"
+              },
+              {
+                "name": "To",
+                "value": "demo@example.com"
+              },
+              {
+                "name": "Subject",
+                "value": "Design Review: Terminal UX"
+              },
+              {
+                "name": "Date",
+                "value": "Wed, 23 Dec 2026 14:10:00 +0000"
+              },
+              {
+                "name": "Message-ID",
+                "value": "<m_demo_02@example.com>"
+              }
+            ],
+            "body": {
+              "size": 0
+            },
+            "parts": [
+              {
+                "partId": "0",
+                "mimeType": "text/plain",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/plain; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 95,
+                  "data": "WW91IGhhdmUgYmVlbiBpbnZpdGVkIHRvIERlc2lnbiBSZXZpZXc6IFRlcm1pbmFsIFVYLiBKb2luOiBodHRwczovL21lZXQuZ29vZ2xlLmNvbS9hYmMtZGVmZy1oaWo"
+                }
+              },
+              {
+                "partId": "1",
+                "mimeType": "text/html",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/html; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 152,
+                  "data": "PHA-WW91IGhhdmUgYmVlbiBpbnZpdGVkIHRvIDxiPkRlc2lnbiBSZXZpZXc6IFRlcm1pbmFsIFVYPC9iPi48L3A-PHA-Sm9pbiB2aWRlbyBjYWxsOiA8YSBocmVmPSJodHRwczovL21lZXQuZ29vZ2xlLmNvbS9hYmMtZGVmZy1oaWoiPkdvb2dsZSBNZWV0PC9hPjwvcD4"
+                }
+              },
+              {
+                "partId": "2",
+                "mimeType": "text/calendar",
+                "filename": "invite.ics",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/calendar; charset=UTF-8; method=REQUEST"
+                  }
+                ],
+                "body": {
+                  "size": 616,
+                  "data": "QkVHSU46VkNBTEVOREFSDQpWRVJTSU9OOjIuMA0KUFJPRElEOi0vL2Rhc2gtc3VpdGUvL2RlbW8vL0VODQpNRVRIT0Q6UkVRVUVTVA0KQkVHSU46VkVWRU5UDQpVSUQ6ZGVtby1ldmVudC0yMDI2LTEyLTIzQGV4YW1wbGUuY29tDQpEVFNUQVJUOjIwMjYxMjI0VDE3MDAwMFoNCkRURU5EOjIwMjYxMjI0VDE3NDUwMFoNClNVTU1BUlk6RGVzaWduIFJldmlldzogVGVybWluYWwgVVgNCkxPQ0FUSU9OOmh0dHBzOi8vbWVldC5nb29nbGUuY29tL2FiYy1kZWZnLWhpag0KREVTQ1JJUFRJT046V2FsayB0aHJvdWdoIHBpbGwgdGFicywgQ2F0cHB1Y2NpbiB0aGVtZXMsIGFuZCBrZXlib2FyZCBlcmdvbm9taWNzLg0KT1JHQU5JWkVSO0NOPVNhbSBDaGVuOm1haWx0bzpzYW1AZXhhbXBsZS5jb20NCkFUVEVOREVFO0NOPVNhbSBDaGVuO1BBUlRTVEFUPUFDQ0VQVEVEOm1haWx0bzpzYW1AZXhhbXBsZS5jb20NCkFUVEVOREVFO0NOPUFsZXggUml2ZXJhO1BBUlRTVEFUPVRFTlRBVElWRTptYWlsdG86YWxleEBleGFtcGxlLmNvbQ0KQVRURU5ERUU7Q049RGVtbyBVc2VyO1BBUlRTVEFUPU5FRURTLUFDVElPTjptYWlsdG86ZGVtb0BleGFtcGxlLmNvbQ0KRU5EOlZFVkVOVA0KRU5EOlZDQUxFTkRBUg"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "t_demo_03": {
+      "id": "t_demo_03",
+      "historyId": "10040",
+      "messages": [
+        {
+          "id": "m_demo_03",
+          "threadId": "t_demo_03",
+          "labelIds": [
+            "INBOX",
+            "CATEGORY_PERSONAL",
+            "STARRED"
+          ],
+          "snippet": "Jordan Patel commented on Release Notes Draft: Looks super clean! Let's highlight the shared Login TUI.",
+          "historyId": "10042",
+          "internalDate": "1798028700000",
+          "payload": {
+            "mimeType": "multipart/alternative",
+            "headers": [
+              {
+                "name": "From",
+                "value": "Jordan Patel (Google Docs) <comments-noreply@docs.google.com>"
+              },
+              {
+                "name": "To",
+                "value": "demo@example.com"
+              },
+              {
+                "name": "Subject",
+                "value": "Release Notes Draft"
+              },
+              {
+                "name": "Date",
+                "value": "Wed, 23 Dec 2026 12:25:00 +0000"
+              },
+              {
+                "name": "Message-ID",
+                "value": "<m_demo_03@example.com>"
+              }
+            ],
+            "body": {
+              "size": 0
+            },
+            "parts": [
+              {
+                "partId": "0",
+                "mimeType": "text/plain",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/plain; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 264,
+                  "data": "Sm9yZGFuIFBhdGVsIGNvbW1lbnRlZCBvbiAiUmVsZWFzZSBOb3RlcyBEcmFmdCIKCiJaZXJvLWNvbmZpZyBDYXRwcHVjY2luIExhdHRlIHN3aXRjaGluZyB2aWEgfi8uY2FjaGUvdGhlbWUtbW9kZS4iCgpKb3JkYW4gUGF0ZWw6IExvb2tzIHN1cGVyIGNsZWFuISBMZXQncyBoaWdobGlnaHQgdGhlIHNoYXJlZCBMb2dpbiBUVUkgYXMgd2VsbC4KaHR0cHM6Ly9kb2NzLmdvb2dsZS5jb20vZG9jdW1lbnQvZC9kZW1vRG9jSWQxMjMvZWRpdD9kaXNjbz1jb21tZW50NDU2"
+                }
+              },
+              {
+                "partId": "1",
+                "mimeType": "text/html",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/html; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 340,
+                  "data": "CjxwPjxiPkpvcmRhbiBQYXRlbDwvYj4gY29tbWVudGVkIG9uIDxiPlJlbGVhc2UgTm90ZXMgRHJhZnQ8L2I-PC9wPgo8YmxvY2txdW90ZT5aZXJvLWNvbmZpZyBDYXRwcHVjY2luIExhdHRlIHN3aXRjaGluZyB2aWEgfi8uY2FjaGUvdGhlbWUtbW9kZS48L2Jsb2NrcXVvdGU-CjxwPkxvb2tzIHN1cGVyIGNsZWFuISBMZXQncyBoaWdobGlnaHQgdGhlIHNoYXJlZCBMb2dpbiBUVUkgYXMgd2VsbC48L3A-CjxwPjxhIGhyZWY9Imh0dHBzOi8vZG9jcy5nb29nbGUuY29tL2RvY3VtZW50L2QvZGVtb0RvY0lkMTIzL2VkaXQ_ZGlzY289Y29tbWVudDQ1NiI-T3BlbiBpbiBHb29nbGUgRG9jczwvYT48L3A-Cg"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "t_demo_04": {
+      "id": "t_demo_04",
+      "historyId": "10039",
+      "messages": [
+        {
+          "id": "m_demo_04",
+          "threadId": "t_demo_04",
+          "labelIds": [
+            "INBOX",
+            "CATEGORY_PERSONAL"
+          ],
+          "snippet": "Verified Mocha -> Latte buffer remapping preserves underline_color tags for OSC 8 links.",
+          "historyId": "10042",
+          "internalDate": "1797946200000",
+          "payload": {
+            "mimeType": "multipart/alternative",
+            "headers": [
+              {
+                "name": "From",
+                "value": "Elena Brooks <elena@example.com>"
+              },
+              {
+                "name": "To",
+                "value": "demo@example.com"
+              },
+              {
+                "name": "Subject",
+                "value": "Catppuccin Latte theme parity"
+              },
+              {
+                "name": "Date",
+                "value": "Tue, 22 Dec 2026 13:30:00 +0000"
+              },
+              {
+                "name": "Message-ID",
+                "value": "<m_demo_04@example.com>"
+              }
+            ],
+            "body": {
+              "size": 0
+            },
+            "parts": [
+              {
+                "partId": "0",
+                "mimeType": "text/plain",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/plain; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 88,
+                  "data": "VmVyaWZpZWQgTW9jaGEgLT4gTGF0dGUgYnVmZmVyIHJlbWFwcGluZyBwcmVzZXJ2ZXMgdW5kZXJsaW5lX2NvbG9yIHRhZ3MgZm9yIE9TQyA4IGxpbmtzLg"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "t_demo_05": {
+      "id": "t_demo_05",
+      "historyId": "10038",
+      "messages": [
+        {
+          "id": "m_demo_05",
+          "threadId": "t_demo_05",
+          "labelIds": [
+            "INBOX",
+            "CATEGORY_PERSONAL"
+          ],
+          "snippet": "All 91 workspace tests passed with zero clippy warnings on stable Rust.",
+          "historyId": "10042",
+          "internalDate": "1797931800000",
+          "payload": {
+            "mimeType": "multipart/alternative",
+            "headers": [
+              {
+                "name": "From",
+                "value": "Devon Park <devon@example.com>"
+              },
+              {
+                "name": "To",
+                "value": "demo@example.com"
+              },
+              {
+                "name": "Subject",
+                "value": "Cargo workspace CI green"
+              },
+              {
+                "name": "Date",
+                "value": "Tue, 22 Dec 2026 09:30:00 +0000"
+              },
+              {
+                "name": "Message-ID",
+                "value": "<m_demo_05@example.com>"
+              }
+            ],
+            "body": {
+              "size": 0
+            },
+            "parts": [
+              {
+                "partId": "0",
+                "mimeType": "text/plain",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/plain; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 71,
+                  "data": "QWxsIDkxIHdvcmtzcGFjZSB0ZXN0cyBwYXNzZWQgd2l0aCB6ZXJvIGNsaXBweSB3YXJuaW5ncyBvbiBzdGFibGUgUnVzdC4"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "t_demo_06": {
+      "id": "t_demo_06",
+      "historyId": "10037",
+      "messages": [
+        {
+          "id": "m_demo_06",
+          "threadId": "t_demo_06",
+          "labelIds": [
+            "INBOX",
+            "CATEGORY_PERSONAL"
+          ],
+          "snippet": "Press ? anytime for searchable keybindings, v to cycle layouts, or O for the link picker.",
+          "historyId": "10042",
+          "internalDate": "1797777000000",
+          "payload": {
+            "mimeType": "multipart/alternative",
+            "headers": [
+              {
+                "name": "From",
+                "value": "dash-suite Team <team@example.com>"
+              },
+              {
+                "name": "To",
+                "value": "demo@example.com"
+              },
+              {
+                "name": "Subject",
+                "value": "Welcome to dash-suite"
+              },
+              {
+                "name": "Date",
+                "value": "Sun, 20 Dec 2026 14:30:00 +0000"
+              },
+              {
+                "name": "Message-ID",
+                "value": "<m_demo_06@example.com>"
+              }
+            ],
+            "body": {
+              "size": 0
+            },
+            "parts": [
+              {
+                "partId": "0",
+                "mimeType": "text/plain",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/plain; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 112,
+                  "data": "V2VsY29tZSB0byBkYXNoLXN1aXRlISBQcmVzcyA_IGFueXRpbWUgZm9yIHNlYXJjaGFibGUga2V5YmluZGluZ3MsIHYgdG8gY3ljbGUgbGF5b3V0cywgb3IgTyBmb3IgdGhlIGxpbmsgcGlja2VyLg"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "t_demo_u1": {
+      "id": "t_demo_u1",
+      "historyId": "10036",
+      "messages": [
+        {
+          "id": "m_demo_u1",
+          "threadId": "t_demo_u1",
+          "labelIds": [
+            "INBOX",
+            "CATEGORY_UPDATES",
+            "UNREAD"
+          ],
+          "snippet": "Release workflow v0.1.0 completed in 42s (linux-x86_64).",
+          "historyId": "10042",
+          "internalDate": "1798037700000",
+          "payload": {
+            "mimeType": "multipart/alternative",
+            "headers": [
+              {
+                "name": "From",
+                "value": "CI Bot <ci@example.com>"
+              },
+              {
+                "name": "To",
+                "value": "demo@example.com"
+              },
+              {
+                "name": "Subject",
+                "value": "CI Pipeline: v0.1.0 build passed"
+              },
+              {
+                "name": "Date",
+                "value": "Wed, 23 Dec 2026 14:55:00 +0000"
+              },
+              {
+                "name": "Message-ID",
+                "value": "<m_demo_u1@example.com>"
+              }
+            ],
+            "body": {
+              "size": 0
+            },
+            "parts": [
+              {
+                "partId": "0",
+                "mimeType": "text/plain",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/plain; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 56,
+                  "data": "UmVsZWFzZSB3b3JrZmxvdyB2MC4xLjAgY29tcGxldGVkIGluIDQycyAobGludXgteDg2XzY0KS4"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "t_demo_u2": {
+      "id": "t_demo_u2",
+      "historyId": "10035",
+      "messages": [
+        {
+          "id": "m_demo_u2",
+          "threadId": "t_demo_u2",
+          "labelIds": [
+            "INBOX",
+            "CATEGORY_UPDATES",
+            "UNREAD"
+          ],
+          "snippet": "ratatui 0.29.0 is now available with underline-color support.",
+          "historyId": "10042",
+          "internalDate": "1798032600000",
+          "payload": {
+            "mimeType": "multipart/alternative",
+            "headers": [
+              {
+                "name": "From",
+                "value": "Crate Registry <crates@example.com>"
+              },
+              {
+                "name": "To",
+                "value": "demo@example.com"
+              },
+              {
+                "name": "Subject",
+                "value": "Crate Registry: ratatui 0.29 published"
+              },
+              {
+                "name": "Date",
+                "value": "Wed, 23 Dec 2026 13:30:00 +0000"
+              },
+              {
+                "name": "Message-ID",
+                "value": "<m_demo_u2@example.com>"
+              }
+            ],
+            "body": {
+              "size": 0
+            },
+            "parts": [
+              {
+                "partId": "0",
+                "mimeType": "text/plain",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/plain; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 61,
+                  "data": "cmF0YXR1aSAwLjI5LjAgaXMgbm93IGF2YWlsYWJsZSB3aXRoIHVuZGVybGluZS1jb2xvciBzdXBwb3J0Lg"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "t_demo_u3": {
+      "id": "t_demo_u3",
+      "historyId": "10034",
+      "messages": [
+        {
+          "id": "m_demo_u3",
+          "threadId": "t_demo_u3",
+          "labelIds": [
+            "INBOX",
+            "CATEGORY_UPDATES",
+            "UNREAD"
+          ],
+          "snippet": "cargo-audit scan completed: 0 advisories found across workspace dependencies.",
+          "historyId": "10042",
+          "internalDate": "1798021800000",
+          "payload": {
+            "mimeType": "multipart/alternative",
+            "headers": [
+              {
+                "name": "From",
+                "value": "Security Bot <security@example.com>"
+              },
+              {
+                "name": "To",
+                "value": "demo@example.com"
+              },
+              {
+                "name": "Subject",
+                "value": "Security Advisory: zero vulnerabilities"
+              },
+              {
+                "name": "Date",
+                "value": "Wed, 23 Dec 2026 10:30:00 +0000"
+              },
+              {
+                "name": "Message-ID",
+                "value": "<m_demo_u3@example.com>"
+              }
+            ],
+            "body": {
+              "size": 0
+            },
+            "parts": [
+              {
+                "partId": "0",
+                "mimeType": "text/plain",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/plain; charset=UTF-8"
+                  }
+                ],
+                "body": {
+                  "size": 77,
+                  "data": "Y2FyZ28tYXVkaXQgc2NhbiBjb21wbGV0ZWQ6IDAgYWR2aXNvcmllcyBmb3VuZCBhY3Jvc3Mgd29ya3NwYWNlIGRlcGVuZGVuY2llcy4"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "tab_thread_ids": {
+    "Primary": [
+      "t_demo_01",
+      "t_demo_02",
+      "t_demo_03",
+      "t_demo_04",
+      "t_demo_05",
+      "t_demo_06"
+    ],
+    "Updates": [
+      "t_demo_u1",
+      "t_demo_u2",
+      "t_demo_u3"
+    ],
+    "Starred": [
+      "t_demo_03"
+    ]
+  },
+  "contacts": [
+    {
+      "name": "Alex Rivera",
+      "email": "alex@example.com",
+      "source": "local"
+    },
+    {
+      "name": "Sam Chen",
+      "email": "sam@example.com",
+      "source": "local"
+    },
+    {
+      "name": "Maya Lin",
+      "email": "maya@example.com",
+      "source": "local"
+    }
+  ],
+  "updated_at": "2026-12-23T15:30:00Z"
+}

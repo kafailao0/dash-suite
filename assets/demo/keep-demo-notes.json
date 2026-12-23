@@ -1,0 +1,122 @@
+[
+  {
+    "id": "demo-note-1",
+    "title": "Release Checklist",
+    "kind": "checklist",
+    "body": "",
+    "items": [
+      {
+        "id": "rc-1",
+        "text": "Capture demo screenshots",
+        "checked": false
+      },
+      {
+        "id": "rc-2",
+        "text": "Tag v0.1.0 release",
+        "checked": false
+      },
+      {
+        "id": "rc-3",
+        "text": "Publish crate docs",
+        "checked": false
+      },
+      {
+        "id": "rc-4",
+        "text": "Audit git history for secrets",
+        "checked": true
+      },
+      {
+        "id": "rc-5",
+        "text": "Run cargo clippy & tests",
+        "checked": true
+      }
+    ],
+    "pinned": true,
+    "archived": false,
+    "trashed": false,
+    "color": "yellow",
+    "labels": [
+      "release"
+    ],
+    "created_at": "2026-12-20T10:00:00Z",
+    "updated_at": "2026-12-23T15:10:00Z"
+  },
+  {
+    "id": "demo-note-2",
+    "title": "Architecture Notes",
+    "kind": "note",
+    "body": "- Shared dash-ui crate powers theming, modals, and OSC 8/52/1337\n- Built on https://ratatui.rs with transparent Color::Reset backgrounds\n- Per-note async lock pool prevents concurrent edit races",
+    "items": [],
+    "pinned": false,
+    "archived": false,
+    "trashed": false,
+    "color": "blue",
+    "labels": [
+      "design"
+    ],
+    "created_at": "2026-12-21T09:15:00Z",
+    "updated_at": "2026-12-23T14:20:00Z"
+  },
+  {
+    "id": "demo-note-3",
+    "title": "Bilingual Notes · 双语测试",
+    "kind": "note",
+    "body": "- Wide CJK width handling: 中文与 English 混排右边框对齐\n- Press H to toggle completed items, c for Color Picker, v for $EDITOR",
+    "items": [],
+    "pinned": false,
+    "archived": false,
+    "trashed": false,
+    "color": "teal",
+    "labels": [
+      "i18n"
+    ],
+    "created_at": "2026-12-21T18:30:00Z",
+    "updated_at": "2026-12-23T12:45:00Z"
+  },
+  {
+    "id": "demo-note-4",
+    "title": "Reading Queue",
+    "kind": "checklist",
+    "body": "",
+    "items": [
+      {
+        "id": "rq-1",
+        "text": "Ratatui layout & Unicode width guide",
+        "checked": false
+      },
+      {
+        "id": "rq-2",
+        "text": "Kitty graphics protocol specification",
+        "checked": false
+      },
+      {
+        "id": "rq-3",
+        "text": "Catppuccin Mocha & Latte palette spec",
+        "checked": true
+      }
+    ],
+    "pinned": false,
+    "archived": false,
+    "trashed": false,
+    "color": "peach",
+    "labels": [
+      "reading"
+    ],
+    "created_at": "2026-12-19T16:00:00Z",
+    "updated_at": "2026-12-22T20:10:00Z"
+  },
+  {
+    "id": "demo-note-5",
+    "title": "Terminal Tips",
+    "kind": "note",
+    "body": "- Toggle light/dark mode automatically via ~/.cache/theme-mode\n- Vi motions work inside every single-line and multi-line input",
+    "items": [],
+    "pinned": false,
+    "archived": false,
+    "trashed": false,
+    "color": "default",
+    "labels": [],
+    "created_at": "2026-12-18T11:00:00Z",
+    "updated_at": "2026-12-21T08:00:00Z"
+  }
+]

@@ -8,6 +8,19 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 - **`crates/gmail-dash`** — Full-width, two-screen terminal Gmail client featuring incremental Gmail History API sync, local caching, three cycleable inbox layouts, structured HTML/Markdown/table rendering, Calendar RSVP & Google Docs comment cards, docked Markdown composer with contact autocomplete, and multi-account XDG isolation.
 - **`crates/keep-dash`** — Single-column card-stream terminal Google Keep notes & checklists dashboard with in-place Vi editing, `$EDITOR` Markdown diff reconciliation, color-coded cards, shared Login TUI (`dash-ui::login`), and a JSON-over-stdio CLI adapter backend.
 
+## Screenshots
+
+### `gmail-dash` — Inbox (Card Layout)
+![gmail-dash inbox](docs/screenshots/gmail-inbox.png)
+
+### `gmail-dash` — Thread Detail (Tables, OSC 8 Links & Folded Quotes)
+![gmail-dash thread detail](docs/screenshots/gmail-thread.png)
+
+### `keep-dash` — Google Keep Card Stream (Pill Tabs, Color Cards & CJK Alignment)
+![keep-dash card stream](docs/screenshots/keep-stream.png)
+
+> All screenshots above are generated from 100% synthetic demo fixtures under [`assets/demo/`](assets/demo/) via [`scripts/capture-screenshots.sh`](scripts/capture-screenshots.sh).
+
 ## Google Cloud Console OAuth 2.0 Setup
 
 `gmail-dash` authenticates directly with Google APIs using your own OAuth 2.0 Desktop App credentials (no third-party relay server):
@@ -68,6 +81,7 @@ gmail-dash --login --calendar --drive --contacts
 | `--client-secret <path>` | Override path to Google OAuth Desktop `client_secret.json` |
 | `--config <path>` | Use a custom `config.toml` path |
 | `--thread <id>` | Open directly to a specific Gmail thread ID on startup |
+| `--offline` | Browse cached threads without OAuth login or network sync |
 
 ## Configuration (`config.toml`)
 

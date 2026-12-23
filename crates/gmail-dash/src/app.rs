@@ -190,6 +190,7 @@ pub struct App {
 
     pub pending_syncs: usize,
     pub syncing_tabs: HashSet<String>,
+    pub offline: bool,
     pub last_badge_unread: Option<usize>,
     pub last_cursor_mode: Option<ViMode>,
     pub exit_requested: Option<AppExit>,
@@ -206,6 +207,7 @@ impl App {
         config_path: PathBuf,
         paths: AppPaths,
         initial_thread: Option<String>,
+        offline: bool,
     ) -> Result<Self> {
         paths.ensure_dirs()?;
         let mut state = AppState::load(&paths.state_file).unwrap_or_default();
@@ -218,7 +220,9 @@ impl App {
         let cached_threads: Vec<Thread> = cache.data.threads.values().cloned().collect();
         contacts.ingest_threads(&cached_threads);
 
-        let (gmail, calendar, drive, people, auth_warning) =
+        let (gmail, calendar, drive, people, auth_warning) = if offline {
+            (None, None, None, None, None)
+        } else {
             match TokenManager::load(&config, &paths) {
                 Ok(tm) => (
                     Some(GmailClient::new(tm.clone())),
@@ -228,7 +232,8 @@ impl App {
                     None,
                 ),
                 Err(err) => (None, None, None, None, Some(err.to_string())),
-            };
+            }
+        };
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let mut footer = FooterModel::default();
@@ -270,6 +275,7 @@ impl App {
             kitty_supported: is_kitty(),
             pending_syncs: 0,
             syncing_tabs: HashSet::new(),
+            offline,
             last_badge_unread: None,
             last_cursor_mode: None,
             exit_requested: None,
@@ -285,16 +291,20 @@ impl App {
             } else {
                 app.thread_view.thread_id = tid.clone();
                 app.screen = Screen::ThreadDetail;
-                app.spawn_fetch_thread(tid);
+                if !offline {
+                    app.spawn_fetch_thread(tid);
+                }
             }
         }
 
         app.init_terminal_pin();
         app.publish_badges(true);
-        if app.gmail.is_none() {
-            app.open_login_modal();
-        } else {
-            app.spawn_initial_sync();
+        if !offline {
+            if app.gmail.is_none() {
+                app.open_login_modal();
+            } else {
+                app.spawn_initial_sync();
+            }
         }
         Ok(app)
     }
@@ -386,7 +396,10 @@ impl App {
             }
 
             // Periodic incremental sync every 60s
-            if self.last_auto_sync.elapsed() >= Duration::from_secs(60) && self.pending_syncs == 0 {
+            if !self.offline
+                && self.last_auto_sync.elapsed() >= Duration::from_secs(60)
+                && self.pending_syncs == 0
+            {
                 self.last_auto_sync = Instant::now();
                 self.spawn_incremental_or_full_sync();
             }
@@ -568,7 +581,7 @@ impl App {
                         self.state.unread_only,
                         self.state.layout,
                         has_filter,
-                        self.gmail.is_some(),
+                        self.gmail.is_some() || self.offline,
                     )
                 };
 
@@ -895,13 +908,13 @@ impl App {
         self.screen = Screen::ThreadDetail;
         self.ensure_current_thread_parsed();
 
-        // Mark as read on open if unread
-        if thread.is_unread() {
+        // Mark as read on open if unread (skip remote mutation in offline mode)
+        if !self.offline && thread.is_unread() {
             self.apply_mark_read(vec![tid.clone()], true);
         }
 
         // Refresh full thread in background if payload is missing
-        if thread.messages.iter().any(|m| m.payload.is_none()) {
+        if !self.offline && thread.messages.iter().any(|m| m.payload.is_none()) {
             self.spawn_fetch_thread(tid);
         }
     }
@@ -1308,8 +1321,12 @@ impl App {
                 }
             }
             KeyCode::Char('R') => {
-                self.spawn_full_sync();
-                self.footer.toast = Some(Toast::info("Syncing Gmail..."));
+                if self.offline {
+                    self.footer.toast = Some(Toast::info("Offline mode — sync disabled"));
+                } else {
+                    self.spawn_full_sync();
+                    self.footer.toast = Some(Toast::info("Syncing Gmail..."));
+                }
             }
             KeyCode::Char('L') => {
                 self.open_login_modal();
@@ -1632,8 +1649,12 @@ impl App {
                 }
             }
             KeyCode::Char('R') => {
-                self.spawn_fetch_thread(self.thread_view.thread_id.clone());
-                self.footer.toast = Some(Toast::info("Refreshing thread..."));
+                if self.offline {
+                    self.footer.toast = Some(Toast::info("Offline mode — sync disabled"));
+                } else {
+                    self.spawn_fetch_thread(self.thread_view.thread_id.clone());
+                    self.footer.toast = Some(Toast::info("Refreshing thread..."));
+                }
             }
             _ => {}
         }
@@ -1692,12 +1713,15 @@ impl App {
         self.inbox.scroll = 0;
         self.inbox.selected_threads.clear();
         self.save_state();
-        if let Some(tab) = self.config.tabs.get(idx).cloned() {
-            if !self.cache.data.tab_thread_ids.contains_key(&tab.name) {
-                let (query, labels) = tab.api_filter();
-                let query_owned = query.map(ToOwned::to_owned);
-                let labels_owned: Vec<String> = labels.into_iter().map(ToOwned::to_owned).collect();
-                self.spawn_sync_tab(tab.name, query_owned, labels_owned, 35, false);
+        if !self.offline {
+            if let Some(tab) = self.config.tabs.get(idx).cloned() {
+                if !self.cache.data.tab_thread_ids.contains_key(&tab.name) {
+                    let (query, labels) = tab.api_filter();
+                    let query_owned = query.map(ToOwned::to_owned);
+                    let labels_owned: Vec<String> =
+                        labels.into_iter().map(ToOwned::to_owned).collect();
+                    self.spawn_sync_tab(tab.name, query_owned, labels_owned, 35, false);
+                }
             }
         }
     }
