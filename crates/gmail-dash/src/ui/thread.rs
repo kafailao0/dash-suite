@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Local;
 use dash_ui::footer::{KeyHint, SPINNER_FRAMES};
 use dash_ui::modals::LinkItem;
-use dash_ui::terminal::HyperlinkRegistry;
+use dash_ui::terminal::{compute_image_cell_size, HyperlinkRegistry, KittyPlacement};
 use dash_ui::theme;
 use dash_ui::vi_input::ViInput;
 use ratatui::buffer::Buffer;
@@ -252,6 +252,25 @@ pub fn thread_footer_hints(
     ]
 }
 
+/// Metadata for an inline image tracked by the application for Kitty rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct InlineImageMeta {
+    pub kitty_id: Option<u32>,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub is_loading: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingImageSlot {
+    kitty_id: u32,
+    start_line: usize,
+    rows: u16,
+    cols: u16,
+    x_offset: u16,
+    height_px: u32,
+}
+
 pub struct ThreadRenderContext<'a> {
     pub thread: &'a Thread,
     pub labels: &'a [Label],
@@ -259,18 +278,21 @@ pub struct ThreadRenderContext<'a> {
     pub syncing: bool,
     pub spinner_tick: usize,
     pub parsed_cache: &'a HashMap<String, ParsedMsgCache>,
+    pub inline_images: &'a HashMap<String, InlineImageMeta>,
+    pub cell_px: (u16, u16),
     pub hyperlinks: &'a mut HyperlinkRegistry,
     pub state: &'a mut ThreadViewState,
 }
 
-/// Render Screen 2 (Thread Detail) into `area`. Returns optional cursor `(x, y)` if find bar is active.
+/// Render Screen 2 (Thread Detail) into `area`.
+/// Returns `(optional_cursor_pos, visible_kitty_placements)`.
 pub fn render_thread(
     area: Rect,
     buf: &mut Buffer,
     ctx: &mut ThreadRenderContext<'_>,
-) -> Option<(u16, u16)> {
+) -> (Option<(u16, u16)>, Vec<KittyPlacement>) {
     if area.width == 0 || area.height == 0 {
-        return None;
+        return (None, Vec::new());
     }
 
     // Clear area
@@ -318,6 +340,7 @@ pub fn render_thread(
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut pending_images: Vec<PendingImageSlot> = Vec::new();
     let mut msg_offsets: Vec<usize> = Vec::with_capacity(ctx.thread.messages.len());
     let mut has_wide_table = false;
     let now = Local::now();
@@ -581,12 +604,16 @@ pub fn render_thread(
                 for block in &cached.parsed.blocks {
                     let wide = render_content_block(
                         &mut lines,
+                        &mut pending_images,
                         block,
                         rail,
                         rail_style,
                         body_width,
+                        left_pad,
                         show_quotes,
                         ctx.state.table_pan,
+                        ctx.inline_images,
+                        ctx.cell_px,
                         ctx.hyperlinks,
                         0,
                     );
@@ -692,7 +719,47 @@ pub fn render_thread(
         buf.set_line(start_x, body_area.y + row as u16, line, max_w);
     }
 
-    cursor_pos
+    // Compute visible Kitty image placements with viewport top/bottom clipping & pixel crop
+    let mut placements = Vec::new();
+    let view_top = ctx.state.scroll;
+    let view_bot = ctx.state.scroll + usize::from(body_area.height);
+    for slot in pending_images {
+        let img_top = slot.start_line;
+        let img_bot = slot.start_line + usize::from(slot.rows);
+        if img_bot <= view_top || img_top >= view_bot {
+            continue;
+        }
+        let vis_top = img_top.max(view_top);
+        let vis_bot = img_bot.min(view_bot);
+        let vis_rows = (vis_bot - vis_top) as u16;
+        if vis_rows == 0 {
+            continue;
+        }
+        let screen_row = body_area.y + (vis_top - view_top) as u16;
+        let screen_col = body_area.x + slot.x_offset;
+        let (src_y, src_h) = if vis_rows < slot.rows {
+            let total_rows = u64::from(slot.rows).max(1);
+            let top_clipped = (vis_top - img_top) as u64;
+            let sy = ((top_clipped * u64::from(slot.height_px)) / total_rows) as u32;
+            let sh =
+                (((u64::from(vis_rows) * u64::from(slot.height_px)) / total_rows).max(1)) as u32;
+            let clamped_h = sh.min(slot.height_px.saturating_sub(sy)).max(1);
+            (sy, clamped_h)
+        } else {
+            (0, 0)
+        };
+        placements.push(KittyPlacement {
+            image_id: slot.kitty_id,
+            col: screen_col,
+            row: screen_row,
+            cols: slot.cols,
+            rows: vis_rows,
+            src_y,
+            src_h,
+        });
+    }
+
+    (cursor_pos, placements)
 }
 
 fn render_sticky_header(area: Rect, buf: &mut Buffer, ctx: &ThreadRenderContext<'_>) {
@@ -1134,12 +1201,16 @@ fn render_attachments_card(
 #[allow(clippy::too_many_arguments)]
 fn render_content_block(
     lines: &mut Vec<Line<'static>>,
+    pending_images: &mut Vec<PendingImageSlot>,
     block: &ContentBlock,
     rail: &'static str,
     rail_style: Style,
     width: usize,
+    left_pad: usize,
     show_quotes: bool,
     table_pan: usize,
+    inline_images: &HashMap<String, InlineImageMeta>,
+    cell_px: (u16, u16),
     hyperlinks: &mut HyperlinkRegistry,
     quote_depth: usize,
 ) -> bool {
@@ -1148,29 +1219,67 @@ fn render_content_block(
     let eff_w = width.saturating_sub(2 + quote_depth * 2).max(16);
 
     match block {
-        ContentBlock::Heading { level, spans } => {
-            let prefix = "#".repeat(usize::from((*level).clamp(1, 3)));
-            let mut out = vec![
-                Span::styled(rail, rail_style),
-                Span::styled(q_prefix, theme::muted_style()),
-                Span::styled(format!("{prefix} "), theme::heading_style()),
-            ];
-            for s in spans {
-                out.push(styled_span_to_ratatui(
-                    s,
-                    theme::heading_style(),
-                    hyperlinks,
-                ));
-            }
-            lines.push(Line::from(out));
-            lines.push(Line::from(Span::styled(rail, rail_style)));
-        }
-        ContentBlock::Paragraph(spans) => {
-            let wrapped = wrap_styled_spans(spans, eff_w, theme::text_style(), hyperlinks);
+        ContentBlock::Heading {
+            level,
+            spans,
+            centered,
+        } => {
+            let h_style = match *level {
+                1 => Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
+                2 => Style::default()
+                    .fg(theme::MOCHA_SAPPHIRE)
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
+                _ => Style::default()
+                    .fg(theme::MOCHA_TEXT)
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
+            };
+            let wrapped = wrap_styled_spans(spans, eff_w, h_style, hyperlinks);
+            let mut max_line_w = 0usize;
             for wline in wrapped {
+                let lw: usize = wline.iter().map(|s| s.content.width()).sum();
+                max_line_w = max_line_w.max(lw);
                 let mut row_spans = vec![Span::styled(rail, rail_style)];
                 if !q_prefix.is_empty() {
                     row_spans.push(Span::styled(q_prefix.clone(), theme::muted_style()));
+                }
+                if *centered && eff_w > lw {
+                    row_spans.push(Span::raw(" ".repeat((eff_w - lw) / 2)));
+                }
+                row_spans.extend(wline);
+                lines.push(Line::from(row_spans));
+            }
+            if *level == 1 && max_line_w > 0 {
+                let rule_w = max_line_w.min(eff_w);
+                let mut rule_spans = vec![Span::styled(rail, rail_style)];
+                if !q_prefix.is_empty() {
+                    rule_spans.push(Span::styled(q_prefix.clone(), theme::muted_style()));
+                }
+                if *centered && eff_w > rule_w {
+                    rule_spans.push(Span::raw(" ".repeat((eff_w - rule_w) / 2)));
+                }
+                rule_spans.push(Span::styled(
+                    "─".repeat(rule_w),
+                    Style::default().fg(theme::MOCHA_SURFACE2).bg(Color::Reset),
+                ));
+                lines.push(Line::from(rule_spans));
+            }
+            lines.push(Line::from(Span::styled(rail, rail_style)));
+        }
+        ContentBlock::Paragraph { spans, centered } => {
+            let wrapped = wrap_styled_spans(spans, eff_w, theme::text_style(), hyperlinks);
+            for wline in wrapped {
+                let lw: usize = wline.iter().map(|s| s.content.width()).sum();
+                let mut row_spans = vec![Span::styled(rail, rail_style)];
+                if !q_prefix.is_empty() {
+                    row_spans.push(Span::styled(q_prefix.clone(), theme::muted_style()));
+                }
+                if *centered && eff_w > lw {
+                    row_spans.push(Span::raw(" ".repeat((eff_w - lw) / 2)));
                 }
                 row_spans.extend(wline);
                 lines.push(Line::from(row_spans));
@@ -1264,12 +1373,16 @@ fn render_content_block(
             for child in inner {
                 has_wide_table |= render_content_block(
                     lines,
+                    pending_images,
                     child,
                     rail,
                     rail_style,
                     width,
+                    left_pad,
                     show_quotes,
                     table_pan,
+                    inline_images,
+                    cell_px,
                     hyperlinks,
                     quote_depth + 1,
                 );
@@ -1331,25 +1444,213 @@ fn render_content_block(
                 Span::styled("─".repeat(eff_w), theme::border_style()),
             ]));
         }
-        ContentBlock::Image { alt, src } => {
-            let label = if alt.trim().is_empty() {
-                "Image"
+        ContentBlock::Image {
+            alt,
+            src,
+            link_url,
+            centered,
+            ..
+        } => {
+            if let Some(meta) = inline_images.get(src) {
+                if let Some(kitty_id) = meta
+                    .kitty_id
+                    .filter(|_| meta.width_px > 0 && meta.height_px > 0)
+                {
+                    let max_cols = eff_w.min(64) as u16;
+                    let max_rows = if meta.width_px > meta.height_px.saturating_mul(3) {
+                        4
+                    } else {
+                        14
+                    };
+                    let (cols, rows) = compute_image_cell_size(
+                        meta.width_px,
+                        meta.height_px,
+                        max_cols,
+                        max_rows,
+                        cell_px,
+                    );
+                    let start_line = lines.len();
+                    for _ in 0..rows {
+                        let mut row_spans = vec![Span::styled(rail, rail_style)];
+                        if !q_prefix.is_empty() {
+                            row_spans.push(Span::styled(q_prefix.clone(), theme::muted_style()));
+                        }
+                        lines.push(Line::from(row_spans));
+                    }
+                    let center_off = if *centered {
+                        eff_w.saturating_sub(usize::from(cols)) / 2
+                    } else {
+                        0
+                    };
+                    let x_offset = (left_pad + rail.width() + q_prefix.width() + center_off) as u16;
+                    pending_images.push(PendingImageSlot {
+                        kitty_id,
+                        start_line,
+                        rows,
+                        cols,
+                        x_offset,
+                        height_px: meta.height_px,
+                    });
+                    lines.push(Line::from(Span::styled(rail, rail_style)));
+                } else if meta.is_loading {
+                    let msg = "󰋩 Loading image...";
+                    let mut row_spans = vec![Span::styled(rail, rail_style)];
+                    if !q_prefix.is_empty() {
+                        row_spans.push(Span::styled(q_prefix.clone(), theme::muted_style()));
+                    }
+                    if *centered && eff_w > msg.width() {
+                        row_spans.push(Span::raw(" ".repeat((eff_w - msg.width()) / 2)));
+                    } else {
+                        row_spans.push(Span::raw("  "));
+                    }
+                    row_spans.push(Span::styled(
+                        msg,
+                        theme::muted_style().add_modifier(Modifier::ITALIC),
+                    ));
+                    lines.push(Line::from(row_spans));
+                } else if !alt.trim().is_empty() {
+                    let label = format!(
+                        "[󰋩 {}]",
+                        truncate_width(alt.trim(), eff_w.saturating_sub(6))
+                    );
+                    let click_url = link_url.as_deref().or_else(|| {
+                        (src.starts_with("http://") || src.starts_with("https://"))
+                            .then_some(src.as_str())
+                    });
+                    let style = match click_url {
+                        Some(u) => {
+                            theme::link_style().underline_color(hyperlinks.register(u.to_string()))
+                        }
+                        None => theme::info_style(),
+                    };
+                    let mut row_spans = vec![Span::styled(rail, rail_style)];
+                    if !q_prefix.is_empty() {
+                        row_spans.push(Span::styled(q_prefix.clone(), theme::muted_style()));
+                    }
+                    if *centered && eff_w > label.width() {
+                        row_spans.push(Span::raw(" ".repeat((eff_w - label.width()) / 2)));
+                    }
+                    row_spans.push(Span::styled(label, style));
+                    lines.push(Line::from(row_spans));
+                }
+            } else if !alt.trim().is_empty() {
+                let label = format!(
+                    "[󰋩 {}]",
+                    truncate_width(alt.trim(), eff_w.saturating_sub(6))
+                );
+                let click_url = link_url.as_deref().or_else(|| {
+                    (src.starts_with("http://") || src.starts_with("https://"))
+                        .then_some(src.as_str())
+                });
+                let style = match click_url {
+                    Some(u) => {
+                        theme::link_style().underline_color(hyperlinks.register(u.to_string()))
+                    }
+                    None => theme::info_style(),
+                };
+                let mut row_spans = vec![Span::styled(rail, rail_style)];
+                if !q_prefix.is_empty() {
+                    row_spans.push(Span::styled(q_prefix.clone(), theme::muted_style()));
+                }
+                if *centered && eff_w > label.width() {
+                    row_spans.push(Span::raw(" ".repeat((eff_w - label.width()) / 2)));
+                }
+                row_spans.push(Span::styled(label, style));
+                lines.push(Line::from(row_spans));
+            }
+        }
+        ContentBlock::Button(btn) => {
+            let (bg, fg) = match btn.bg {
+                Some((r, g, b)) => {
+                    let luma =
+                        (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
+                    let fg = if luma >= 130 {
+                        theme::MOCHA_CRUST
+                    } else {
+                        theme::MOCHA_TEXT
+                    };
+                    (Color::Rgb(r, g, b), fg)
+                }
+                None => (theme::MOCHA_BLUE, theme::MOCHA_CRUST),
+            };
+            let tag = hyperlinks.register(btn.url.clone());
+            let label = format!(
+                "  {}  ",
+                truncate_width(btn.label.trim(), eff_w.saturating_sub(8))
+            );
+            let pill_w = label.width() + 2; //  + label + 
+            let mut row = vec![Span::styled(rail, rail_style)];
+            if !q_prefix.is_empty() {
+                row.push(Span::styled(q_prefix.clone(), theme::muted_style()));
+            }
+            if btn.centered && eff_w > pill_w {
+                row.push(Span::raw(" ".repeat((eff_w - pill_w) / 2)));
             } else {
-                alt.trim()
-            };
-            let tag = if src.starts_with("http://") || src.starts_with("https://") {
-                Some(hyperlinks.register(src.clone()))
-            } else {
-                None
-            };
-            let style = match tag {
-                Some(c) => theme::link_style().underline_color(c),
-                None => theme::info_style(),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(rail, rail_style),
-                Span::styled(format!("[🖼 {label}]"), style),
-            ]));
+                row.push(Span::raw(" "));
+            }
+            row.push(Span::styled(
+                "\u{e0b6}",
+                Style::default().fg(bg).bg(Color::Reset),
+            ));
+            row.push(Span::styled(
+                label,
+                Style::default()
+                    .fg(fg)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD)
+                    .underline_color(tag),
+            ));
+            row.push(Span::styled(
+                "\u{e0b4}",
+                Style::default().fg(bg).bg(Color::Reset),
+            ));
+            lines.push(Line::from(row));
+            lines.push(Line::from(Span::styled(rail, rail_style)));
+        }
+        ContentBlock::NavBar(items) => {
+            if !items.is_empty() {
+                let mut content_spans: Vec<Span<'static>> = Vec::new();
+                let mut content_w = 0usize;
+                for (idx, (label, url)) in items.iter().enumerate() {
+                    let sep_w = if idx > 0 { 5 } else { 0 };
+                    let lw = label.width();
+                    if idx > 0 && content_w + sep_w + lw > eff_w {
+                        break;
+                    }
+                    if idx > 0 {
+                        content_spans.push(Span::styled(
+                            "  ·  ",
+                            Style::default().fg(theme::MOCHA_OVERLAY0).bg(Color::Reset),
+                        ));
+                        content_w += sep_w;
+                    }
+                    let tag = hyperlinks.register(url.clone());
+                    content_spans.push(Span::styled(
+                        label.clone(),
+                        theme::link_style()
+                            .add_modifier(Modifier::BOLD)
+                            .underline_color(tag),
+                    ));
+                    content_w += lw;
+                }
+                let mut row = vec![Span::styled(rail, rail_style)];
+                if !q_prefix.is_empty() {
+                    row.push(Span::styled(q_prefix.clone(), theme::muted_style()));
+                }
+                if eff_w > content_w {
+                    row.push(Span::raw(" ".repeat((eff_w - content_w) / 2)));
+                }
+                row.extend(content_spans);
+                lines.push(Line::from(row));
+
+                let mut rule = vec![Span::styled(rail, rail_style)];
+                if !q_prefix.is_empty() {
+                    rule.push(Span::styled(q_prefix.clone(), theme::muted_style()));
+                }
+                rule.push(Span::styled("─".repeat(eff_w), theme::border_style()));
+                lines.push(Line::from(rule));
+                lines.push(Line::from(Span::styled(rail, rail_style)));
+            }
         }
     }
 
@@ -1422,6 +1723,9 @@ fn styled_span_to_ratatui(
     hyperlinks: &mut HyperlinkRegistry,
 ) -> Span<'static> {
     let mut style = base;
+    if let Some((r, g, b)) = span.fg {
+        style = style.fg(Color::Rgb(r, g, b));
+    }
     if span.bold {
         style = style.add_modifier(Modifier::BOLD);
     }
@@ -1583,6 +1887,7 @@ mod tests {
         let mut hyperlinks = HyperlinkRegistry::new();
         let mut buf = Buffer::empty(Rect::new(0, 0, 170, 16));
 
+        let empty_images = HashMap::new();
         let mut ctx = ThreadRenderContext {
             thread: &thread,
             labels: &[],
@@ -1590,6 +1895,8 @@ mod tests {
             syncing: false,
             spinner_tick: 0,
             parsed_cache: &parsed_cache,
+            inline_images: &empty_images,
+            cell_px: (8, 16),
             hyperlinks: &mut hyperlinks,
             state: &mut state,
         };
@@ -1617,6 +1924,7 @@ mod tests {
         let mut hyperlinks = HyperlinkRegistry::new();
         let mut buf = Buffer::empty(Rect::new(0, 0, 100, 12));
 
+        let empty_images = HashMap::new();
         let mut ctx = ThreadRenderContext {
             thread: &thread,
             labels: &[],
@@ -1624,6 +1932,8 @@ mod tests {
             syncing: false,
             spinner_tick: 0,
             parsed_cache: &parsed_cache,
+            inline_images: &empty_images,
+            cell_px: (8, 16),
             hyperlinks: &mut hyperlinks,
             state: &mut state,
         };
@@ -1663,6 +1973,7 @@ mod tests {
         state.open_thread(&thread);
         let mut hyperlinks = HyperlinkRegistry::new();
         let mut buf = Buffer::empty(Rect::new(0, 0, 100, 14));
+        let empty_images = HashMap::new();
         let mut ctx = ThreadRenderContext {
             thread: &thread,
             labels: &[],
@@ -1670,6 +1981,8 @@ mod tests {
             syncing: false,
             spinner_tick: 0,
             parsed_cache: &parsed_cache,
+            inline_images: &empty_images,
+            cell_px: (8, 16),
             hyperlinks: &mut hyperlinks,
             state: &mut state,
         };
@@ -1714,6 +2027,7 @@ mod tests {
         state.find_query = "secret_needle_42".to_string();
         let mut hyperlinks = HyperlinkRegistry::new();
         let mut buf = Buffer::empty(Rect::new(0, 0, 100, 20));
+        let empty_images = HashMap::new();
         let mut ctx = ThreadRenderContext {
             thread: &thread,
             labels: &[],
@@ -1721,6 +2035,8 @@ mod tests {
             syncing: false,
             spinner_tick: 0,
             parsed_cache: &parsed_cache,
+            inline_images: &empty_images,
+            cell_px: (8, 16),
             hyperlinks: &mut hyperlinks,
             state: &mut state,
         };
@@ -1800,5 +2116,218 @@ mod tests {
             .join("\n");
         assert!(c_text.contains("Canceled Event"));
         assert!(!c_text.contains("RSVP:"));
+    }
+
+    #[test]
+    fn renders_cta_button_and_navbar_with_osc8_links() {
+        let mut msg = make_test_message("m_rich", "Newsletter", "snippet");
+        msg.payload = None;
+        let parsed = ParsedMessage {
+            blocks: vec![
+                ContentBlock::NavBar(vec![
+                    (
+                        "KEYBOARD KITS".to_string(),
+                        "https://example.com/kits".to_string(),
+                    ),
+                    (
+                        "PARTS & GOODIES".to_string(),
+                        "https://example.com/parts".to_string(),
+                    ),
+                ]),
+                ContentBlock::Heading {
+                    level: 1,
+                    spans: vec![StyledSpan {
+                        text: "THANK YOU!".to_string(),
+                        bold: true,
+                        italic: false,
+                        code: false,
+                        link_url: None,
+                        fg: None,
+                    }],
+                    centered: true,
+                },
+                ContentBlock::Button(crate::parse::ButtonBlock {
+                    label: "Review now".to_string(),
+                    url: "https://example.com/review".to_string(),
+                    bg: Some((137, 180, 250)),
+                    centered: true,
+                }),
+            ],
+            links: Vec::new(),
+        };
+        let thread = Thread {
+            id: "t1".to_string(),
+            history_id: None,
+            messages: vec![msg.clone()],
+        };
+        let mut parsed_cache = HashMap::new();
+        parsed_cache.insert(
+            msg.id.clone(),
+            ParsedMsgCache {
+                parsed,
+                ics: None,
+                docs: None,
+                attachments: Vec::new(),
+                plain_text: String::new(),
+            },
+        );
+        let mut state = ThreadViewState::default();
+        state.open_thread(&thread);
+        let mut hyperlinks = HyperlinkRegistry::new();
+        let empty_images = HashMap::new();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 20));
+        let mut ctx = ThreadRenderContext {
+            thread: &thread,
+            labels: &[],
+            reading_width: 80,
+            syncing: false,
+            spinner_tick: 0,
+            parsed_cache: &parsed_cache,
+            inline_images: &empty_images,
+            cell_px: (8, 16),
+            hyperlinks: &mut hyperlinks,
+            state: &mut state,
+        };
+        let (_, placements) = render_thread(buf.area, &mut buf, &mut ctx);
+        assert!(placements.is_empty());
+
+        let text = buffer_text(&buf);
+        assert!(text.contains("KEYBOARD KITS  ·  PARTS & GOODIES"));
+        assert!(text.contains("THANK YOU!"));
+        assert!(!text.contains("# THANK YOU!"));
+        assert!(text.contains("\u{e0b6}  Review now  \u{e0b4}"));
+        assert!(hyperlinks.len() >= 3);
+    }
+
+    #[test]
+    fn inline_image_reserves_rows_and_crops_top_and_bottom_in_viewport() {
+        let mut msg = make_test_message("m_img", "Photo Mail", "snippet");
+        msg.payload = None;
+        let parsed = ParsedMessage {
+            blocks: vec![
+                ContentBlock::Image {
+                    alt: "Hero Product".to_string(),
+                    src: "https://example.com/hero.png".to_string(),
+                    width_px: Some(400),
+                    height_px: Some(200),
+                    link_url: None,
+                    centered: true,
+                },
+                ContentBlock::Paragraph {
+                    spans: vec![StyledSpan {
+                        text: "Caption below image".to_string(),
+                        bold: false,
+                        italic: false,
+                        code: false,
+                        link_url: None,
+                        fg: None,
+                    }],
+                    centered: false,
+                },
+            ],
+            links: Vec::new(),
+        };
+        let thread = Thread {
+            id: "t1".to_string(),
+            history_id: None,
+            messages: vec![msg.clone()],
+        };
+        let mut parsed_cache = HashMap::new();
+        parsed_cache.insert(
+            msg.id.clone(),
+            ParsedMsgCache {
+                parsed,
+                ics: None,
+                docs: None,
+                attachments: Vec::new(),
+                plain_text: String::new(),
+            },
+        );
+        let mut inline_images = HashMap::new();
+        inline_images.insert(
+            "https://example.com/hero.png".to_string(),
+            InlineImageMeta {
+                kitty_id: Some(7),
+                width_px: 320,
+                height_px: 160,
+                is_loading: false,
+            },
+        );
+
+        // 320x160 at cell_px=(8,16) => 40 cols x 10 rows (fits within max_cols=64, max_rows=14).
+        let mut state = ThreadViewState::default();
+        state.open_thread(&thread);
+        let mut hyperlinks = HyperlinkRegistry::new();
+
+        // 1. Tall viewport: full uncropped image (10 rows, src_y=0, src_h=0)
+        let mut buf_full = Buffer::empty(Rect::new(0, 0, 100, 24));
+        let mut ctx = ThreadRenderContext {
+            thread: &thread,
+            labels: &[],
+            reading_width: 80,
+            syncing: false,
+            spinner_tick: 0,
+            parsed_cache: &parsed_cache,
+            inline_images: &inline_images,
+            cell_px: (8, 16),
+            hyperlinks: &mut hyperlinks,
+            state: &mut state,
+        };
+        let (_, full_placements) = render_thread(buf_full.area, &mut buf_full, &mut ctx);
+        assert_eq!(full_placements.len(), 1);
+        let p_full = full_placements[0];
+        assert_eq!(p_full.image_id, 7);
+        assert_eq!(p_full.cols, 40);
+        assert_eq!(p_full.rows, 10);
+        assert_eq!(p_full.src_y, 0);
+        assert_eq!(p_full.src_h, 0);
+        // Header is 1 row (y=0), body starts at y=1; msg header + divider = 2 lines => image starts at y=3
+        let img_start_line = usize::from(p_full.row - 1);
+
+        // 2. Short viewport (height=8 => body_area height=7): bottom-cropped
+        let mut buf_bot = Buffer::empty(Rect::new(0, 0, 100, 8));
+        state.scroll = 0;
+        let mut ctx = ThreadRenderContext {
+            thread: &thread,
+            labels: &[],
+            reading_width: 80,
+            syncing: false,
+            spinner_tick: 0,
+            parsed_cache: &parsed_cache,
+            inline_images: &inline_images,
+            cell_px: (8, 16),
+            hyperlinks: &mut hyperlinks,
+            state: &mut state,
+        };
+        let (_, bot_placements) = render_thread(buf_bot.area, &mut buf_bot, &mut ctx);
+        assert_eq!(bot_placements.len(), 1);
+        let p_bot = bot_placements[0];
+        assert_eq!(p_bot.src_y, 0);
+        assert!(p_bot.rows < 10);
+        assert!(p_bot.src_h > 0 && p_bot.src_h < 160);
+
+        // 3. Scrolled halfway past image top in a 10-row terminal (body_area.height=9, scroll_max >= 6):
+        // top-cropped (src_y > 0, row == body_area.y == 1)
+        state.scroll = img_start_line + 4;
+        let mut buf_top = Buffer::empty(Rect::new(0, 0, 100, 10));
+        let mut ctx = ThreadRenderContext {
+            thread: &thread,
+            labels: &[],
+            reading_width: 80,
+            syncing: false,
+            spinner_tick: 0,
+            parsed_cache: &parsed_cache,
+            inline_images: &inline_images,
+            cell_px: (8, 16),
+            hyperlinks: &mut hyperlinks,
+            state: &mut state,
+        };
+        let (_, top_placements) = render_thread(buf_top.area, &mut buf_top, &mut ctx);
+        assert_eq!(top_placements.len(), 1);
+        let p_top = top_placements[0];
+        assert_eq!(p_top.row, 1);
+        assert_eq!(p_top.rows, 6);
+        assert_eq!(p_top.src_y, 64); // 4/10 * 160
+        assert_eq!(p_top.src_h, 96); // 6/10 * 160
     }
 }

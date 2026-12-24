@@ -170,8 +170,14 @@ pub struct Config {
     pub enable_contacts: bool,
     #[serde(default)]
     pub enable_filters: bool,
+    #[serde(default = "default_true")]
+    pub inline_images: bool,
     #[serde(default = "default_tabs")]
     pub tabs: Vec<TabConfig>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_oauth_port() -> u16 {
@@ -239,6 +245,7 @@ impl Default for Config {
             enable_drive: false,
             enable_contacts: false,
             enable_filters: false,
+            inline_images: true,
             tabs: default_tabs(),
         }
     }

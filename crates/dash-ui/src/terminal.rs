@@ -483,31 +483,73 @@ pub fn is_kitty() -> bool {
     false
 }
 
-/// Encode an image buffer (PNG, JPEG, GIF, or WebP) into chunked Kitty graphics
-/// protocol escape sequences (`\x1b_G...\x1b\\`) sized to `cols` x `rows` cells.
+/// Query the terminal cell pixel dimensions `(cell_width_px, cell_height_px)` via `TIOCGWINSZ`.
 ///
-/// PNG inputs are transmitted directly with `f=100`; other formats are decoded via
-/// the `image` crate and transmitted as 32-bit RGBA (`f=32,s=<w>,v=<h>`).
-pub fn encode_kitty_image(bytes: &[u8], cols: u16, rows: u16) -> Result<String> {
-    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+/// Falls back cleanly to `(8, 16)` when pixel dimensions are unavailable or on non-Unix platforms.
+pub fn query_terminal_cell_size() -> (u16, u16) {
+    #[cfg(unix)]
+    {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+        if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
+            let cw = ws.ws_xpixel / ws.ws_col;
+            let ch = ws.ws_ypixel / ws.ws_row;
+            if cw > 0 && ch > 0 {
+                return (cw, ch);
+            }
+        }
+    }
+    (8, 16)
+}
+
+/// Compute aspect-ratio-preserving cell dimensions `(cols, rows)` for an image of
+/// `(img_w, img_h)` pixels within `(max_cols, max_rows)` cells given `cell_px` pixel size.
+///
+/// Scales down proportionally to fit inside `(max_cols, max_rows)` without upscaling small
+/// images beyond their natural cell size, clamped to at least `(1, 1)`.
+pub fn compute_image_cell_size(
+    img_w: u32,
+    img_h: u32,
+    max_cols: u16,
+    max_rows: u16,
+    cell_px: (u16, u16),
+) -> (u16, u16) {
+    if img_w == 0 || img_h == 0 || max_cols == 0 || max_rows == 0 {
+        return (1, 1);
+    }
+    let cell_w = f64::from(cell_px.0.max(1));
+    let cell_h = f64::from(cell_px.1.max(1));
+    let nat_cols = f64::from(img_w) / cell_w;
+    let nat_rows = f64::from(img_h) / cell_h;
+
+    let max_c = f64::from(max_cols);
+    let max_r = f64::from(max_rows);
+    let scale = 1.0_f64.min(max_c / nat_cols).min(max_r / nat_rows);
+
+    let cols = (nat_cols * scale).ceil().clamp(1.0, max_c) as u16;
+    let rows = (nat_rows * scale).ceil().clamp(1.0, max_r) as u16;
+    (cols, rows)
+}
+
+/// Describes a single Kitty graphics placement of a previously transmitted image ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KittyPlacement {
+    pub image_id: u32,
+    pub col: u16,
+    pub row: u16,
+    pub cols: u16,
+    pub rows: u16,
+    /// Optional vertical source crop offset in image pixels (used when `src_h > 0`).
+    pub src_y: u32,
+    /// Optional vertical source crop height in image pixels (`0` means full image height).
+    pub src_h: u32,
+}
+
+fn encode_kitty_chunked(header_params: &str, payload_b64: &str) -> String {
     const CHUNK_SIZE: usize = 4096;
-
-    let (header_params, payload_b64) = if bytes.starts_with(PNG_MAGIC) {
-        (format!("a=T,f=100,c={cols},r={rows}"), BASE64.encode(bytes))
-    } else {
-        let img =
-            image::load_from_memory(bytes).context("failed to decode image for Kitty preview")?;
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        (
-            format!("a=T,f=32,s={w},v={h},c={cols},r={rows}"),
-            BASE64.encode(rgba.as_raw()),
-        )
-    };
-
     let chunks: Vec<&[u8]> = payload_b64.as_bytes().chunks(CHUNK_SIZE).collect();
     if chunks.is_empty() {
-        return Ok(format!("\x1b_G{header_params},m=0;\x1b\\"));
+        return format!("\x1b_G{header_params},m=0;\x1b\\");
     }
 
     let mut out = String::with_capacity(payload_b64.len() + chunks.len() * 32);
@@ -520,12 +562,92 @@ pub fn encode_kitty_image(bytes: &[u8], cols: u16, rows: u16) -> Result<String> 
             out.push_str(&format!("\x1b_Gm={more};{chunk_str}\x1b\\"));
         }
     }
-    Ok(out)
+    out
 }
 
-/// Escape sequence to delete all visible Kitty graphics images.
+/// Transmit PNG image data once to Kitty under `image_id` without displaying it yet (`a=t,q=2`).
+///
+/// Sets `q=2` (quiet mode) so Kitty suppresses responses and never pollutes `crossterm` stdin.
+pub fn encode_kitty_transmit_png(image_id: u32, png_bytes: &[u8]) -> String {
+    let header_params = format!("a=t,f=100,i={image_id},q=2");
+    let payload_b64 = BASE64.encode(png_bytes);
+    encode_kitty_chunked(&header_params, &payload_b64)
+}
+
+/// Escape sequence to delete all visible Kitty graphics placements while keeping transmitted
+/// image data cached in Kitty (`d=a,q=2`).
+pub const fn encode_kitty_delete_placements() -> &'static str {
+    "\x1b_Ga=d,d=a,q=2\x1b\\"
+}
+
+/// Escape sequence to delete all visible Kitty graphics placements AND free all transmitted
+/// image data (`d=A,q=2`).
+pub const fn encode_kitty_delete_all_data() -> &'static str {
+    "\x1b_Ga=d,d=A,q=2\x1b\\"
+}
+
+/// Clear previous Kitty placements, place each visible [`KittyPlacement`] with optional vertical
+/// pixel cropping (`y`/`h` when `src_h > 0`), and restore cursor position/visibility.
+pub fn emit_kitty_placements<W: Write>(
+    writer: &mut W,
+    placements: &[KittyPlacement],
+    cursor: Option<(u16, u16)>,
+) -> io::Result<()> {
+    execute!(writer, Hide)?;
+    writer.write_all(encode_kitty_delete_placements().as_bytes())?;
+    for p in placements {
+        execute!(writer, MoveTo(p.col, p.row))?;
+        if p.src_h > 0 {
+            write!(
+                writer,
+                "\x1b_Ga=p,i={},p=1,c={},r={},y={},h={},C=1,q=2\x1b\\",
+                p.image_id, p.cols, p.rows, p.src_y, p.src_h
+            )?;
+        } else {
+            write!(
+                writer,
+                "\x1b_Ga=p,i={},p=1,c={},r={},C=1,q=2\x1b\\",
+                p.image_id, p.cols, p.rows
+            )?;
+        }
+    }
+    match cursor {
+        Some((cx, cy)) => execute!(writer, MoveTo(cx, cy), Show)?,
+        None => execute!(writer, Hide)?,
+    }
+    writer.flush()
+}
+
+/// Encode an image buffer (PNG, JPEG, GIF, or WebP) into chunked Kitty graphics
+/// protocol escape sequences (`\x1b_G...\x1b\\`) sized to `cols` x `rows` cells (`q=2`).
+///
+/// PNG inputs are transmitted directly with `f=100`; other formats are decoded via
+/// the `image` crate and transmitted as 32-bit RGBA (`f=32,s=<w>,v=<h>`).
+pub fn encode_kitty_image(bytes: &[u8], cols: u16, rows: u16) -> Result<String> {
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+    let (header_params, payload_b64) = if bytes.starts_with(PNG_MAGIC) {
+        (
+            format!("a=T,f=100,c={cols},r={rows},q=2"),
+            BASE64.encode(bytes),
+        )
+    } else {
+        let img =
+            image::load_from_memory(bytes).context("failed to decode image for Kitty preview")?;
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        (
+            format!("a=T,f=32,s={w},v={h},c={cols},r={rows},q=2"),
+            BASE64.encode(rgba.as_raw()),
+        )
+    };
+
+    Ok(encode_kitty_chunked(&header_params, &payload_b64))
+}
+
+/// Escape sequence to delete all visible Kitty graphics images and free cached data (`q=2`).
 pub const fn encode_kitty_delete_all() -> &'static str {
-    "\x1b_Ga=d,d=A\x1b\\"
+    encode_kitty_delete_all_data()
 }
 
 /// Delete all visible Kitty graphics images on `writer`.
@@ -784,8 +906,72 @@ mod tests {
         let mut fake_png = b"\x89PNG\r\n\x1a\n".to_vec();
         fake_png.extend(vec![0u8; 4000]);
         let seq = encode_kitty_image(&fake_png, 20, 10).unwrap();
-        assert!(seq.starts_with("\x1b_Ga=T,f=100,c=20,r=10,m=1;"));
+        assert!(seq.starts_with("\x1b_Ga=T,f=100,c=20,r=10,q=2,m=1;"));
         assert!(seq.ends_with("\x1b\\"));
         assert!(seq.contains("\x1b_Gm=0;"));
+    }
+
+    #[test]
+    fn compute_image_cell_size_preserves_aspect_without_upscaling() {
+        let cell = (8, 16);
+        // Landscape 800x400 -> natural 100x25 -> fit in 60x20 => 60x15
+        assert_eq!(compute_image_cell_size(800, 400, 60, 20, cell), (60, 15));
+        // Portrait 400x800 -> natural 50x50 -> fit in 60x20 => 20x20
+        assert_eq!(compute_image_cell_size(400, 800, 60, 20, cell), (20, 20));
+        // Small image 80x64 -> natural 10x4 -> no upscale in 60x20 => 10x4
+        assert_eq!(compute_image_cell_size(80, 64, 60, 20, cell), (10, 4));
+        // Tiny image clamps to at least (1, 1)
+        assert_eq!(compute_image_cell_size(1, 1, 60, 20, cell), (1, 1));
+    }
+
+    #[test]
+    fn kitty_transmit_delete_and_placements_emit_quiet_sequences() {
+        let mut fake_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        fake_png.extend(vec![1u8; 4000]);
+        let tx = encode_kitty_transmit_png(42, &fake_png);
+        assert!(tx.starts_with("\x1b_Ga=t,f=100,i=42,q=2,m=1;"));
+        assert!(tx.contains("\x1b_Gm=0;"));
+        assert!(tx.ends_with("\x1b\\"));
+
+        assert_eq!(encode_kitty_delete_placements(), "\x1b_Ga=d,d=a,q=2\x1b\\");
+        assert_eq!(encode_kitty_delete_all_data(), "\x1b_Ga=d,d=A,q=2\x1b\\");
+        assert_eq!(encode_kitty_delete_all(), "\x1b_Ga=d,d=A,q=2\x1b\\");
+
+        let placements = vec![
+            KittyPlacement {
+                image_id: 42,
+                col: 4,
+                row: 6,
+                cols: 30,
+                rows: 10,
+                src_y: 0,
+                src_h: 0,
+            },
+            KittyPlacement {
+                image_id: 43,
+                col: 4,
+                row: 18,
+                cols: 30,
+                rows: 5,
+                src_y: 120,
+                src_h: 80,
+            },
+        ];
+
+        // With cursor restored to (10, 3) -> 1-based 4;11
+        let mut out = Vec::new();
+        emit_kitty_placements(&mut out, &placements, Some((10, 3))).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("\x1b[?25l\x1b_Ga=d,d=a,q=2\x1b\\"));
+        assert!(s.contains("\x1b[7;5H\x1b_Ga=p,i=42,p=1,c=30,r=10,C=1,q=2\x1b\\"));
+        assert!(s.contains("\x1b[19;5H\x1b_Ga=p,i=43,p=1,c=30,r=5,y=120,h=80,C=1,q=2\x1b\\"));
+        assert!(s.ends_with("\x1b[4;11H\x1b[?25h"));
+
+        // With cursor hidden
+        let mut out_hidden = Vec::new();
+        emit_kitty_placements(&mut out_hidden, &placements[..1], None).unwrap();
+        let s_hidden = String::from_utf8(out_hidden).unwrap();
+        assert!(!s_hidden.contains("\x1b[?25h"));
+        assert!(s_hidden.ends_with("\x1b[?25l"));
     }
 }

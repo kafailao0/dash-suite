@@ -19,9 +19,11 @@ use dash_ui::modals::{
 };
 use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, copy_to_clipboard,
-    delete_kitty_images, emit_osc8_overlay_with_cursor, encode_kitty_image, is_kitty,
-    set_notify_priority, set_pin_badge, set_pin_icon, set_tab_badge, set_window_title,
-    HyperlinkRegistry,
+    delete_kitty_images, emit_kitty_placements, emit_osc8_overlay_with_cursor,
+    encode_kitty_delete_all_data, encode_kitty_delete_placements, encode_kitty_image,
+    encode_kitty_transmit_png, is_kitty, query_terminal_cell_size, set_notify_priority,
+    set_pin_badge, set_pin_icon, set_tab_badge, set_window_title, HyperlinkRegistry,
+    KittyPlacement,
 };
 use dash_ui::theme::{remap_buffer_to_latte, ThemeMode, ThemeWatcher};
 use dash_ui::vi_input::{ViAction, ViMode};
@@ -42,7 +44,7 @@ use crate::gmail::{
     Draft, GmailClient, HistorySyncResult, Label, Message, Profile, Thread, ThreadFormat,
 };
 use crate::mime::build_gmail_raw;
-use crate::parse::thread_matches_body_query;
+use crate::parse::{thread_matches_body_query, ContentBlock};
 use crate::people::{Contact, ContactDirectory, PeopleClient};
 use crate::state::{AppState, CATEGORY_SEEN_DWELL_DURATION};
 use crate::ui::composer::{ComposerAction, ComposerState};
@@ -51,8 +53,8 @@ use crate::ui::inbox::{
 };
 use crate::ui::login::{AuthSessionStatus, LoginModal, LoginModalAction, LoginStep};
 use crate::ui::thread::{
-    collect_thread_links, render_thread, thread_footer_hints, ParsedMsgCache, ThreadRenderContext,
-    ThreadViewState,
+    collect_thread_links, render_thread, thread_footer_hints, InlineImageMeta, ParsedMsgCache,
+    ThreadRenderContext, ThreadViewState,
 };
 use crate::ui::{
     build_help_sections, format_participants, format_relative_sync, user_label_names,
@@ -83,6 +85,18 @@ pub enum Screen {
 pub enum AppExit {
     Quit,
     Restart,
+}
+
+#[derive(Debug, Clone)]
+pub enum InlineImageState {
+    Loading,
+    Loaded {
+        kitty_id: u32,
+        png_bytes: Arc<Vec<u8>>,
+        width_px: u32,
+        height_px: u32,
+    },
+    Failed,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +163,15 @@ pub enum AppEvent {
         path: PathBuf,
         bytes: Vec<u8>,
     },
+    InlineImageLoaded {
+        src: String,
+        png_bytes: Vec<u8>,
+        width_px: u32,
+        height_px: u32,
+    },
+    InlineImageFailed {
+        src: String,
+    },
     LoginSessionReady {
         auth_url: String,
         ssh_tunnel_cmd: String,
@@ -202,6 +225,12 @@ pub struct App {
     pub theme_watcher: ThemeWatcher,
     pub hyperlinks: HyperlinkRegistry,
     pub kitty_supported: bool,
+    pub inline_images: HashMap<String, InlineImageState>,
+    pub next_kitty_image_id: u32,
+    pub transmitted_kitty_ids: HashSet<u32>,
+    pub had_kitty_placements: bool,
+    pub cell_px: (u16, u16),
+    image_fetch_sem: Arc<tokio::sync::Semaphore>,
 
     pub pending_syncs: usize,
     pub syncing_tabs: HashSet<String>,
@@ -298,6 +327,12 @@ impl App {
             theme_watcher: ThemeWatcher::new(),
             hyperlinks: HyperlinkRegistry::new(),
             kitty_supported: is_kitty(),
+            inline_images: HashMap::new(),
+            next_kitty_image_id: 1,
+            transmitted_kitty_ids: HashSet::new(),
+            had_kitty_placements: false,
+            cell_px: query_terminal_cell_size(),
+            image_fetch_sem: Arc::new(tokio::sync::Semaphore::new(4)),
             pending_syncs: 0,
             syncing_tabs: HashSet::new(),
             loading_more_tabs: HashSet::new(),
@@ -468,12 +503,14 @@ impl App {
             self.hyperlinks.clear();
             let mut desired_cursor: Option<(u16, u16)> = None;
             let mut desired_vi_mode: Option<ViMode> = None;
+            let mut visible_placements: Vec<KittyPlacement> = Vec::new();
 
             let completed = terminal.draw(|frame| {
                 let area = frame.area();
-                let (cursor, vmode) = self.render_frame(area, frame.buffer_mut());
+                let (cursor, vmode, placements) = self.render_frame(area, frame.buffer_mut());
                 desired_cursor = cursor;
                 desired_vi_mode = vmode;
+                visible_placements = placements;
 
                 if let Some((cx, cy)) = cursor {
                     frame.set_cursor_position((cx, cy));
@@ -493,6 +530,29 @@ impl App {
                     &self.hyperlinks,
                     desired_cursor,
                 );
+
+                // Emit inline Kitty Graphics placements when viewing ThreadDetail with no overlays
+                if self.kitty_supported
+                    && self.screen == Screen::ThreadDetail
+                    && !self.has_overlay_open()
+                    && !visible_placements.is_empty()
+                {
+                    for p in &visible_placements {
+                        if !self.transmitted_kitty_ids.contains(&p.image_id) {
+                            if let Some(png_bytes) = self.png_bytes_for_kitty_id(p.image_id) {
+                                let seq = encode_kitty_transmit_png(p.image_id, &png_bytes);
+                                let _ = stdout.write_all(seq.as_bytes());
+                                self.transmitted_kitty_ids.insert(p.image_id);
+                            }
+                        }
+                    }
+                    let _ = emit_kitty_placements(&mut stdout, &visible_placements, desired_cursor);
+                    self.had_kitty_placements = true;
+                } else if self.had_kitty_placements {
+                    let _ = stdout.write_all(encode_kitty_delete_placements().as_bytes());
+                    let _ = stdout.flush();
+                    self.had_kitty_placements = false;
+                }
 
                 // Emit Kitty graphics overlay if image preview is open
                 if self.image_preview.open
@@ -546,6 +606,9 @@ impl App {
                     Event::FocusLost => {
                         self.focus.on_focus_lost();
                     }
+                    Event::Resize(_, _) => {
+                        self.cell_px = query_terminal_cell_size();
+                    }
                     _ => {}
                 }
             }
@@ -561,13 +624,57 @@ impl App {
     // Rendering
     // -----------------------------------------------------------------------
 
+    fn has_overlay_open(&self) -> bool {
+        self.help_modal.open
+            || self.exit_modal.open
+            || self.discard_modal.open
+            || self.link_picker.open
+            || self.search_modal.open
+            || self.label_picker.open
+            || self.move_category.open
+            || self.create_filter.open
+            || self.login_modal.open
+            || self.docs_reply.open
+            || self.image_preview.open
+            || self.composer.open
+    }
+
+    fn png_bytes_for_kitty_id(&self, kitty_id: u32) -> Option<Arc<Vec<u8>>> {
+        self.inline_images.values().find_map(|st| match st {
+            InlineImageState::Loaded {
+                kitty_id: id,
+                png_bytes,
+                ..
+            } if *id == kitty_id => Some(Arc::clone(png_bytes)),
+            _ => None,
+        })
+    }
+
+    fn clear_kitty_thread_images(&mut self) {
+        if self.kitty_supported
+            && (!self.transmitted_kitty_ids.is_empty() || self.had_kitty_placements)
+        {
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(encode_kitty_delete_all_data().as_bytes());
+            let _ = stdout.flush();
+        }
+        self.transmitted_kitty_ids.clear();
+        self.had_kitty_placements = false;
+    }
+
+    fn return_to_inbox(&mut self) {
+        self.clear_kitty_thread_images();
+        self.screen = Screen::Inbox;
+        self.needs_full_redraw = true;
+    }
+
     fn render_frame(
         &mut self,
         area: Rect,
         buf: &mut ratatui::buffer::Buffer,
-    ) -> (Option<(u16, u16)>, Option<ViMode>) {
+    ) -> (Option<(u16, u16)>, Option<ViMode>, Vec<KittyPlacement>) {
         if area.height < 3 || area.width < 10 {
-            return (None, None);
+            return (None, None, Vec::new());
         }
 
         let composer_h = if self.composer.open {
@@ -591,6 +698,7 @@ impl App {
 
         let mut cursor_pos: Option<(u16, u16)> = None;
         let mut active_vi_mode: Option<ViMode> = None;
+        let mut kitty_placements: Vec<KittyPlacement> = Vec::new();
 
         match self.screen {
             Screen::Inbox => {
@@ -696,6 +804,39 @@ impl App {
                     let focused_has_attachments =
                         parsed_focused.is_some_and(|p| !p.attachments.is_empty());
 
+                    let inline_meta: HashMap<String, InlineImageMeta> = self
+                        .inline_images
+                        .iter()
+                        .map(|(k, v)| {
+                            let meta = match v {
+                                InlineImageState::Loading => InlineImageMeta {
+                                    kitty_id: None,
+                                    width_px: 0,
+                                    height_px: 0,
+                                    is_loading: true,
+                                },
+                                InlineImageState::Loaded {
+                                    kitty_id,
+                                    width_px,
+                                    height_px,
+                                    ..
+                                } => InlineImageMeta {
+                                    kitty_id: Some(*kitty_id),
+                                    width_px: *width_px,
+                                    height_px: *height_px,
+                                    is_loading: false,
+                                },
+                                InlineImageState::Failed => InlineImageMeta {
+                                    kitty_id: None,
+                                    width_px: 0,
+                                    height_px: 0,
+                                    is_loading: false,
+                                },
+                            };
+                            (k.clone(), meta)
+                        })
+                        .collect();
+
                     let mut ctx = ThreadRenderContext {
                         thread,
                         labels: &self.cache.data.labels,
@@ -703,13 +844,17 @@ impl App {
                         syncing: self.pending_syncs > 0,
                         spinner_tick: self.footer.spinner_tick,
                         parsed_cache: &self.parsed_cache,
+                        inline_images: &inline_meta,
+                        cell_px: self.cell_px,
                         hyperlinks: &mut self.hyperlinks,
                         state: &mut self.thread_view,
                     };
-                    if let Some(c) = render_thread(main_area, buf, &mut ctx) {
+                    let (c, placements) = render_thread(main_area, buf, &mut ctx);
+                    if let Some(c) = c {
                         cursor_pos = Some(c);
                         active_vi_mode = Some(self.thread_view.find_input.mode());
                     }
+                    kitty_placements = placements;
 
                     self.footer.summary = format!(
                         "Msg {} of {}  ·  {}%  ·  W:{}",
@@ -798,7 +943,7 @@ impl App {
             self.help_modal.render(area, buf);
         }
 
-        (cursor_pos, active_vi_mode)
+        (cursor_pos, active_vi_mode, kitty_placements)
     }
 
     // -----------------------------------------------------------------------
@@ -995,10 +1140,12 @@ impl App {
 
     fn open_thread_screen(&mut self, thread: &Thread) {
         let tid = thread.id.clone();
+        self.clear_kitty_thread_images();
         self.thread_view.open_thread(thread);
         self.screen = Screen::ThreadDetail;
         self.needs_full_redraw = true;
         self.ensure_current_thread_parsed();
+        self.spawn_inline_images_for_current_thread();
 
         // Mark as read on open if unread (skip remote mutation in offline mode)
         if !self.offline && thread.is_unread() {
@@ -1008,6 +1155,233 @@ impl App {
         // Lazy-hydrate full thread bodies if only metadata is cached
         if !self.offline && !thread.has_full_bodies() {
             self.spawn_fetch_thread(tid);
+        }
+    }
+
+    fn spawn_inline_images_for_current_thread(&mut self) {
+        if !self.kitty_supported || !self.config.inline_images || self.offline {
+            return;
+        }
+        let Some(thread) = self
+            .cache
+            .data
+            .threads
+            .get(&self.thread_view.thread_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        fn collect_image_srcs(blocks: &[ContentBlock], out: &mut Vec<String>) {
+            for b in blocks {
+                match b {
+                    ContentBlock::Image { src, .. } if !src.is_empty() => out.push(src.clone()),
+                    ContentBlock::BlockQuote(inner) => collect_image_srcs(inner, out),
+                    _ => {}
+                }
+            }
+        }
+
+        struct CidFetchInfo {
+            msg_id: String,
+            att_id: Option<String>,
+            inline_data: Option<Vec<u8>>,
+        }
+
+        // Collect (src, optional cid attachment info) from expanded messages
+        let mut to_fetch: Vec<(String, Option<CidFetchInfo>)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for (idx, msg) in thread.messages.iter().enumerate() {
+            if !self.thread_view.expanded_msgs.contains(&idx) {
+                continue;
+            }
+            let Some(cached) = self.parsed_cache.get(&msg.id) else {
+                continue;
+            };
+            let mut srcs = Vec::new();
+            collect_image_srcs(&cached.parsed.blocks, &mut srcs);
+            for src in srcs {
+                if self.inline_images.contains_key(&src) || !seen.insert(src.clone()) {
+                    continue;
+                }
+                let cid_info = if let Some(cid_raw) = src.strip_prefix("cid:") {
+                    let cid_norm = cid_raw.trim().trim_matches(|c| c == '<' || c == '>');
+                    cached.attachments.iter().find_map(|att| {
+                        let att_cid = att
+                            .content_id
+                            .as_deref()?
+                            .trim()
+                            .trim_matches(|c| c == '<' || c == '>');
+                        if att_cid.eq_ignore_ascii_case(cid_norm) {
+                            Some(CidFetchInfo {
+                                msg_id: msg.id.clone(),
+                                att_id: att.attachment_id.clone(),
+                                inline_data: att.inline_data.clone(),
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                to_fetch.push((src, cid_info));
+            }
+        }
+
+        for (src, cid_info) in to_fetch {
+            self.inline_images
+                .insert(src.clone(), InlineImageState::Loading);
+            let cache_path = self.cache.image_cache_path(&src);
+            let images_dir = self.cache.images_dir();
+            let gmail = self.gmail.clone();
+            let sem = Arc::clone(&self.image_fetch_sem);
+            let tx = self.event_tx.clone();
+
+            tokio::spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    let _ = tx.send(AppEvent::InlineImageFailed { src });
+                    return;
+                };
+
+                // 1. Check disk cache first
+                if cache_path.exists() {
+                    let cp = cache_path.clone();
+                    let cached_res = tokio::task::spawn_blocking(move || {
+                        let bytes = std::fs::read(&cp).ok()?;
+                        let (w, h) = image::image_dimensions(&cp).ok()?;
+                        if w > 0 && h > 0 {
+                            Some((bytes, w, h))
+                        } else {
+                            None
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some((png_bytes, width_px, height_px)) = cached_res {
+                        let _ = tx.send(AppEvent::InlineImageLoaded {
+                            src,
+                            png_bytes,
+                            width_px,
+                            height_px,
+                        });
+                        return;
+                    }
+                }
+
+                // 2. Fetch raw bytes (cid: attachment or http(s) remote image)
+                let raw_bytes: Option<Vec<u8>> = if src.starts_with("cid:") {
+                    match cid_info {
+                        Some(CidFetchInfo {
+                            inline_data: Some(inline),
+                            ..
+                        }) => Some(inline),
+                        Some(CidFetchInfo {
+                            msg_id,
+                            att_id: Some(att_id),
+                            inline_data: None,
+                        }) => match gmail {
+                            Some(g) => g
+                                .get_attachment(&msg_id, &att_id)
+                                .await
+                                .ok()
+                                .map(|d| d.data),
+                            None => None,
+                        },
+                        _ => None,
+                    }
+                } else if src.starts_with("https://") || src.starts_with("http://") {
+                    const MAX_BYTES: usize = 5 * 1024 * 1024;
+                    let client = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(8))
+                        .build()
+                        .ok();
+                    if let Some(client) = client {
+                        match client
+                            .get(&src)
+                            .header(reqwest::header::ACCEPT, "image/*")
+                            .send()
+                            .await
+                        {
+                            Ok(mut resp) if resp.status().is_success() => {
+                                let content_len = resp.content_length().unwrap_or(0);
+                                if content_len as usize > MAX_BYTES {
+                                    None
+                                } else {
+                                    let mut buf = Vec::new();
+                                    let mut ok = true;
+                                    while let Ok(Some(chunk)) = resp.chunk().await {
+                                        if buf.len() + chunk.len() > MAX_BYTES {
+                                            ok = false;
+                                            break;
+                                        }
+                                        buf.extend_from_slice(&chunk);
+                                    }
+                                    if ok && !buf.is_empty() {
+                                        Some(buf)
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let Some(raw) = raw_bytes else {
+                    let _ = tx.send(AppEvent::InlineImageFailed { src });
+                    return;
+                };
+
+                // 3. Decode, downscale if width > 1000, encode PNG, and persist to disk cache
+                let cp = cache_path.clone();
+                let idir = images_dir.clone();
+                let decoded = tokio::task::spawn_blocking(move || {
+                    let mut img = image::load_from_memory(&raw).ok()?;
+                    if img.width() > 1000 {
+                        let new_h = ((u64::from(img.height()) * 1000) / u64::from(img.width()))
+                            .max(1) as u32;
+                        img = img.resize(1000, new_h, image::imageops::FilterType::Triangle);
+                    }
+                    let (w, h) = (img.width(), img.height());
+                    if w == 0 || h == 0 {
+                        return None;
+                    }
+                    let mut png_bytes = Vec::new();
+                    img.write_to(
+                        &mut std::io::Cursor::new(&mut png_bytes),
+                        image::ImageFormat::Png,
+                    )
+                    .ok()?;
+                    let _ = std::fs::create_dir_all(&idir);
+                    let _ = std::fs::write(&cp, &png_bytes);
+                    Some((png_bytes, w, h))
+                })
+                .await
+                .ok()
+                .flatten();
+
+                match decoded {
+                    Some((png_bytes, width_px, height_px)) => {
+                        let _ = tx.send(AppEvent::InlineImageLoaded {
+                            src,
+                            png_bytes,
+                            width_px,
+                            height_px,
+                        });
+                    }
+                    None => {
+                        let _ = tx.send(AppEvent::InlineImageFailed { src });
+                    }
+                }
+            });
         }
     }
 
@@ -1164,7 +1538,7 @@ impl App {
                 self.tab_next_page_tokens.remove("__search__");
                 self.inbox.cursor = 0;
                 self.inbox.scroll = 0;
-                self.screen = Screen::Inbox;
+                self.return_to_inbox();
                 self.spawn_search_threads(query);
             }
             return;
@@ -1187,6 +1561,7 @@ impl App {
                 ComposerAction::Send => self.action_composer_send(),
                 ComposerAction::SaveDraft => self.action_composer_save_draft(),
                 ComposerAction::OpenExternalEditor => {
+                    self.clear_kitty_thread_images();
                     let editor = self.config.effective_editor();
                     match self.composer.edit_in_external_editor(Some(&editor)) {
                         Ok(()) => {
@@ -1600,8 +1975,7 @@ impl App {
                     self.thread_view.find_query.clear();
                     self.thread_view.find_match_lines.clear();
                 } else {
-                    self.screen = Screen::Inbox;
-                    self.needs_full_redraw = true;
+                    self.return_to_inbox();
                 }
             }
             KeyCode::Char('j') | KeyCode::Down => self.thread_view.scroll_down(1),
@@ -1654,8 +2028,14 @@ impl App {
                         .jump_to_message(self.thread_view.focused_msg - 1);
                 }
             }
-            KeyCode::Char('o') | KeyCode::Enter => self.thread_view.toggle_focused_message(),
-            KeyCode::Char('E') => self.thread_view.toggle_all_messages(msg_count),
+            KeyCode::Char('o') | KeyCode::Enter => {
+                self.thread_view.toggle_focused_message();
+                self.spawn_inline_images_for_current_thread();
+            }
+            KeyCode::Char('E') => {
+                self.thread_view.toggle_all_messages(msg_count);
+                self.spawn_inline_images_for_current_thread();
+            }
             KeyCode::Char('Z') => self.thread_view.toggle_focused_quote(),
             KeyCode::Char('l') | KeyCode::Right => {
                 if self.thread_view.has_wide_table {
@@ -1729,6 +2109,7 @@ impl App {
             KeyCode::Char('v') => {
                 if let (Some(t), Some(m)) = (&thread, &focused_msg) {
                     if m.is_draft() {
+                        self.clear_kitty_thread_images();
                         self.composer.open_edit_draft(&t.id, m, None);
                         let editor = self.config.effective_editor();
                         match self.composer.edit_in_external_editor(Some(&editor)) {
@@ -1794,14 +2175,12 @@ impl App {
             KeyCode::Char('A') => {
                 let tid = self.thread_view.thread_id.clone();
                 self.apply_archive(vec![tid]);
-                self.screen = Screen::Inbox;
-                self.needs_full_redraw = true;
+                self.return_to_inbox();
             }
             KeyCode::Char('#') => {
                 let tid = self.thread_view.thread_id.clone();
                 self.apply_trash(vec![tid]);
-                self.screen = Screen::Inbox;
-                self.needs_full_redraw = true;
+                self.return_to_inbox();
             }
             KeyCode::Char('*') => {
                 if let Some(ref t) = thread {
@@ -1825,8 +2204,7 @@ impl App {
             KeyCode::Char('m') => {
                 let tid = self.thread_view.thread_id.clone();
                 self.apply_mark_read(vec![tid], false);
-                self.screen = Screen::Inbox;
-                self.needs_full_redraw = true;
+                self.return_to_inbox();
             }
             KeyCode::Char('U') => self.apply_undo(),
             KeyCode::Char('O') => {
@@ -3049,6 +3427,7 @@ impl App {
                         }
                     }
                     self.ensure_current_thread_parsed();
+                    self.spawn_inline_images_for_current_thread();
                 }
                 self.publish_badges(false);
                 self.save_cache();
@@ -3207,6 +3586,27 @@ impl App {
             } => {
                 self.image_preview
                     .open_attachment(filename, mime_type, path, bytes);
+            }
+            AppEvent::InlineImageLoaded {
+                src,
+                png_bytes,
+                width_px,
+                height_px,
+            } => {
+                let kitty_id = self.next_kitty_image_id;
+                self.next_kitty_image_id = self.next_kitty_image_id.wrapping_add(1).max(1);
+                self.inline_images.insert(
+                    src,
+                    InlineImageState::Loaded {
+                        kitty_id,
+                        png_bytes: Arc::new(png_bytes),
+                        width_px,
+                        height_px,
+                    },
+                );
+            }
+            AppEvent::InlineImageFailed { src } => {
+                self.inline_images.insert(src, InlineImageState::Failed);
             }
             AppEvent::LoginSessionReady {
                 auth_url,
@@ -3418,6 +3818,7 @@ impl App {
 /// `pin_icon`, and window title cleanly.
 pub fn cleanup_terminal_on_exit(exit: AppExit) {
     let mut stdout = io::stdout();
+    let _ = stdout.write_all(encode_kitty_delete_all_data().as_bytes());
     let _ = delete_kitty_images(&mut stdout);
     match exit {
         AppExit::Restart => {

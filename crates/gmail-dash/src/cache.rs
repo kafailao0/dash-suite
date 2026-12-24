@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ pub struct CachedData {
 
 #[derive(Debug, Clone)]
 pub struct CacheStore {
+    cache_dir: PathBuf,
     cache_file: PathBuf,
     attachments_dir: PathBuf,
     pub data: CachedData,
@@ -47,6 +49,7 @@ impl CacheStore {
         };
 
         Ok(Self {
+            cache_dir: paths.cache_dir.clone(),
             cache_file: paths.cache_file.clone(),
             attachments_dir: paths.attachments_dir.clone(),
             data,
@@ -70,6 +73,21 @@ impl CacheStore {
 
     pub fn attachments_dir(&self) -> &Path {
         &self.attachments_dir
+    }
+
+    /// Directory for cached decoded inline images (`$XDG_CACHE_HOME/gmail-dash/images`).
+    pub fn images_dir(&self) -> PathBuf {
+        self.cache_dir.join("images")
+    }
+
+    /// Compute the deterministic PNG cache path for an image URL or `cid:` key (SHA-256 hex).
+    pub fn image_cache_path(&self, key: &str) -> PathBuf {
+        let digest = Sha256::digest(key.as_bytes());
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        self.images_dir().join(format!("{hex}.png"))
     }
 
     /// Compute a sanitized local cache path for an attachment.

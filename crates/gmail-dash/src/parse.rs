@@ -19,6 +19,7 @@ pub struct StyledSpan {
     pub italic: bool,
     pub code: bool,
     pub link_url: Option<String>,
+    pub fg: Option<(u8, u8, u8)>,
 }
 
 impl StyledSpan {
@@ -29,8 +30,18 @@ impl StyledSpan {
             italic: false,
             code: false,
             link_url: None,
+            fg: None,
         }
     }
+}
+
+/// A call-to-action button extracted from an HTML email.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ButtonBlock {
+    pub label: String,
+    pub url: String,
+    pub bg: Option<(u8, u8, u8)>,
+    pub centered: bool,
 }
 
 /// A genuine tabular data table extracted from HTML, suitable for Unicode box-drawing and horizontal panning.
@@ -112,8 +123,14 @@ pub enum ContentBlock {
     Heading {
         level: u8,
         spans: Vec<StyledSpan>,
+        centered: bool,
     },
-    Paragraph(Vec<StyledSpan>),
+    Paragraph {
+        spans: Vec<StyledSpan>,
+        centered: bool,
+    },
+    Button(ButtonBlock),
+    NavBar(Vec<(String, String)>),
     CodeBlock {
         language: Option<String>,
         content: String,
@@ -135,6 +152,10 @@ pub enum ContentBlock {
     Image {
         alt: String,
         src: String,
+        width_px: Option<u32>,
+        height_px: Option<u32>,
+        link_url: Option<String>,
+        centered: bool,
     },
 }
 
@@ -196,8 +217,9 @@ pub fn parse_html(html: &str) -> ParsedMessage {
     }
     ctx.flush_paragraph();
 
-    // Post-process consecutive plain paragraphs that contain plain-text quoted replies
-    let blocks = unwrap_if_quote_only(fold_inline_text_quotes(ctx.blocks));
+    // Post-process consecutive plain paragraphs that contain plain-text quoted replies,
+    // deduplicate responsive images, merge star ratings and social icon bars.
+    let blocks = post_process_blocks(unwrap_if_quote_only(fold_inline_text_quotes(ctx.blocks)));
 
     ParsedMessage {
         blocks,
@@ -304,7 +326,10 @@ pub fn parse_plain_text(text: &str) -> ParsedMessage {
         let joined = para_lines.join(" ");
         let spans = linkify_plain_text(&joined);
         if !spans.is_empty() {
-            blocks.push(ContentBlock::Paragraph(spans));
+            blocks.push(ContentBlock::Paragraph {
+                spans,
+                centered: false,
+            });
         }
     }
 
@@ -330,13 +355,17 @@ fn unwrap_if_quote_only(blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
             ContentBlock::FoldableQuote { header, lines, .. } => {
                 if let Some(h) = header {
                     if !h.trim().is_empty() {
-                        out.push(ContentBlock::Paragraph(vec![StyledSpan {
-                            text: h,
-                            bold: true,
-                            italic: false,
-                            code: false,
-                            link_url: None,
-                        }]));
+                        out.push(ContentBlock::Paragraph {
+                            spans: vec![StyledSpan {
+                                text: h,
+                                bold: true,
+                                italic: false,
+                                code: false,
+                                link_url: None,
+                                fg: None,
+                            }],
+                            centered: false,
+                        });
                     }
                 }
                 for line in lines {
@@ -344,7 +373,10 @@ fn unwrap_if_quote_only(blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
                     if !trimmed.is_empty() {
                         let spans = linkify_plain_text(trimmed);
                         if !spans.is_empty() {
-                            out.push(ContentBlock::Paragraph(spans));
+                            out.push(ContentBlock::Paragraph {
+                                spans,
+                                centered: false,
+                            });
                         }
                     }
                 }
@@ -361,12 +393,17 @@ struct InlineStyle {
     italic: bool,
     code: bool,
     link_url: Option<String>,
+    fg: Option<(u8, u8, u8)>,
+    centered: bool,
+    font_size_px: Option<f32>,
 }
 
 #[derive(Default)]
 struct HtmlParseContext {
     blocks: Vec<ContentBlock>,
     current_spans: Vec<StyledSpan>,
+    current_centered: bool,
+    current_heading_level: Option<u8>,
     links: Vec<ExtractedLink>,
     seen_urls: HashSet<String>,
 }
@@ -374,8 +411,22 @@ struct HtmlParseContext {
 impl HtmlParseContext {
     fn flush_paragraph(&mut self) {
         let spans = normalize_spans(std::mem::take(&mut self.current_spans));
+        let centered = std::mem::take(&mut self.current_centered);
+        let heading_level = self.current_heading_level.take();
         if !spans.is_empty() {
-            self.blocks.push(ContentBlock::Paragraph(spans));
+            if let Some(level) = heading_level {
+                let total_len: usize = spans.iter().map(|s| s.text.len()).sum();
+                if total_len <= 140 {
+                    self.blocks.push(ContentBlock::Heading {
+                        level,
+                        spans,
+                        centered,
+                    });
+                    return;
+                }
+            }
+            self.blocks
+                .push(ContentBlock::Paragraph { spans, centered });
         }
     }
 
@@ -402,22 +453,44 @@ impl HtmlParseContext {
     }
 
     fn push_text(&mut self, text: &str, style: &InlineStyle) {
-        let collapsed = if style.code {
+        let mut collapsed = if style.code {
             text.to_string()
         } else {
             collapse_whitespace_preserving_edges(text)
         };
+        if !style.code
+            && self
+                .current_spans
+                .last()
+                .is_some_and(|last| last.text.ends_with(' '))
+            && collapsed.starts_with(' ')
+        {
+            collapsed = collapsed.trim_start().to_string();
+        }
         if collapsed.is_empty() {
             return;
         }
         if !style.code && collapsed == " " && self.current_spans.is_empty() {
             return;
         }
+        if self.current_spans.is_empty() {
+            self.current_centered = style.centered;
+            self.current_heading_level = heading_level_for_style(style);
+        } else {
+            if style.centered {
+                self.current_centered = true;
+            }
+            if let Some(lvl) = heading_level_for_style(style) {
+                self.current_heading_level =
+                    Some(self.current_heading_level.map_or(lvl, |prev| prev.min(lvl)));
+            }
+        }
         if let Some(last) = self.current_spans.last_mut() {
             if last.bold == style.bold
                 && last.italic == style.italic
                 && last.code == style.code
                 && last.link_url == style.link_url
+                && last.fg == style.fg
             {
                 if !(last.text.ends_with(' ') && collapsed.starts_with(' ')) {
                     last.text.push_str(&collapsed);
@@ -433,6 +506,7 @@ impl HtmlParseContext {
             italic: style.italic,
             code: style.code,
             link_url: style.link_url.clone(),
+            fg: style.fg,
         });
     }
 
@@ -467,6 +541,9 @@ impl HtmlParseContext {
             return;
         }
 
+        // Inherit inline CSS typography, readable foreground color, and centering
+        let style = apply_element_css(el, &tag, style);
+
         // Foldable quote detection (Gmail, Yahoo, Outlook).
         // If no preceding content exists (e.g. a forwarded email whose entire body sits
         // inside `<div class="gmail_quote">`), render its children inline instead of
@@ -498,11 +575,18 @@ impl HtmlParseContext {
                 inner_style.bold = true;
                 self.walk_children(el, inner_style, list_depth);
                 let spans = normalize_spans(std::mem::take(&mut self.current_spans));
+                let centered = std::mem::take(&mut self.current_centered) || style.centered;
+                self.current_heading_level = None;
                 if !spans.is_empty() {
-                    self.blocks.push(ContentBlock::Heading { level, spans });
+                    self.blocks.push(ContentBlock::Heading {
+                        level,
+                        spans,
+                        centered,
+                    });
                 }
             }
-            "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside" => {
+            "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside"
+            | "center" => {
                 self.flush_paragraph();
                 self.walk_children(el, style, list_depth);
                 self.flush_paragraph();
@@ -542,10 +626,17 @@ impl HtmlParseContext {
             }
             "a" => {
                 let href = el.value().attr("href").map(str::trim).unwrap_or("");
-                let label = el.text().collect::<String>();
-                let mut next = style;
+                let label = collapse_whitespace(&el.text().collect::<String>());
                 if !href.is_empty() && !href.starts_with("javascript:") && !href.starts_with('#') {
                     self.record_link(&label, href);
+                    if let Some(btn) = detect_anchor_button(el, &label, href, style.centered) {
+                        self.flush_paragraph();
+                        self.blocks.push(ContentBlock::Button(btn));
+                        return;
+                    }
+                }
+                let mut next = style;
+                if !href.is_empty() && !href.starts_with("javascript:") && !href.starts_with('#') {
                     next.link_url = Some(href.to_string());
                 }
                 self.walk_children(el, next, list_depth);
@@ -588,6 +679,10 @@ impl HtmlParseContext {
             }
             "table" => {
                 self.flush_paragraph();
+                if let Some(nav_items) = extract_navbar_table(el, self) {
+                    self.blocks.push(ContentBlock::NavBar(nav_items));
+                    return;
+                }
                 if is_data_table(el) {
                     if let Some(table) = extract_data_table(el, self) {
                         self.blocks.push(ContentBlock::Table(table));
@@ -598,28 +693,100 @@ impl HtmlParseContext {
                 self.flatten_layout_table(el, style, list_depth);
             }
             "img" => {
-                if is_tracking_or_spacer_image(el) {
-                    return;
-                }
-                let src = el.value().attr("src").unwrap_or("").trim().to_string();
-                let alt = el
-                    .value()
-                    .attr("alt")
-                    .map(collapse_whitespace)
-                    .unwrap_or_default();
-                let is_cid = src.to_ascii_lowercase().starts_with("cid:");
-                let generic_alt = is_generic_decorative_alt(&alt);
-                if !is_cid && (alt.is_empty() || generic_alt) {
-                    return;
-                }
-                if !alt.is_empty() || is_cid {
-                    self.flush_paragraph();
-                    self.blocks.push(ContentBlock::Image { alt, src });
-                }
+                self.handle_img_element(el, &style);
             }
             _ => {
                 self.walk_children(el, style, list_depth);
             }
+        }
+    }
+
+    fn handle_img_element(&mut self, el: ElementRef<'_>, style: &InlineStyle) {
+        if is_tracking_or_spacer_image(el) {
+            return;
+        }
+        let src = el.value().attr("src").unwrap_or("").trim().to_string();
+        if src.is_empty() {
+            return;
+        }
+        let alt = el
+            .value()
+            .attr("alt")
+            .map(collapse_whitespace)
+            .unwrap_or_default();
+        let alt_lc = alt.to_ascii_lowercase();
+        let width_px = extract_img_dimension_px(el, "width");
+        let height_px = extract_img_dimension_px(el, "height");
+        let is_cid = src.to_ascii_lowercase().starts_with("cid:");
+
+        // 1. Tiny star icons -> emit inline gold ★ span (later merged into ★ ★ ★ ★ ★)
+        if is_star_icon(&alt_lc, width_px, height_px) {
+            let star_style = InlineStyle {
+                bold: false,
+                italic: false,
+                code: false,
+                link_url: style.link_url.clone(),
+                fg: Some((249, 226, 175)),
+                centered: style.centered,
+                font_size_px: None,
+            };
+            self.push_text("★ ", &star_style);
+            return;
+        }
+
+        // 2. Small checkmark icons -> crisp inline ✔ indicator
+        if is_checkmark_icon(&alt_lc, width_px, height_px) {
+            if let Some(ref url) = style.link_url {
+                self.record_link(if alt.is_empty() { "Check" } else { &alt }, url);
+            }
+            let check_style = InlineStyle {
+                bold: true,
+                italic: false,
+                code: false,
+                link_url: style.link_url.clone(),
+                fg: Some((166, 227, 161)),
+                centered: style.centered,
+                font_size_px: None,
+            };
+            self.push_text("✔ ", &check_style);
+            return;
+        }
+
+        // 3. Small social footer icons -> emit single-entry NavBar (merged into one horizontal bar)
+        if let Some((social_label, social_url)) =
+            detect_social_icon(&src, &alt, style.link_url.as_deref(), width_px, height_px)
+        {
+            self.flush_paragraph();
+            self.record_link(&social_label, &social_url);
+            self.blocks
+                .push(ContentBlock::NavBar(vec![(social_label, social_url)]));
+            return;
+        }
+
+        // 4. Suppress tiny non-cid decorative icons (<= 40px) or generic icon/spacer alts
+        let is_small_icon = width_px.is_some_and(|w| w <= 40) && height_px.is_some_and(|h| h <= 40);
+        let is_tiny_single_dim =
+            width_px.is_some_and(|w| w <= 24) || height_px.is_some_and(|h| h <= 24);
+        if !is_cid
+            && (is_small_icon
+                || is_tiny_single_dim
+                || (!alt.is_empty() && is_generic_decorative_alt(&alt)))
+        {
+            return;
+        }
+
+        // 5. Keep ALL genuine hero/product/logo images (https://, http://, cid:), even with empty alt
+        let src_lc = src.to_ascii_lowercase();
+        if is_cid || src_lc.starts_with("https://") || src_lc.starts_with("http://") {
+            self.flush_paragraph();
+            self.blocks.push(ContentBlock::Image {
+                alt,
+                src,
+                width_px,
+                height_px,
+                link_url: style.link_url.clone(),
+                centered: style.centered,
+            });
         }
     }
 
@@ -671,19 +838,32 @@ impl HtmlParseContext {
         style: InlineStyle,
         list_depth: usize,
     ) {
+        let table_style = apply_element_css(table, "table", style);
         for child in table.children() {
             if let Some(el) = ElementRef::wrap(child) {
                 let name = el.value().name().to_ascii_lowercase();
                 match name.as_str() {
                     "thead" | "tbody" | "tfoot" | "tr" => {
-                        self.flatten_layout_table(el, style.clone(), list_depth);
+                        if !is_hidden_element(el) {
+                            let row_style = apply_element_css(el, &name, table_style.clone());
+                            self.flatten_layout_table(el, row_style, list_depth);
+                        }
                     }
                     "td" | "th" => {
+                        if is_hidden_element(el) {
+                            continue;
+                        }
                         self.flush_paragraph();
-                        self.walk_children(el, style.clone(), list_depth);
-                        self.flush_paragraph();
+                        let cell_style = apply_element_css(el, &name, table_style.clone());
+                        if let Some(btn) = detect_td_button(el, cell_style.centered) {
+                            self.record_link(&btn.label, &btn.url);
+                            self.blocks.push(ContentBlock::Button(btn));
+                        } else {
+                            self.walk_children(el, cell_style, list_depth);
+                            self.flush_paragraph();
+                        }
                     }
-                    _ => self.walk_element(el, style.clone(), list_depth),
+                    _ => self.walk_element(el, table_style.clone(), list_depth),
                 }
             }
         }
@@ -700,10 +880,429 @@ fn is_hidden_element(el: ElementRef<'_>) -> bool {
             return true;
         }
     }
+    if let Some(class) = el.value().attr("class") {
+        let lower = class.to_ascii_lowercase();
+        let mobile_only_classes = [
+            "mobile-only",
+            "hide-desktop",
+            "desktop-hide",
+            "show-for-small",
+            "kl-mobile-only",
+            "kmmobileonly",
+        ];
+        if mobile_only_classes.iter().any(|c| lower.contains(c)) {
+            return true;
+        }
+    }
     false
 }
 
-/// Detect 1x1 tracking pixels and decorative spacer/icon images.
+fn apply_element_css(el: ElementRef<'_>, tag: &str, mut style: InlineStyle) -> InlineStyle {
+    let style_attr = el.value().attr("style");
+
+    if tag == "center" {
+        style.centered = true;
+    }
+    if let Some(align) = el.value().attr("align") {
+        if align.eq_ignore_ascii_case("center") {
+            style.centered = true;
+        } else if align.eq_ignore_ascii_case("left") || align.eq_ignore_ascii_case("right") {
+            style.centered = false;
+        }
+    }
+    if let Some(ta) = parse_style_prop(style_attr, "text-align") {
+        if ta.eq_ignore_ascii_case("center") {
+            style.centered = true;
+        } else if ta.eq_ignore_ascii_case("left") || ta.eq_ignore_ascii_case("right") {
+            style.centered = false;
+        }
+    }
+    if is_css_bold(style_attr) {
+        style.bold = true;
+    }
+    if is_css_italic(style_attr) {
+        style.italic = true;
+    }
+    if let Some(color_val) = parse_style_prop(style_attr, "color") {
+        if let Some((r, g, b)) = parse_css_color(color_val) {
+            if is_readable_fg_color(r, g, b) {
+                style.fg = Some((r, g, b));
+            }
+        }
+    }
+    if let Some(fs) = parse_css_font_size_px(style_attr) {
+        if fs > 0.0 {
+            style.font_size_px = Some(fs);
+        }
+    }
+    style
+}
+
+fn heading_level_for_style(style: &InlineStyle) -> Option<u8> {
+    let fs = style.font_size_px?;
+    if fs >= 22.0 {
+        Some(1)
+    } else if fs >= 18.0 {
+        Some(2)
+    } else if fs >= 15.0 && style.bold {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn parse_style_prop<'a>(style: Option<&'a str>, prop: &str) -> Option<&'a str> {
+    let style = style?;
+    let mut found = None;
+    for decl in style.split(';') {
+        if let Some((k, v)) = decl.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(prop) {
+                let cleaned = v.split("!important").next().unwrap_or(v).trim();
+                if !cleaned.is_empty() {
+                    found = Some(cleaned);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn parse_css_color(raw: &str) -> Option<(u8, u8, u8)> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "transparent" || s == "inherit" || s == "initial" || s == "none" {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some((r, g, b));
+        } else if hex.len() == 3 {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            return Some((r, g, b));
+        }
+        return None;
+    }
+    if let Some(inner) = s
+        .strip_prefix("rgb(")
+        .or_else(|| s.strip_prefix("rgba("))
+        .and_then(|v| v.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() >= 3 {
+            if parts.len() == 4 && parts[3].parse::<f32>().ok().is_some_and(|a| a <= 0.05) {
+                return None;
+            }
+            let r = parts[0].parse::<u8>().ok()?;
+            let g = parts[1].parse::<u8>().ok()?;
+            let b = parts[2].parse::<u8>().ok()?;
+            return Some((r, g, b));
+        }
+    }
+    None
+}
+
+fn is_readable_fg_color(r: u8, g: u8, b: u8) -> bool {
+    let lum = (299u32 * u32::from(r) + 587u32 * u32::from(g) + 114u32 * u32::from(b)) / 1000;
+    (60..=235).contains(&lum)
+}
+
+fn is_non_white_bg_color(r: u8, g: u8, b: u8) -> bool {
+    !(r >= 240 && g >= 240 && b >= 240)
+}
+
+fn parse_css_font_size_px(style: Option<&str>) -> Option<f32> {
+    let raw = parse_style_prop(style, "font-size")?.to_ascii_lowercase();
+    if let Some(v) = raw.strip_suffix("px") {
+        v.trim().parse::<f32>().ok()
+    } else if let Some(v) = raw.strip_suffix("pt") {
+        v.trim().parse::<f32>().ok().map(|pt| pt * 1.333)
+    } else if let Some(v) = raw.strip_suffix("rem").or_else(|| raw.strip_suffix("em")) {
+        v.trim().parse::<f32>().ok().map(|em| em * 16.0)
+    } else {
+        None
+    }
+}
+
+fn is_css_bold(style: Option<&str>) -> bool {
+    let Some(val) = parse_style_prop(style, "font-weight") else {
+        return false;
+    };
+    let lower = val.to_ascii_lowercase();
+    if lower == "bold" || lower == "bolder" {
+        return true;
+    }
+    lower.parse::<u32>().ok().is_some_and(|n| n >= 600)
+}
+
+fn is_css_italic(style: Option<&str>) -> bool {
+    parse_style_prop(style, "font-style")
+        .is_some_and(|v| v.eq_ignore_ascii_case("italic") || v.eq_ignore_ascii_case("oblique"))
+}
+
+fn detect_anchor_button(
+    el: ElementRef<'_>,
+    label: &str,
+    href: &str,
+    centered: bool,
+) -> Option<ButtonBlock> {
+    if label.is_empty() || label.len() > 48 {
+        return None;
+    }
+    // Do not treat image banners wrapped in <a> as text CTA buttons
+    let img_sel = Selector::parse("img").expect("valid selector");
+    if el.select(&img_sel).next().is_some() {
+        return None;
+    }
+    let style_attr = el.value().attr("style")?;
+    let bg = parse_style_prop(Some(style_attr), "background-color")
+        .or_else(|| parse_style_prop(Some(style_attr), "background"))
+        .and_then(parse_css_color)
+        .filter(|&(r, g, b)| is_non_white_bg_color(r, g, b))?;
+
+    let has_btn_shape = parse_style_prop(Some(style_attr), "padding").is_some()
+        || parse_style_prop(Some(style_attr), "padding-top").is_some()
+        || parse_style_prop(Some(style_attr), "border-radius").is_some()
+        || parse_style_prop(Some(style_attr), "display").is_some_and(|d| {
+            let dl = d.to_ascii_lowercase();
+            dl.contains("inline-block") || dl == "block"
+        });
+
+    if !has_btn_shape {
+        return None;
+    }
+
+    Some(ButtonBlock {
+        label: label.to_string(),
+        url: href.to_string(),
+        bg: Some(bg),
+        centered,
+    })
+}
+
+fn detect_td_button(td: ElementRef<'_>, centered: bool) -> Option<ButtonBlock> {
+    let style_attr = td.value().attr("style");
+    let bg = parse_style_prop(style_attr, "background-color")
+        .or_else(|| parse_style_prop(style_attr, "background"))
+        .or_else(|| td.value().attr("bgcolor"))
+        .and_then(parse_css_color)
+        .filter(|&(r, g, b)| is_non_white_bg_color(r, g, b))?;
+
+    let a_sel = Selector::parse("a[href]").expect("valid selector");
+    let anchors: Vec<ElementRef<'_>> = td.select(&a_sel).collect();
+    if anchors.len() != 1 {
+        return None;
+    }
+    let a = anchors[0];
+    let img_sel = Selector::parse("img").expect("valid selector");
+    if td.select(&img_sel).next().is_some() {
+        return None;
+    }
+    let href = a.value().attr("href")?.trim();
+    if href.is_empty() || href.starts_with("javascript:") || href.starts_with('#') {
+        return None;
+    }
+    let a_text = collapse_whitespace(&a.text().collect::<String>());
+    let td_text = collapse_whitespace(&td.text().collect::<String>());
+    if a_text.is_empty() || a_text.len() > 48 || td_text != a_text {
+        return None;
+    }
+
+    Some(ButtonBlock {
+        label: a_text,
+        url: href.to_string(),
+        bg: Some(bg),
+        centered,
+    })
+}
+
+fn extract_navbar_table(
+    table: ElementRef<'_>,
+    ctx: &mut HtmlParseContext,
+) -> Option<Vec<(String, String)>> {
+    let nested_table_sel = Selector::parse("table").expect("valid selector");
+    if table.select(&nested_table_sel).next().is_some() {
+        return None;
+    }
+    let rows = direct_table_rows(table);
+    if rows.len() != 1 {
+        return None;
+    }
+    let cells = direct_row_cells(rows[0]);
+    let a_sel = Selector::parse("a[href]").expect("valid selector");
+    let img_sel = Selector::parse("img").expect("valid selector");
+
+    let mut items = Vec::new();
+    for cell in cells {
+        let cell_text = collapse_whitespace(&cell.text().collect::<String>());
+        if cell_text.is_empty() {
+            continue;
+        }
+        if cell.select(&img_sel).next().is_some() {
+            return None;
+        }
+        let anchors: Vec<ElementRef<'_>> = cell.select(&a_sel).collect();
+        if anchors.len() != 1 {
+            return None;
+        }
+        let a = anchors[0];
+        let label = collapse_whitespace(&a.text().collect::<String>());
+        let href = a.value().attr("href").map(str::trim).unwrap_or("");
+        if label.is_empty()
+            || label.len() > 32
+            || label != cell_text
+            || href.is_empty()
+            || href.starts_with("javascript:")
+            || href.starts_with('#')
+        {
+            return None;
+        }
+        items.push((label, href.to_string()));
+    }
+
+    if (2..=6).contains(&items.len()) {
+        for (label, url) in &items {
+            ctx.record_link(label, url);
+        }
+        Some(items)
+    } else {
+        None
+    }
+}
+
+fn extract_img_dimension_px(el: ElementRef<'_>, prop: &str) -> Option<u32> {
+    parse_pixel_attr(el.value().attr(prop))
+        .or_else(|| parse_style_px(el.value().attr("style"), prop))
+        .or_else(|| {
+            if prop == "width" {
+                parse_style_px(el.value().attr("style"), "max-width")
+            } else {
+                parse_style_px(el.value().attr("style"), "max-height")
+            }
+        })
+}
+
+fn is_star_icon(alt_lc: &str, width_px: Option<u32>, height_px: Option<u32>) -> bool {
+    alt_lc.contains("star") && width_px.is_none_or(|w| w <= 36) && height_px.is_none_or(|h| h <= 36)
+}
+
+fn is_checkmark_icon(alt_lc: &str, width_px: Option<u32>, height_px: Option<u32>) -> bool {
+    if !(alt_lc.contains("check mark") || alt_lc.contains("checkmark")) {
+        return false;
+    }
+    width_px.is_none_or(|w| w <= 48) && height_px.is_none_or(|h| h <= 48)
+}
+
+fn detect_social_icon(
+    src: &str,
+    alt: &str,
+    link_url: Option<&str>,
+    width_px: Option<u32>,
+    height_px: Option<u32>,
+) -> Option<(String, String)> {
+    let url = link_url?;
+    let src_lc = src.to_ascii_lowercase();
+    let alt_lc = alt.to_ascii_lowercase();
+    let url_lc = url.to_ascii_lowercase();
+
+    let is_small_or_social_asset = width_px.is_some_and(|w| w <= 52)
+        || height_px.is_some_and(|h| h <= 52)
+        || src_lc.contains("/buttons/")
+        || src_lc.contains("social");
+    if !is_small_or_social_asset {
+        return None;
+    }
+
+    let haystack = format!("{alt_lc} {src_lc} {url_lc}");
+    let label = if haystack.contains("youtube") {
+        "YouTube"
+    } else if haystack.contains("twitter") || url_lc.contains("://x.com/") || alt_lc == "x" {
+        "Twitter"
+    } else if haystack.contains("instagram") {
+        "Instagram"
+    } else if haystack.contains("facebook") {
+        "Facebook"
+    } else if haystack.contains("tiktok") {
+        "TikTok"
+    } else if haystack.contains("twitch") {
+        "Twitch"
+    } else if haystack.contains("linkedin") {
+        "LinkedIn"
+    } else if haystack.contains("discord") {
+        "Discord"
+    } else {
+        return None;
+    };
+    Some((label.to_string(), url.to_string()))
+}
+
+fn post_process_blocks(blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
+    let mut out: Vec<ContentBlock> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            // 1. Deduplicate consecutive identical-src images (desktop + mobile responsive clones)
+            ContentBlock::Image { ref src, .. } => {
+                let is_dup = matches!(
+                    out.last(),
+                    Some(ContentBlock::Image { src: prev_src, .. }) if prev_src == src
+                );
+                if !is_dup {
+                    out.push(block);
+                }
+            }
+            // 2. Merge consecutive star-only paragraphs into a single horizontal rating row
+            ContentBlock::Paragraph {
+                ref spans,
+                centered,
+            } if is_star_only_spans(spans) => {
+                if let Some(ContentBlock::Paragraph {
+                    spans: prev_spans,
+                    centered: prev_centered,
+                }) = out.last_mut()
+                {
+                    if is_star_only_spans(prev_spans) {
+                        prev_spans.push(StyledSpan {
+                            text: " ★".to_string(),
+                            bold: false,
+                            italic: false,
+                            code: false,
+                            link_url: None,
+                            fg: Some((249, 226, 175)),
+                        });
+                        *prev_centered = *prev_centered || centered;
+                        continue;
+                    }
+                }
+                out.push(block);
+            }
+            // 3. Merge consecutive NavBar blocks (e.g. social icon links) into one horizontal bar
+            ContentBlock::NavBar(items) => {
+                if let Some(ContentBlock::NavBar(prev_items)) = out.last_mut() {
+                    for (label, url) in items {
+                        if !prev_items.iter().any(|(_, u)| u == &url) {
+                            prev_items.push((label, url));
+                        }
+                    }
+                    continue;
+                }
+                out.push(ContentBlock::NavBar(items));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_star_only_spans(spans: &[StyledSpan]) -> bool {
+    let text = spans_to_plain_text(spans);
+    let trimmed = text.trim();
+    !trimmed.is_empty() && trimmed.chars().all(|c| c == '★' || c.is_whitespace())
+}
+
+/// Detect 1x1 tracking pixels and decorative spacer images.
 pub fn is_tracking_or_spacer_image(el: ElementRef<'_>) -> bool {
     let width = parse_pixel_attr(el.value().attr("width"))
         .or_else(|| parse_style_px(el.value().attr("style"), "width"));
@@ -712,15 +1311,10 @@ pub fn is_tracking_or_spacer_image(el: ElementRef<'_>) -> bool {
 
     let src = el.value().attr("src").unwrap_or("").to_ascii_lowercase();
     let alt = el.value().attr("alt").unwrap_or("").trim();
-    let is_cid = src.starts_with("cid:");
 
     // Explicit tiny dimensions (0x0, 1x1, 2x2, 3x3) or 1px tall/wide spacer
     if let (Some(w), Some(h)) = (width, height) {
         if w <= 3 || h <= 3 {
-            return true;
-        }
-        // Small icon/bullet/badge without descriptive alt text
-        if !is_cid && w <= 48 && h <= 48 && (alt.is_empty() || is_generic_decorative_alt(alt)) {
             return true;
         }
     } else if width.is_some_and(|w| w <= 2) || height.is_some_and(|h| h <= 2) {
@@ -740,6 +1334,7 @@ pub fn is_tracking_or_spacer_image(el: ElementRef<'_>) -> bool {
         "/wf/open?",
         "/track/open",
         "/tracking/",
+        "/o/",
         "list-manage.com/track/open",
         "mandrillapp.com/track/open",
         "sendgrid.net/wf/open",
@@ -974,7 +1569,7 @@ fn fold_inline_text_quotes(blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
     let mut iter = blocks.into_iter().peekable();
 
     while let Some(block) = iter.next() {
-        if let ContentBlock::Paragraph(ref spans) = block {
+        if let ContentBlock::Paragraph { ref spans, .. } = block {
             let text = spans_to_plain_text(spans);
             let trimmed = text.trim();
             if is_quote_attribution_line(trimmed) {
@@ -1018,9 +1613,15 @@ fn spans_to_plain_text(spans: &[StyledSpan]) -> String {
 
 fn block_to_summary_text(block: &ContentBlock) -> String {
     match block {
-        ContentBlock::Paragraph(s) | ContentBlock::Heading { spans: s, .. } => {
+        ContentBlock::Paragraph { spans: s, .. } | ContentBlock::Heading { spans: s, .. } => {
             spans_to_plain_text(s)
         }
+        ContentBlock::Button(b) => b.label.clone(),
+        ContentBlock::NavBar(items) => items
+            .iter()
+            .map(|(l, _)| l.as_str())
+            .collect::<Vec<_>>()
+            .join(" · "),
         ContentBlock::ListItem { spans, .. } => format!("- {}", spans_to_plain_text(spans)),
         ContentBlock::CodeBlock { content, .. } => content.clone(),
         ContentBlock::BlockQuote(inner) => inner
@@ -1141,6 +1742,7 @@ fn linkify_plain_text(text: &str) -> Vec<StyledSpan> {
             italic: false,
             code: false,
             link_url: Some(trimmed.to_string()),
+            fg: None,
         });
         let consumed_end = mat.start() + trimmed.len();
         last_end = consumed_end;
@@ -1605,11 +2207,24 @@ fn blocks_contain_query(blocks: &[ContentBlock], needle: &str, include_quotes: b
     for block in blocks {
         match block {
             ContentBlock::Heading { spans, .. }
-            | ContentBlock::Paragraph(spans)
+            | ContentBlock::Paragraph { spans, .. }
             | ContentBlock::ListItem { spans, .. } => {
                 if spans_to_plain_text(spans)
                     .to_ascii_lowercase()
                     .contains(needle)
+                {
+                    return true;
+                }
+            }
+            ContentBlock::Button(b) => {
+                if b.label.to_ascii_lowercase().contains(needle) {
+                    return true;
+                }
+            }
+            ContentBlock::NavBar(items) => {
+                if items
+                    .iter()
+                    .any(|(l, _)| l.to_ascii_lowercase().contains(needle))
                 {
                     return true;
                 }
@@ -1937,7 +2552,7 @@ mod tests {
             <img src="https://cdn.example.com/spacer.gif" alt="" />
             <img src="https://cdn.example.com/bullet.png" width="16" height="16" alt="" />
             <img src="https://cdn.example.com/icon.png" alt="icon" />
-            <img src="https://cdn.example.com/header-deco.png" />
+            <img src="https://cdn.example.com/header-deco.png" role="presentation" alt="" />
             <img src="cid:inline-diagram@example.com" alt="" />
             <img src="https://cdn.example.com/chart.png" width="600" height="400" alt="Revenue Chart" />
           </body>
@@ -1957,7 +2572,7 @@ mod tests {
             .blocks
             .iter()
             .filter_map(|b| match b {
-                ContentBlock::Image { alt, src } => Some((alt.as_str(), src.as_str())),
+                ContentBlock::Image { alt, src, .. } => Some((alt.as_str(), src.as_str())),
                 _ => None,
             })
             .collect();
@@ -2065,15 +2680,15 @@ mod tests {
         let parsed = parse_html(html);
         assert!(parsed.blocks.iter().any(|b| matches!(
             b,
-            ContentBlock::Heading { level: 2, spans } if spans_to_plain_text(spans).contains("Weekly Digest")
+            ContentBlock::Heading { level: 2, spans, .. } if spans_to_plain_text(spans).contains("Weekly Digest")
         )));
         assert!(parsed.blocks.iter().any(|b| matches!(
             b,
-            ContentBlock::Paragraph(spans) if spans_to_plain_text(spans).contains("Important newsletter content.")
+            ContentBlock::Paragraph { spans, .. } if spans_to_plain_text(spans).contains("Important newsletter content.")
         )));
         assert!(!parsed.blocks.iter().any(|b| matches!(
             b,
-            ContentBlock::Paragraph(spans) if spans_to_plain_text(spans).contains("Hidden preheader")
+            ContentBlock::Paragraph { spans, .. } if spans_to_plain_text(spans).contains("Hidden preheader")
         )));
     }
 
@@ -2081,7 +2696,7 @@ mod tests {
     fn falls_back_to_plain_text_when_html_yields_no_blocks_and_preserves_html_links() {
         let html = r#"
         <html><body>
-          <a href="https://example.com/promo"><img src="https://cdn.example.com/banner.png" alt="" /></a>
+          <a href="https://example.com/promo"><img src="https://cdn.example.com/spacer.gif" width="1" height="1" alt="" /></a>
         </body></html>
         "#;
         let plain = "Plain text fallback content for image-only email.";
@@ -2089,7 +2704,7 @@ mod tests {
         let parsed = parse_message_body(Some(html), Some(plain));
         assert!(parsed.blocks.iter().any(|b| matches!(
             b,
-            ContentBlock::Paragraph(spans) if spans_to_plain_text(spans).contains("Plain text fallback content")
+            ContentBlock::Paragraph { spans, .. } if spans_to_plain_text(spans).contains("Plain text fallback content")
         )));
         assert!(parsed
             .links
@@ -2115,7 +2730,7 @@ mod tests {
             .any(|b| matches!(b, ContentBlock::FoldableQuote { .. })));
         assert!(parsed.blocks.iter().any(|b| matches!(
             b,
-            ContentBlock::Paragraph(spans) if spans_to_plain_text(spans).contains("forwarded agenda")
+            ContentBlock::Paragraph { spans, .. } if spans_to_plain_text(spans).contains("forwarded agenda")
         )));
     }
 
@@ -2306,5 +2921,159 @@ mod tests {
         assert!(md.contains("1. Step A\n2. Step B"));
         assert!(md.contains("```\nlet x = 1;\n```"));
         assert!(md.contains("> Quoted note"));
+    }
+
+    #[test]
+    fn deduplicates_consecutive_images_and_skips_mobile_clones() {
+        let html = r#"
+        <html><body>
+          <div align="center">
+            <img src="https://cdn.example.com/logo.png" width="240" height="60" alt="Brand" />
+            <img src="https://cdn.example.com/logo.png" width="240" height="60" alt="Brand" />
+          </div>
+          <div class="kl-mobile-only">
+            <img src="https://cdn.example.com/mobile-banner.png" width="320" alt="Mobile" />
+          </div>
+          <a href="https://example.com/item">
+            <img src="https://cdn.example.com/hero.jpg" width="100%" style="max-width:600px" alt="" />
+          </a>
+        </body></html>
+        "#;
+
+        let parsed = parse_html(html);
+        let imgs: Vec<_> = parsed
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Image {
+                    src,
+                    width_px,
+                    link_url,
+                    centered,
+                    ..
+                } => Some((src.as_str(), *width_px, link_url.as_deref(), *centered)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            imgs,
+            vec![
+                ("https://cdn.example.com/logo.png", Some(240), None, true),
+                (
+                    "https://cdn.example.com/hero.jpg",
+                    Some(600),
+                    Some("https://example.com/item"),
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn collapses_star_ratings_checkmarks_and_social_icon_bars() {
+        let html = r#"
+        <html><body>
+          <div style="text-align: center;">
+            <img src="https://cdn.example.com/s1.png" width="16" height="16" alt="star" />
+            <img src="https://cdn.example.com/s2.png" width="16" height="16" alt="star" />
+            <img src="https://cdn.example.com/s3.png" width="16" height="16" alt="star" />
+            <img src="https://cdn.example.com/s4.png" width="16" height="16" alt="star" />
+            <img src="https://cdn.example.com/s5.png" width="16" height="16" alt="star" />
+          </div>
+          <p><img src="https://cdn.example.com/ok.png" width="18" height="18" alt="Check mark for verified" /> Verified buyer</p>
+          <div>
+            <a href="https://youtube.com/@example"><img src="https://cdn.example.com/buttons/yt.png" width="32" height="32" alt="YouTube" /></a>
+            <a href="https://instagram.com/example"><img src="https://cdn.example.com/buttons/ig.png" width="32" height="32" alt="Instagram" /></a>
+          </div>
+        </body></html>
+        "#;
+
+        let parsed = parse_html(html);
+        // 5 stars merged into one horizontal rating row, zero Image blocks
+        assert!(!parsed
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Image { .. })));
+        assert!(parsed.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::Paragraph { spans, centered: true }
+                if spans_to_plain_text(spans).matches('★').count() == 5
+        )));
+        assert!(parsed.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::Paragraph { spans, .. }
+                if spans_to_plain_text(spans).contains("✔ Verified buyer")
+        )));
+        assert!(parsed.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::NavBar(items)
+                if items.len() == 2 && items[0].0 == "YouTube" && items[1].0 == "Instagram"
+        )));
+    }
+
+    #[test]
+    fn detects_cta_buttons_horizontal_navbar_and_css_font_size_headings() {
+        let html = r#"
+        <html><body>
+          <table>
+            <tr>
+              <td><a href="https://example.com/kits">KEYBOARD KITS</a></td>
+              <td><a href="https://example.com/parts">PARTS &amp; GOODIES</a></td>
+            </tr>
+          </table>
+          <div style="text-align: center; font-size: 26px; font-weight: 700; color: #3b82f6;">THANK YOU!</div>
+          <p style="font-size: 19px;">What customers are saying</p>
+          <p style="font-size: 16px; font-weight: bold;">Key Highlights</p>
+          <div style="text-align: center;">
+            <a href="https://example.com/review" style="background-color: #2563eb; padding: 12px 24px; border-radius: 6px; display: inline-block;">Review now</a>
+          </div>
+          <table>
+            <tr>
+              <td align="center" style="background-color: #10b981;">
+                <a href="https://example.com/shop">Shop Now</a>
+              </td>
+            </tr>
+          </table>
+        </body></html>
+        "#;
+
+        let parsed = parse_html(html);
+        assert!(parsed.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::NavBar(items)
+                if items.len() == 2 && items[0].0 == "KEYBOARD KITS" && items[1].0 == "PARTS & GOODIES"
+        )));
+        assert!(parsed.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::Heading { level: 1, spans, centered: true }
+                if spans_to_plain_text(spans) == "THANK YOU!"
+                    && spans[0].fg == Some((0x3b, 0x82, 0xf6))
+        )));
+        assert!(parsed.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::Heading { level: 2, spans, .. }
+                if spans_to_plain_text(spans) == "What customers are saying"
+        )));
+        assert!(parsed.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::Heading { level: 3, spans, .. }
+                if spans_to_plain_text(spans) == "Key Highlights"
+        )));
+
+        let buttons: Vec<&ButtonBlock> = parsed
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Button(btn) => Some(btn),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), 2);
+        assert_eq!(buttons[0].label, "Review now");
+        assert_eq!(buttons[0].bg, Some((0x25, 0x63, 0xeb)));
+        assert!(buttons[0].centered);
+        assert_eq!(buttons[1].label, "Shop Now");
+        assert_eq!(buttons[1].bg, Some((0x10, 0xb9, 0x81)));
     }
 }
