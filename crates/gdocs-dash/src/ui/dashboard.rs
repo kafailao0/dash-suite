@@ -391,12 +391,12 @@ fn render_file_row(
     };
 
     let right_time = if let Some(wake) = snooze_until {
-        format!("◷ {}", wake.format("%b %d %H:%M"))
+        format!("◷ {}", wake.format("%b %d"))
     } else {
         format_relative_time(file.modified_time, now)
     };
     let owner = truncate_str(file.last_editor_label(), 16);
-    let right_meta = format!("{owner:>16}  {right_time:>6} ");
+    let right_meta = format!("{owner:>16}  {right_time:>8} ");
     let right_width = right_meta.width() + comment_badge.width();
 
     // Reserve prefix: pointer(2) + star(2) + kind(4) + space(1) = 9

@@ -6,6 +6,7 @@
 # Usage:
 #   ./scripts/capture-screenshots.sh gmail
 #   ./scripts/capture-screenshots.sh drive
+#   ./scripts/capture-screenshots.sh gdocs
 #   ./scripts/capture-screenshots.sh keep
 set -euo pipefail
 
@@ -13,8 +14,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEMO_DIR="$REPO_ROOT/assets/demo"
 MODE="${1:-}"
 
-if [[ "$MODE" != "gmail" && "$MODE" != "drive" && "$MODE" != "keep" ]]; then
-  echo "Usage: $0 <gmail|drive|keep>" >&2
+if [[ "$MODE" != "gmail" && "$MODE" != "drive" && "$MODE" != "gdocs" && "$MODE" != "keep" ]]; then
+  echo "Usage: $0 <gmail|drive|gdocs|keep>" >&2
   exit 1
 fi
 
@@ -43,6 +44,17 @@ elif [[ "$MODE" == "drive" ]]; then
   XDG_DATA_HOME="$TMP_ROOT/data" \
   XDG_CONFIG_HOME="$TMP_ROOT/config" \
     "$BIN" --offline
+elif [[ "$MODE" == "gdocs" ]]; then
+  python3 "$DEMO_DIR/gdocs-demo-setup.py" "$TMP_ROOT"
+
+  BIN="$REPO_ROOT/target/release/gdocs-dash"
+  [[ -x "$BIN" ]] || BIN="gdocs-dash"
+
+  shift || true
+  XDG_CACHE_HOME="$TMP_ROOT/cache" \
+  XDG_DATA_HOME="$TMP_ROOT/data" \
+  XDG_CONFIG_HOME="$TMP_ROOT/config" \
+    "$BIN" --offline "$@"
 else
   mkdir -p "$TMP_ROOT/data/keep-dash"
   cp "$DEMO_DIR/keep-demo-state.json" "$TMP_ROOT/data/keep-dash/state.json"

@@ -276,8 +276,12 @@ pub fn render_comments_sidebar(
         )));
     }
 
-    // Keep the selected comment card visible inside the sidebar viewport
-    let scroll_y = selected_start_line.saturating_sub(2) as u16;
+    // Keep the selected comment card visible inside the sidebar viewport (never scroll past Cell Note when index 0)
+    let scroll_y = if selected_idx == 0 {
+        0
+    } else {
+        selected_start_line.saturating_sub(2) as u16
+    };
     Paragraph::new(lines)
         .scroll((scroll_y, 0))
         .render(inner, buf);

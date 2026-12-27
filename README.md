@@ -8,6 +8,7 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 - **`crates/dash-ui`** — Shared terminal UI library: Catppuccin Mocha/Latte theming with live `~/.cache/theme-mode` switching, 2-row context-sensitive footer, reusable single/multi-line `ViInput` editor, shared transparent Login modal (`dash-ui::login`), floating modals (Help, Exit/Restart, Discard, Link Picker), and terminal integrations (OSC 8 hyperlinks, OSC 52 clipboard, OSC 1337 user vars, Kitty graphics inline images, `$EDITOR` round-trip, and signal/panic cleanup).
 - **`crates/gmail-dash`** — Full-width, two-screen terminal Gmail client featuring incremental Gmail History API sync, local caching, three cycleable inbox layouts, structured HTML/Markdown/table rendering, Calendar RSVP & Google Docs comment cards, docked Markdown composer with contact autocomplete, and multi-account XDG isolation.
 - **`crates/drive-dash`** — Yazi-inspired 2-column (`Current | Preview`, optional 3-column parent toggle via `z`) terminal Google Drive file manager sharing Google OAuth login with `gmail-dash`, featuring persistent root tabs (`My Drive`, `Shared`, `Drives`, `Starred`, `Recent`, `Trash`), rich Markdown/CSV/code/Kitty inline image & PDF previews, background upload/download task queue, `$EDITOR` edit-and-sync-back with conflict checks, and a full Sharing & Permissions modal.
+- **`crates/gdocs-dash`** — Vim-first terminal client for **Google Docs** and **Google Sheets** built on 100% official public Workspace REST APIs (Drive v3, Docs v1, Sheets v4), featuring an action-first triage Dashboard (`Needs Attention` / `Recent` / `Snoozed`), multi-tab Docs reader with merged box-drawing tables, Smart Chip pills, read-only inline suggestion diffs, Kitty inline images + zoom modal, synchronized Drive v3 comments sidebar, in-TUI WYSIWYG Vim editor with surgical UTF-16 `docs.batchUpdate` diffing & revision-conflict rebasing, Sheets viewer/editor with dark-mode cell fills, floating multi-line cell editor, A1-shifting formula paste, and a Sharing & Permissions modal.
 - **`crates/keep-dash`** — Single-column card-stream terminal Google Keep notes & checklists dashboard with in-place Vi editing, `$EDITOR` Markdown diff reconciliation, color-coded cards, shared Login TUI (`dash-ui::login`), and a JSON-over-stdio CLI adapter backend.
 
 ## Screenshots
@@ -24,6 +25,15 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 ### `drive-dash` — Kitty Inline Image Preview & Persistent Root Tabs
 ![drive-dash kitty image preview](docs/screenshots/drive-preview.png)
 
+### `gdocs-dash` — Unified Google Docs & Sheets Dashboard (Triage Grouping & Comments Preview)
+![gdocs-dash dashboard](docs/screenshots/gdocs-dashboard.png)
+
+### `gdocs-dash` — Google Docs Reader (Multi-Tab, Smart Chips, Suggestions, Kitty Inline Image & Comments)
+![gdocs-dash doc reader](docs/screenshots/gdocs-doc.png)
+
+### `gdocs-dash` — Google Sheets Viewer & Editor (Dark-Mode Fills, Formulas, Cell Notes & Comments)
+![gdocs-dash sheet viewer](docs/screenshots/gdocs-sheet.png)
+
 ### `keep-dash` — Google Keep Card Stream (Pill Tabs, Color Cards & CJK Alignment)
 ![keep-dash card stream](docs/screenshots/keep-stream.png)
 
@@ -31,12 +41,13 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 
 ## Google Cloud Console OAuth 2.0 Setup
 
-`gmail-dash` and `drive-dash` authenticate directly with Google APIs using your own OAuth 2.0 Desktop App credentials and **share a single Google login** via `dash-auth` (`~/.config/dash-suite/google/`, no third-party relay server):
+`gmail-dash`, `drive-dash`, and `gdocs-dash` authenticate directly with Google APIs using your own OAuth 2.0 Desktop App credentials and **share a single Google login** via `dash-auth` (`~/.config/dash-suite/google/`, no third-party relay server):
 
 1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a project.
 2. Enable the APIs you want under *APIs & Services → Library*:
    - **Gmail API** (for `gmail-dash`)
-   - **Google Drive API** (for `drive-dash`, and for Docs comment reply/resolve in `gmail-dash`)
+   - **Google Drive API** (for `drive-dash`, `gdocs-dash`, and Docs comment reply/resolve in `gmail-dash`)
+   - **Google Docs API** and **Google Sheets API** (for `gdocs-dash`)
    - Optional APIs: **Google Calendar API** and **People API**.
 3. Configure the **OAuth consent screen** (*External* or *Internal*) and add your Google account under *Test users* if the app is in Testing mode.
 4. Go to *APIs & Services → Credentials → Create Credentials → OAuth client ID*, choose **Desktop app**, and copy your **Client ID** / **Client Secret** (or download the JSON file).
@@ -354,8 +365,11 @@ else:
 cargo build --release --workspace
 install -Dm755 target/release/gmail-dash ~/.local/bin/gmail-dash
 install -Dm755 target/release/drive-dash ~/.local/bin/drive-dash
+install -Dm755 target/release/gdocs-dash ~/.local/bin/gdocs-dash
 install -Dm755 target/release/keep-dash ~/.local/bin/keep-dash
 ```
+
+See [`crates/gdocs-dash/README.md`](crates/gdocs-dash/README.md) and [`examples/gdocs-dash-config.toml`](examples/gdocs-dash-config.toml) for `gdocs-dash` CLI flags, Google Cloud OAuth setup, and full keybinding reference.
 
 ### Optional Restart Wrapper (Exit Code `75`)
 

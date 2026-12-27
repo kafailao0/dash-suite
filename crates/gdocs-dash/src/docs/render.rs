@@ -533,16 +533,12 @@ fn render_image_placeholder(
     let spacer = format!("│{}│", " ".repeat(inner_w));
     let bot = format!("╰{}╯", "─".repeat(inner_w));
 
-    let slot_lines = 7usize;
-    let rows_text = vec![
-        top,
-        mid,
-        spacer.clone(),
-        spacer.clone(),
-        spacer.clone(),
-        spacer,
-        bot,
-    ];
+    let slot_lines = 11usize;
+    let mut rows_text = vec![top, mid];
+    for _ in 0..(slot_lines - 3) {
+        rows_text.push(spacer.clone());
+    }
+    rows_text.push(bot);
     for r in rows_text {
         out.push(RenderedLine {
             line: Line::from(Span::styled(
@@ -660,17 +656,31 @@ fn wrap_plain(text: &str, width: usize) -> Vec<String> {
         }
         let mut cur = String::new();
         let mut cur_w = 0usize;
-        for ch in raw_line.chars() {
-            let cw = ch.width().unwrap_or(0);
-            if cur_w + cw > w && !cur.is_empty() {
-                lines.push(std::mem::take(&mut cur));
+        for word in raw_line.split_inclusive(' ') {
+            let trimmed = word.trim_end_matches(' ');
+            let word_w = word.width();
+            if cur_w > 0 && cur_w + trimmed.width() > w {
+                lines.push(cur.trim_end().to_string());
+                cur.clear();
                 cur_w = 0;
             }
-            cur.push(ch);
-            cur_w += cw;
+            if word_w <= w {
+                cur.push_str(word);
+                cur_w += word_w;
+            } else {
+                for ch in word.chars() {
+                    let cw = ch.width().unwrap_or(0);
+                    if cur_w + cw > w && !cur.is_empty() {
+                        lines.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                    }
+                    cur.push(ch);
+                    cur_w += cw;
+                }
+            }
         }
-        if !cur.is_empty() {
-            lines.push(cur);
+        if !cur.trim_end().is_empty() {
+            lines.push(cur.trim_end().to_string());
         }
     }
     if lines.is_empty() {
