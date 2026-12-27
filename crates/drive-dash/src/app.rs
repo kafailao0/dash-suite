@@ -28,8 +28,9 @@ use dash_ui::modals::{
 use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, compute_image_cell_size,
     copy_to_clipboard, delete_kitty_images, emit_kitty_placements, emit_osc8_overlay_with_cursor,
-    encode_kitty_transmit_png, is_kitty, query_terminal_cell_size, restore_terminal,
-    run_external_editor, set_pin_icon, set_window_title, HyperlinkRegistry, KittyPlacement,
+    encode_kitty_transmit_png, enter_terminal, is_kitty, is_kmux_managed, query_terminal_cell_size,
+    restore_terminal, run_external_editor, set_pin_icon, set_window_title, HyperlinkRegistry,
+    KittyPlacement,
 };
 use dash_ui::theme::{self, ThemeMode, ThemeWatcher};
 use image::ImageFormat;
@@ -44,8 +45,8 @@ use crate::config::{AppPaths, Config};
 use crate::drive_api::{guess_mime_from_path, DriveApi};
 use crate::model::{
     format_size, parse_file_id_or_url, sort_items, CreateKind, DriveAbout, DriveItem,
-    DrivePermission, DriveRoot, SortOrder, TaskEntry, TaskKind, TaskStatus, MIME_FOLDER,
-    ROOT_MY_DRIVE_ID, ROOT_TRASH_ID, SEARCH_RESULTS_ID,
+    DrivePermission, DriveRoot, SortOrder, TaskEntry, TaskKind, TaskStatus, MIME_DOC, MIME_FOLDER,
+    MIME_SHEET, ROOT_MY_DRIVE_ID, ROOT_TRASH_ID, SEARCH_RESULTS_ID,
 };
 use crate::state::{BreadcrumbSegment, RootTabSavedState, UiState};
 use crate::ui::columns::{format_csv_preview, render_columns, ColumnsView, PreviewContent};
@@ -985,6 +986,7 @@ impl App {
         }
         let has_item = item.is_some();
         let in_trash = self.active_root == DriveRoot::Trash && self.search.is_none();
+        let is_gdocs_target = item.is_some_and(is_gdocs_supported_item);
         let can_edit = item.is_some_and(|i| !i.is_folder() && !i.is_google_workspace());
         let has_clip = self.clipboard.is_some();
 
@@ -999,6 +1001,7 @@ impl App {
 
         vec![
             KeyHint::new("h/l", "Nav", true),
+            KeyHint::new("o/O", "gdocs/Tab", is_gdocs_target),
             KeyHint::new("s", "Download", has_item),
             KeyHint::enabled("U", "Upload"),
             KeyHint::new("a", "Create", self.search.is_none()),
@@ -1006,6 +1009,7 @@ impl App {
             KeyHint::new("p", "Paste", has_clip && self.search.is_none()),
             KeyHint::new("e", "Edit", can_edit),
             KeyHint::new("P", "Share", has_item),
+            KeyHint::new("B", "Browser", has_item),
             KeyHint::enabled("/", "Search"),
             KeyHint::enabled("w", "Tasks"),
         ]
@@ -1313,7 +1317,7 @@ impl App {
             }
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
                 if let Some(item) = items.get(cur).cloned() {
-                    self.activate_item(item);
+                    self.activate_item(item, terminal)?;
                 }
             }
             // Selection & visual mode
@@ -1390,6 +1394,15 @@ impl App {
                 );
             }
             KeyCode::Char('o') => {
+                if let Some(item) = items.get(cur).cloned() {
+                    if is_gdocs_supported_item(&item) {
+                        self.open_in_gdocs_dash_inplace(&item, terminal)?;
+                    } else {
+                        self.activate_item(item, terminal)?;
+                    }
+                }
+            }
+            KeyCode::Char('S') | KeyCode::Char(',') => {
                 self.sort_modal.open_with(self.sort);
             }
             KeyCode::Char('R') => {
@@ -1518,6 +1531,15 @@ impl App {
             }
             KeyCode::Char('O') => {
                 if let Some(item) = items.get(cur).cloned() {
+                    if is_gdocs_supported_item(&item) {
+                        self.open_in_gdocs_dash_new_tab(&item, terminal)?;
+                    } else {
+                        self.open_in_browser(&item);
+                    }
+                }
+            }
+            KeyCode::Char('B') => {
+                if let Some(item) = items.get(cur).cloned() {
                     self.open_in_browser(&item);
                 }
             }
@@ -1599,7 +1621,11 @@ impl App {
         }
     }
 
-    fn activate_item(&mut self, item: DriveItem) {
+    fn activate_item(
+        &mut self,
+        item: DriveItem,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    ) -> Result<()> {
         if item.is_folder() {
             let target_id = item.effective_id().to_string();
             let target_name = item.name.clone();
@@ -1630,16 +1656,132 @@ impl App {
             self.preview_target_id = None;
             self.preview_scroll = 0;
             self.fetch_current_folder(false);
-            return;
+            return Ok(());
+        }
+
+        if is_gdocs_supported_item(&item) {
+            self.open_in_gdocs_dash_inplace(&item, terminal)?;
+            return Ok(());
         }
 
         if item.is_google_workspace() {
             self.open_in_browser(&item);
-            return;
+            return Ok(());
         }
 
         // Non-Workspace file: open full-screen viewer modal
         self.open_viewer_for(&item);
+        Ok(())
+    }
+
+    fn open_in_gdocs_dash_inplace(
+        &mut self,
+        item: &DriveItem,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    ) -> Result<()> {
+        let Some(args) =
+            gdocs_dash_args_for_item(item, self.paths.account.as_deref(), self.offline)
+        else {
+            self.open_in_browser(item);
+            return Ok(());
+        };
+        let bin = resolve_gdocs_dash_binary();
+
+        // Suspend drive-dash TUI cleanly before handing terminal over to gdocs-dash
+        {
+            let mut stdout = io::stdout();
+            let _ = delete_kitty_images(&mut stdout);
+            let _ = execute!(stdout, DisableMouseCapture);
+            let _ = restore_terminal();
+            self.kitty_transmitted.clear();
+            self.kitty_has_placement = false;
+        }
+
+        let status_res = std::process::Command::new(&bin).args(&args).status();
+
+        // Restore drive-dash TUI cleanly after gdocs-dash exits
+        enter_terminal()?;
+        {
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, EnableMouseCapture);
+            let _ = set_window_title(&mut stdout, "drive-dash");
+            let _ = set_pin_icon(&mut stdout, PIN_ICON_DRIVE);
+        }
+        terminal.clear()?;
+
+        match status_res {
+            Ok(status) if status.success() => {
+                self.preview_target_id = None;
+                self.fetch_current_folder(true);
+                self.footer.toast = Some(Toast::info(format!(
+                    "Returned from gdocs-dash ({})",
+                    item.name
+                )));
+            }
+            Ok(status) => {
+                self.footer.toast = Some(Toast::warning(format!(
+                    "gdocs-dash exited with status {}",
+                    status
+                )));
+            }
+            Err(err) => {
+                self.footer.toast = Some(Toast::error(format!(
+                    "Failed to launch {} ({err}) — opening in browser",
+                    bin.display()
+                )));
+                self.open_in_browser(item);
+            }
+        }
+        Ok(())
+    }
+
+    fn open_in_gdocs_dash_new_tab(
+        &mut self,
+        item: &DriveItem,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    ) -> Result<()> {
+        let Some(args) =
+            gdocs_dash_args_for_item(item, self.paths.account.as_deref(), self.offline)
+        else {
+            self.open_in_browser(item);
+            return Ok(());
+        };
+
+        if !is_kmux_managed() {
+            return self.open_in_gdocs_dash_inplace(item, terminal);
+        }
+
+        let gdocs_bin = resolve_gdocs_dash_binary();
+        let kmux_bin = resolve_kmux_binary();
+        let tab_title: String = item.name.chars().take(28).collect();
+        let mut cmd = std::process::Command::new(&kmux_bin);
+        cmd.args([
+            "new-tab",
+            "--location",
+            "after",
+            "--title",
+            &tab_title,
+            "--",
+        ])
+        .arg(&gdocs_bin)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+        match cmd.status() {
+            Ok(st) if st.success() => {
+                self.footer.toast = Some(Toast::success(format!(
+                    "Opened \"{}\" in new kmux tab (gdocs-dash)",
+                    item.name
+                )));
+                Ok(())
+            }
+            _ => {
+                // Graceful fallback to in-place handoff if kmux bridge is unreachable
+                self.open_in_gdocs_dash_inplace(item, terminal)
+            }
+        }
     }
 
     fn can_create_in_current_folder(&self) -> bool {
@@ -3451,6 +3593,59 @@ fn upload_paths_recursive<'a>(
     })
 }
 
+fn is_gdocs_supported_item(item: &DriveItem) -> bool {
+    matches!(item.effective_mime(), MIME_DOC | MIME_SHEET)
+}
+
+fn gdocs_dash_args_for_item(
+    item: &DriveItem,
+    account: Option<&str>,
+    offline: bool,
+) -> Option<Vec<String>> {
+    let flag = match item.effective_mime() {
+        MIME_DOC => "--doc",
+        MIME_SHEET => "--sheet",
+        _ => return None,
+    };
+    let mut args = vec![flag.to_string(), item.effective_id().to_string()];
+    if let Some(acct) = account.filter(|s| !s.trim().is_empty()) {
+        args.push("--account".to_string());
+        args.push(acct.to_string());
+    }
+    if offline {
+        args.push("--offline".to_string());
+    }
+    Some(args)
+}
+
+fn resolve_gdocs_dash_binary() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("gdocs-dash");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let local_bin = home.join(".local").join("bin").join("gdocs-dash");
+        if local_bin.is_file() {
+            return local_bin;
+        }
+    }
+    PathBuf::from("gdocs-dash")
+}
+
+fn resolve_kmux_binary() -> PathBuf {
+    if let Some(home) = dirs::home_dir() {
+        let local_bin = home.join(".local").join("bin").join("kmux");
+        if local_bin.is_file() {
+            return local_bin;
+        }
+    }
+    PathBuf::from("kmux")
+}
+
 fn build_help_sections() -> Vec<HelpSection> {
     vec![
         HelpSection::new(
@@ -3459,9 +3654,14 @@ fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("j / k, ↓ / ↑", "Move cursor down / up"),
                 HelpEntry::new("h / l, ← / →", "Parent folder / Enter folder or open file"),
                 HelpEntry::new(
-                    "Enter",
-                    "Enter folder, open Workspace doc in browser, or view file",
+                    "Enter / o",
+                    "Enter folder, open Doc/Sheet in gdocs-dash in-place, or view file",
                 ),
+                HelpEntry::new(
+                    "O",
+                    "Open Doc/Sheet in new kmux tab (fallback: in-place), or open other files in browser",
+                ),
+                HelpEntry::new("B", "Open highlighted item in browser"),
                 HelpEntry::new("gg / G", "Jump to top / bottom of current list"),
                 HelpEntry::new("Ctrl-d / Ctrl-u", "Half-page down / up"),
                 HelpEntry::new("J / K, PgDn/PgUp", "Scroll right-hand preview pane"),
@@ -3514,12 +3714,11 @@ fn build_help_sections() -> Vec<HelpSection> {
                     "Toggle select / Visual range / Select all",
                 ),
                 HelpEntry::new("f / /", "Live local filter / Global Google Drive search"),
-                HelpEntry::new("o", "Open sort menu (Name, Modified, Size, Type, Reverse)"),
+                HelpEntry::new("S / ,", "Open sort menu (Name, Modified, Size, Type, Reverse)"),
                 HelpEntry::new(
                     "i / P",
                     "File Inspector modal / Sharing & Permissions modal",
                 ),
-                HelpEntry::new("O", "Open highlighted item in browser"),
                 HelpEntry::new(
                     "cc / cn / ci",
                     "Copy Drive link / filename / file ID (OSC 52)",
@@ -3546,6 +3745,45 @@ mod tests {
         assert_eq!(exit_code_for(AppExit::Quit), 0);
         assert_eq!(exit_code_for(AppExit::Restart), EXIT_CODE_RESTART);
         assert_eq!(EXIT_CODE_RESTART, 75);
+    }
+
+    #[test]
+    fn gdocs_dash_args_handle_docs_sheets_shortcuts_and_account() {
+        let doc = DriveItem {
+            id: "doc-1".into(),
+            name: "Spec".into(),
+            mime_type: MIME_DOC.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            gdocs_dash_args_for_item(&doc, Some("work"), true),
+            Some(vec![
+                "--doc".into(),
+                "doc-1".into(),
+                "--account".into(),
+                "work".into(),
+                "--offline".into(),
+            ])
+        );
+
+        let sheet = DriveItem {
+            id: "sheet-9".into(),
+            name: "Budget".into(),
+            mime_type: MIME_SHEET.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            gdocs_dash_args_for_item(&sheet, None, false),
+            Some(vec!["--sheet".into(), "sheet-9".into()])
+        );
+
+        let folder = DriveItem {
+            id: "fld-1".into(),
+            name: "Docs".into(),
+            mime_type: MIME_FOLDER.into(),
+            ..Default::default()
+        };
+        assert_eq!(gdocs_dash_args_for_item(&folder, None, false), None);
     }
 
     #[test]
