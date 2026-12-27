@@ -156,7 +156,7 @@ pub struct Config {
     pub show_inline_suggestions: bool,
 
     /// Whether to enable cell text wrapping in Sheets by default.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub sheet_wrap_cells: bool,
 }
 
@@ -199,7 +199,7 @@ impl Default for Config {
             sheet_autosave_ms: default_sheet_autosave_ms(),
             comment_hydration_limit: default_comment_hydration_limit(),
             show_inline_suggestions: true,
-            sheet_wrap_cells: false,
+            sheet_wrap_cells: true,
         }
     }
 }

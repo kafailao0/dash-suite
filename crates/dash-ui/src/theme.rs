@@ -120,6 +120,24 @@ pub const TINT_HIGHLIGHT_BG: Color = Color::Rgb(64, 58, 42);
 /// Search match / highlight tint (Latte).
 pub const LATTE_TINT_HIGHLIGHT_BG: Color = Color::Rgb(248, 236, 198);
 
+// Calibrated Google Sheets grid palette (Mocha dark mode)
+pub const SHEET_ACTIVE_CELL_BG: Color = Color::Rgb(0x28, 0x3b, 0x5c);
+pub const SHEET_ACTIVE_EDIT_CELL_BG: Color = Color::Rgb(0x23, 0x43, 0x36);
+pub const SHEET_VISUAL_CELL_BG: Color = Color::Rgb(0x32, 0x38, 0x56);
+pub const SHEET_FROZEN_BG: Color = Color::Rgb(0x24, 0x27, 0x3a);
+pub const SHEET_HEADER_ACTIVE_BG: Color = Color::Rgb(0x36, 0x3a, 0x4f);
+pub const SHEET_ALT_ROW_BG: Color = Color::Rgb(0x22, 0x22, 0x33);
+pub const SHEET_GRID_LINE: Color = Color::Rgb(0x3e, 0x41, 0x55);
+
+// Calibrated Google Sheets grid palette (Latte light mode equivalents)
+pub const LATTE_SHEET_ACTIVE_CELL_BG: Color = Color::Rgb(0xc6, 0xd8, 0xf5);
+pub const LATTE_SHEET_ACTIVE_EDIT_CELL_BG: Color = Color::Rgb(0xc5, 0xe8, 0xc8);
+pub const LATTE_SHEET_VISUAL_CELL_BG: Color = Color::Rgb(0xd5, 0xd9, 0xef);
+pub const LATTE_SHEET_FROZEN_BG: Color = Color::Rgb(0xe0, 0xe3, 0xeb);
+pub const LATTE_SHEET_HEADER_ACTIVE_BG: Color = Color::Rgb(0xce, 0xd4, 0xe4);
+pub const LATTE_SHEET_ALT_ROW_BG: Color = Color::Rgb(0xe8, 0xea, 0xf0);
+pub const LATTE_SHEET_GRID_LINE: Color = Color::Rgb(0xbc, 0xc0, 0xcc);
+
 // ---------------------------------------------------------------------------
 // Semantic style helpers (preserving native terminal transparency via Color::Reset)
 // ---------------------------------------------------------------------------
@@ -415,6 +433,14 @@ pub const fn mocha_to_latte(color: Color) -> Color {
         TINT_QUOTE_BG => LATTE_TINT_QUOTE_BG,
         TINT_UNREAD_BG => LATTE_TINT_UNREAD_BG,
         TINT_HIGHLIGHT_BG => LATTE_TINT_HIGHLIGHT_BG,
+        // Calibrated Sheet grid palette
+        SHEET_ACTIVE_CELL_BG => LATTE_SHEET_ACTIVE_CELL_BG,
+        SHEET_ACTIVE_EDIT_CELL_BG => LATTE_SHEET_ACTIVE_EDIT_CELL_BG,
+        SHEET_VISUAL_CELL_BG => LATTE_SHEET_VISUAL_CELL_BG,
+        SHEET_FROZEN_BG => LATTE_SHEET_FROZEN_BG,
+        SHEET_HEADER_ACTIVE_BG => LATTE_SHEET_HEADER_ACTIVE_BG,
+        SHEET_ALT_ROW_BG => LATTE_SHEET_ALT_ROW_BG,
+        SHEET_GRID_LINE => LATTE_SHEET_GRID_LINE,
         // Preserve unknown RGBs and non-RGB colors
         other => other,
     }

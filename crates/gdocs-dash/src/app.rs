@@ -62,8 +62,12 @@ use crate::model::{
     DriveComment, DriveFile, DrivePermission, DriveUser, FileKind, TriageGroup, TypeFilter,
     MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET,
 };
+use crate::sheets::a1::{
+    encode_tsv_rfc4180, format_cell_a1, parse_goto_target, parse_tsv_rfc4180, GotoTarget,
+};
+use crate::sheets::batch::SheetPendingBatch;
 use crate::sheets::editor::{CellCommitMove, CellEditorAction};
-use crate::sheets::grid::{WorkbookState, SHEET_CHUNK_ROWS};
+use crate::sheets::grid::{WorkbookState, SHEET_CHUNK_ROWS, SHEET_MAX_COLS};
 use crate::state::{AppState, RestartViewState, SheetCursorMemory};
 use crate::ui::comments::{
     CommentComposerModal, CommentFilterModal, CommentFilterModalAction, CommentModalAction,
@@ -85,10 +89,12 @@ use crate::ui::images::{
 };
 use crate::ui::login::{AuthSessionStatus, LoginModal, LoginModalAction, LoginStep};
 use crate::ui::modals::{
-    ApiErrorModal, ApiErrorModalAction, ConflictAction, ConflictModal, CreateFieldFocus,
-    CreateFileModal, CreateModalAction, HyperlinkModal, HyperlinkModalAction, InsertTableModal,
-    InsertTableModalAction, PromptPurpose, SnoozeModal, SnoozeModalAction, TableMenuAction,
-    TableMenuModal, TextPromptAction, TextPromptModal,
+    ApiErrorModal, ApiErrorModalAction, CellNoteModal, CellNoteModalAction, ConflictAction,
+    ConflictModal, CreateFieldFocus, CreateFileModal, CreateModalAction, DropdownPickerAction,
+    DropdownPickerModal, HyperlinkModal, HyperlinkModalAction, InsertTableModal,
+    InsertTableModalAction, PromptPurpose, SheetFormatAction, SheetFormatMenuModal, SheetTabEntry,
+    SheetTableMenuAction, SheetTableMenuModal, SheetTabsModal, SheetTabsModalAction, SnoozeModal,
+    SnoozeModalAction, TableMenuAction, TableMenuModal, TextPromptAction, TextPromptModal,
 };
 use crate::ui::sharing::{ShareFocus, SharingAction, SharingModal};
 use crate::ui::sheet_page::{render_sheet_page, SheetPageState, SheetPaneMode};
@@ -151,6 +157,14 @@ struct PendingExternalEditor {
     file_id: String,
     active_tab: usize,
     cursor_block_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PendingExternalSheetEditor {
+    file_id: String,
+    sheet_idx: usize,
+    cursor_row: usize,
+    cursor_col: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -234,6 +248,11 @@ enum BgEvent {
         file_id: String,
         reload_needed: bool,
     },
+    SheetBatchFailed {
+        file_id: String,
+        batch: Box<SheetPendingBatch>,
+        error: String,
+    },
     ImageLoaded {
         object_id: String,
         png_bytes: Vec<u8>,
@@ -268,6 +287,7 @@ enum DiscardTarget {
     CommentModal,
     TextPrompt,
     HyperlinkModal,
+    CellNoteModal,
 }
 
 pub struct App {
@@ -297,9 +317,11 @@ pub struct App {
     hydrated_comment_ids: HashSet<String>,
     pending_g_chord: bool,
 
-    // In-page search bar (shared by DocPage & SheetPage)
+    // In-page search bar (shared by DocPage & SheetPage) + Sheet Go-To (`:`) bar
     page_search_active: bool,
     page_search_input: ViInput,
+    sheet_goto_active: bool,
+    sheet_goto_input: ViInput,
 
     // Modals & chrome
     create_modal: CreateFileModal,
@@ -310,9 +332,16 @@ pub struct App {
     confirm_modal: ConfirmActionModal,
     text_prompt: TextPromptModal,
     hyperlink_modal: HyperlinkModal,
+    hyperlink_target_is_sheet: bool,
     table_menu_modal: TableMenuModal,
     insert_table_modal: InsertTableModal,
+    sheet_tabs_modal: SheetTabsModal,
+    dropdown_picker_modal: DropdownPickerModal,
+    sheet_format_modal: SheetFormatMenuModal,
+    sheet_table_modal: SheetTableMenuModal,
+    cell_note_modal: CellNoteModal,
     pending_external_editor: Option<PendingExternalEditor>,
+    pending_external_sheet_editor: Option<PendingExternalSheetEditor>,
     pending_external_after_load: Option<String>,
     conflict_modal: ConflictModal,
     api_error_modal: ApiErrorModal,
@@ -436,6 +465,9 @@ impl App {
             page_search_active: false,
             page_search_input: ViInput::new(false, ViMode::Insert)
                 .with_placeholder("Search in document / sheet..."),
+            sheet_goto_active: false,
+            sheet_goto_input: ViInput::new(false, ViMode::Insert)
+                .with_placeholder("Go to cell / range / tab (e.g. C34, A1:D10, 'Tab'!B2, 42)..."),
             create_modal: CreateFileModal::default(),
             snooze_modal: SnoozeModal::default(),
             comment_modal: CommentComposerModal::default(),
@@ -444,9 +476,16 @@ impl App {
             confirm_modal: ConfirmActionModal::default(),
             text_prompt: TextPromptModal::default(),
             hyperlink_modal: HyperlinkModal::default(),
+            hyperlink_target_is_sheet: false,
             table_menu_modal: TableMenuModal::default(),
             insert_table_modal: InsertTableModal::default(),
+            sheet_tabs_modal: SheetTabsModal::default(),
+            dropdown_picker_modal: DropdownPickerModal::default(),
+            sheet_format_modal: SheetFormatMenuModal::default(),
+            sheet_table_modal: SheetTableMenuModal::default(),
+            cell_note_modal: CellNoteModal::default(),
             pending_external_editor: None,
+            pending_external_sheet_editor: None,
             pending_external_after_load: None,
             conflict_modal: ConflictModal::default(),
             api_error_modal: ApiErrorModal::default(),
@@ -546,6 +585,10 @@ impl App {
             if let Some(ext_req) = self.pending_external_editor.take() {
                 self.run_external_editor_roundtrip(terminal, ext_req).await;
             }
+            if let Some(sheet_ext) = self.pending_external_sheet_editor.take() {
+                self.run_external_sheet_editor_roundtrip(terminal, sheet_ext)
+                    .await;
+            }
 
             self.draw(terminal)?;
 
@@ -577,6 +620,10 @@ impl App {
     }
 
     fn persist_on_exit(&mut self, exit: AppExit) {
+        if matches!(&self.active_view, ActiveView::Sheet(s) if !s.pending_batch.is_empty() && s.failed_batch.is_none())
+        {
+            self.spawn_flush_active_sheet();
+        }
         self.save_active_page_cursor();
         self.state.restart_restore = match (exit, &self.active_view) {
             (AppExit::Restart, ActiveView::Doc(doc)) => Some(RestartViewState {
@@ -766,9 +813,11 @@ impl App {
 
             let sheet_due = matches!(
                 &self.active_view,
-                ActiveView::Sheet(s) if !s.pending_batch.is_empty()
+                ActiveView::Sheet(s) if s.failed_batch.is_none()
+                    && !s.pending_batch.is_empty()
                     && !s.saving
                     && !s.cell_editor.open
+                    && !self.sheet_goto_active
                     && s.last_edit_at.is_some_and(|t| {
                         t.elapsed() >= Duration::from_millis(self.config.sheet_autosave_ms)
                     })
@@ -1366,7 +1415,7 @@ impl App {
         if start_row_1based > end_row_1based {
             return;
         }
-        let max_cols = grid.total_cols.clamp(1, 52);
+        let max_cols = grid.total_cols.clamp(1, SHEET_MAX_COLS);
         let spreadsheet_id = sheet.workbook.spreadsheet_id.clone();
         let sheet_id = grid.sheet_id;
         let sheet_title = grid.title.clone();
@@ -1401,10 +1450,15 @@ impl App {
     }
 
     fn return_to_dashboard(&mut self) {
+        if matches!(&self.active_view, ActiveView::Sheet(s) if !s.pending_batch.is_empty() && s.failed_batch.is_none())
+        {
+            self.spawn_flush_active_sheet();
+        }
         self.save_active_page_cursor();
         let _ = self.state.save(&self.paths.state_file);
         self.single_file_mode = false;
         self.page_search_active = false;
+        self.sheet_goto_active = false;
         self.help_modal = HelpModal::new(dashboard_help_sections());
         self.active_view = ActiveView::Dashboard;
         let mut stdout = io::stdout();
@@ -1481,6 +1535,11 @@ impl App {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if doc.file.id == file_id {
                         doc.file.starred = revert_starred;
+                    }
+                }
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    if sheet.file.id == file_id {
+                        sheet.file.starred = revert_starred;
                     }
                 }
                 if let Some(mut existing) = self.cache.get_file(&file_id).cloned() {
@@ -1667,9 +1726,13 @@ impl App {
                 reload_needed,
             } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
+                let mut flush_more = false;
                 let reload_file = if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     if sheet.file.id == file_id {
                         sheet.saving = false;
+                        if !sheet.pending_batch.is_empty() {
+                            flush_more = true;
+                        }
                         if reload_needed {
                             Some((
                                 sheet.file.clone(),
@@ -1684,10 +1747,35 @@ impl App {
                 } else {
                     None
                 };
-                self.toast_success("Saved to Google Sheets");
+                if flush_more {
+                    self.spawn_flush_active_sheet();
+                } else {
+                    self.toast_success("Saved to Google Sheets");
+                }
                 if let Some((f, gid)) = reload_file {
                     self.spawn_fetch_sheet(f, gid);
                 }
+            }
+            BgEvent::SheetBatchFailed {
+                file_id,
+                batch,
+                error,
+            } => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    if sheet.file.id == file_id {
+                        sheet.saving = false;
+                        if let Some((mut prev, _)) = sheet.failed_batch.take() {
+                            prev.merge_from(*batch);
+                            sheet.failed_batch = Some((prev, error.clone()));
+                        } else {
+                            sheet.failed_batch = Some((*batch, error.clone()));
+                        }
+                    }
+                }
+                self.toast_error(format!(
+                    "Sheet save failed (Ctrl+S retry · Ctrl+Q discard): {error}"
+                ));
             }
             BgEvent::ImageLoaded {
                 object_id,
@@ -1809,6 +1897,10 @@ impl App {
             self.apply_login_action(action);
         } else if self.sharing_modal.open && self.sharing_modal.focus == ShareFocus::AddInput {
             self.sharing_modal.email_input.insert_str(pasted.trim());
+        } else if self.cell_note_modal.open {
+            self.cell_note_modal.input.insert_str(pasted);
+        } else if self.sheet_goto_active {
+            self.sheet_goto_input.insert_str(pasted.trim());
         } else if self.comment_modal.open {
             self.comment_modal.input.insert_str(pasted);
         } else if self.text_prompt.open {
@@ -1818,6 +1910,14 @@ impl App {
             self.rebuild_dashboard_rows();
         } else if self.page_search_active {
             self.page_search_input.insert_str(pasted.trim());
+            let q = self.page_search_input.text().trim().to_string();
+            if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                if sheet.pane_mode == SheetPaneMode::CommentsSplit {
+                    sheet.comments_sidebar.search_query = if q.is_empty() { None } else { Some(q) };
+                } else {
+                    sheet.run_search(&q);
+                }
+            }
         } else if self.create_modal.open {
             match self.create_modal.focus {
                 CreateFieldFocus::Title => self.create_modal.title_input.insert_str(pasted.trim()),
@@ -1841,6 +1941,11 @@ impl App {
         } else if let ActiveView::Sheet(sheet) = &mut self.active_view {
             if sheet.cell_editor.open {
                 sheet.cell_editor.input.insert_str(pasted);
+            } else if sheet.editing && !self.offline {
+                let n = sheet.paste_tsv_at_cursor(pasted);
+                if n > 0 {
+                    self.toast_success(format!("Pasted {n} cell(s) from clipboard"));
+                }
             }
         }
     }
@@ -1890,6 +1995,11 @@ impl App {
             || self.hyperlink_modal.open
             || self.table_menu_modal.open
             || self.insert_table_modal.open
+            || self.sheet_tabs_modal.open
+            || self.dropdown_picker_modal.open
+            || self.sheet_format_modal.open
+            || self.sheet_table_modal.open
+            || self.cell_note_modal.open
             || self.conflict_modal.open
             || self.api_error_modal.open
             || self.discard_modal.open
@@ -1901,9 +2011,18 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Option<AppExit> {
+        // P0: Never hijack Ctrl+C as Quit when the Sheet cell editor, note modal, hyperlink modal,
+        // or Go-To prompt is open — route Ctrl+C there so it cleanly cancels the edit!
+        let ctrl_c_owned_by_editor = matches!(
+            &self.active_view,
+            ActiveView::Sheet(s) if s.cell_editor.open
+        ) || self.cell_note_modal.open
+            || self.hyperlink_modal.open
+            || self.sheet_goto_active;
         if key.code == KeyCode::Char('c')
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && !self.login_modal.open
+            && !ctrl_c_owned_by_editor
         {
             if self.exit_modal.open {
                 return Some(AppExit::Quit);
@@ -1929,7 +2048,11 @@ impl App {
                             DiscardTarget::SharingModal => self.sharing_modal.close(),
                             DiscardTarget::CommentModal => self.comment_modal.close(),
                             DiscardTarget::TextPrompt => self.text_prompt.close(),
-                            DiscardTarget::HyperlinkModal => self.hyperlink_modal.close(),
+                            DiscardTarget::HyperlinkModal => {
+                                self.hyperlink_target_is_sheet = false;
+                                self.hyperlink_modal.close();
+                            }
+                            DiscardTarget::CellNoteModal => self.cell_note_modal.close(),
                         }
                     }
                 }
@@ -1999,13 +2122,20 @@ impl App {
             let me = self.current_user().cloned();
             let cur_cfg = match &self.active_view {
                 ActiveView::Doc(d) => d.comment_cfg,
+                ActiveView::Sheet(s) => s.comment_cfg,
                 _ => Default::default(),
             };
             if let CommentFilterModalAction::Updated(new_cfg) =
                 self.comment_filter_modal.handle_key(key, cur_cfg)
             {
-                if let ActiveView::Doc(doc) = &mut self.active_view {
-                    doc.apply_comment_filter_config(new_cfg, me.as_ref());
+                match &mut self.active_view {
+                    ActiveView::Doc(doc) => {
+                        doc.apply_comment_filter_config(new_cfg, me.as_ref());
+                    }
+                    ActiveView::Sheet(sheet) => {
+                        sheet.apply_comment_filter_config(new_cfg, me.as_ref());
+                    }
+                    _ => {}
                 }
             }
             return None;
@@ -2047,11 +2177,16 @@ impl App {
                     url,
                 } => {
                     let removed = url.trim().is_empty();
-                    if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if self.hyperlink_target_is_sheet {
+                        if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                            sheet.apply_cell_hyperlink(start_p, start_c, &text, &url);
+                        }
+                    } else if let ActiveView::Doc(doc) = &mut self.active_view {
                         if let Some(ed) = &mut doc.editor {
                             ed.apply_hyperlink_result(start_p, start_c, end_p, end_c, &text, &url);
                         }
                     }
+                    self.hyperlink_target_is_sheet = false;
                     self.toast_success(if removed {
                         "Removed hyperlink"
                     } else {
@@ -2063,7 +2198,129 @@ impl App {
                     self.discard_modal
                         .open_with_message("Discard hyperlink changes?");
                 }
-                HyperlinkModalAction::Cancel | HyperlinkModalAction::None => {}
+                HyperlinkModalAction::Cancel => {
+                    self.hyperlink_target_is_sheet = false;
+                }
+                HyperlinkModalAction::None => {}
+            }
+            return None;
+        }
+
+        if self.sheet_tabs_modal.open {
+            let me = self.current_user().cloned();
+            match self.sheet_tabs_modal.handle_key(key) {
+                SheetTabsModalAction::Switch(idx) => {
+                    if matches!(&self.active_view, ActiveView::Sheet(s) if !s.pending_batch.is_empty() && s.failed_batch.is_none())
+                    {
+                        self.spawn_flush_active_sheet();
+                    }
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        sheet.switch_sheet(idx, me.as_ref());
+                    }
+                    self.maybe_load_active_sheet_chunk();
+                }
+                SheetTabsModalAction::AddTab => {
+                    if self.offline {
+                        self.toast_warning("Offline mode — cannot add tabs");
+                    } else {
+                        self.text_prompt.open_for(
+                            "Add New Worksheet Tab",
+                            "Sheet title...",
+                            "",
+                            PromptPurpose::SheetAddTab,
+                        );
+                    }
+                }
+                SheetTabsModalAction::RenameTab {
+                    sheet_id,
+                    current_title,
+                } => {
+                    if self.offline {
+                        self.toast_warning("Offline mode — cannot rename tabs");
+                    } else {
+                        self.text_prompt.open_for(
+                            "Rename Worksheet Tab",
+                            "New tab title...",
+                            &current_title,
+                            PromptPurpose::SheetRenameTab { sheet_id },
+                        );
+                    }
+                }
+                SheetTabsModalAction::RequestDeleteTab { sheet_id, title } => {
+                    if self.offline {
+                        self.toast_warning("Offline mode — cannot delete tabs");
+                    } else {
+                        let too_few = matches!(
+                            &self.active_view,
+                            ActiveView::Sheet(s) if s.workbook.sheets.len() <= 1
+                        );
+                        if too_few {
+                            self.toast_warning("Cannot delete the only worksheet tab");
+                        } else {
+                            self.confirm_modal.open_for(
+                                "Delete Worksheet Tab",
+                                format!(
+                                    "Permanently delete tab \"{title}\"? This cannot be undone."
+                                ),
+                                true,
+                                PendingConfirmAction::DeleteSheetTab { sheet_id, title },
+                            );
+                        }
+                    }
+                }
+                SheetTabsModalAction::Close | SheetTabsModalAction::None => {}
+            }
+            return None;
+        }
+
+        if self.dropdown_picker_modal.open {
+            if let DropdownPickerAction::Select { row, col, value } =
+                self.dropdown_picker_modal.handle_key(key)
+            {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    sheet.apply_cell_edits(vec![(row, col, value.clone())]);
+                }
+                self.toast_success(format!("Selected \"{value}\""));
+            }
+            return None;
+        }
+
+        if self.sheet_format_modal.open {
+            let act = self.sheet_format_modal.handle_key(key);
+            if !matches!(act, SheetFormatAction::None | SheetFormatAction::Close) {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    sheet.apply_selection_format(act);
+                }
+                self.toast_info("Updated cell formatting (auto-saving)");
+            }
+            return None;
+        }
+
+        if self.sheet_table_modal.open {
+            let act = self.sheet_table_modal.handle_key(key);
+            if !matches!(
+                act,
+                SheetTableMenuAction::None | SheetTableMenuAction::Close
+            ) {
+                self.apply_sheet_table_action(act);
+            }
+            return None;
+        }
+
+        if self.cell_note_modal.open {
+            match self.cell_note_modal.handle_key(key) {
+                CellNoteModalAction::Save { row, col, note } => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        sheet.apply_cell_note(row, col, note);
+                    }
+                    self.toast_info("Updated cell note (auto-saving)");
+                }
+                CellNoteModalAction::RequestDiscard => {
+                    self.discard_target = Some(DiscardTarget::CellNoteModal);
+                    self.discard_modal
+                        .open_with_message("Discard changes to cell note?");
+                }
+                CellNoteModalAction::Cancel | CellNoteModalAction::None => {}
             }
             return None;
         }
@@ -2224,6 +2481,7 @@ impl App {
         );
         if !self.search_active
             && !self.page_search_active
+            && !self.sheet_goto_active
             && !in_text_editor
             && key.code == KeyCode::Char('?')
         {
@@ -2247,6 +2505,10 @@ impl App {
     fn follow_link_or_cross_open(&mut self, url: &str) {
         if let Some(target) = parse_workspace_target(url) {
             if matches!(target.hint, TargetHint::Doc | TargetHint::Sheet) {
+                if matches!(&self.active_view, ActiveView::Sheet(s) if !s.pending_batch.is_empty() && s.failed_batch.is_none())
+                {
+                    self.spawn_flush_active_sheet();
+                }
                 self.toast_info(format!(
                     "Cross-opening Workspace file `{}`...",
                     target.file_id
@@ -2358,6 +2620,60 @@ impl App {
                 self.toast_warning("Discarded failed save batch");
                 return;
             }
+            PendingConfirmAction::DeleteSheetTab { sheet_id, title } => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    if sheet.workbook.sheets.len() <= 1 {
+                        self.toast_warning("Cannot delete the only worksheet tab");
+                        return;
+                    }
+                    sheet.pending_batch.queue_delete_sheet(sheet_id);
+                    sheet.last_edit_at = Some(Instant::now());
+                }
+                self.toast_info(format!("Deleting tab \"{title}\"..."));
+                self.spawn_flush_active_sheet();
+                return;
+            }
+            PendingConfirmAction::DiscardSheetEditSession => {
+                let reload_file = if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    sheet.pending_batch = SheetPendingBatch::default();
+                    sheet.failed_batch = None;
+                    sheet.editing = false;
+                    sheet.undo_stack.clear();
+                    sheet.redo_stack.clear();
+                    Some((
+                        sheet.file.clone(),
+                        sheet.workbook.active().map(|g| g.sheet_id),
+                    ))
+                } else {
+                    None
+                };
+                self.toast_warning("Discarded uncommitted sheet edits — returned to Viewing");
+                if let Some((f, gid)) = reload_file {
+                    if !self.offline {
+                        self.spawn_fetch_sheet(f, gid);
+                    }
+                }
+                return;
+            }
+            PendingConfirmAction::DiscardSheetFailedBatch => {
+                let reload_file = if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    sheet.failed_batch = None;
+                    sheet.pending_batch = SheetPendingBatch::default();
+                    Some((
+                        sheet.file.clone(),
+                        sheet.workbook.active().map(|g| g.sheet_id),
+                    ))
+                } else {
+                    None
+                };
+                self.toast_warning("Discarded failed sheet save batch");
+                if let Some((f, gid)) = reload_file {
+                    if !self.offline {
+                        self.spawn_fetch_sheet(f, gid);
+                    }
+                }
+                return;
+            }
             _ => {}
         }
         if self.offline {
@@ -2369,8 +2685,11 @@ impl App {
         };
         let tx = self.bg_tx.clone();
         match action {
-            PendingConfirmAction::DiscardEditSession | PendingConfirmAction::DiscardFailedBatch => {
-            }
+            PendingConfirmAction::DiscardEditSession
+            | PendingConfirmAction::DiscardFailedBatch
+            | PendingConfirmAction::DeleteSheetTab { .. }
+            | PendingConfirmAction::DiscardSheetEditSession
+            | PendingConfirmAction::DiscardSheetFailedBatch => {}
             PendingConfirmAction::ResolveToggle { file_id, comment } => {
                 self.toggle_resolve_selected_comment(file_id, comment);
             }
@@ -3493,6 +3812,14 @@ impl App {
                 self.cache.upsert_file(f);
                 (doc.file.id.clone(), prev, !prev)
             }
+            ActiveView::Sheet(sheet) => {
+                let prev = sheet.file.starred;
+                sheet.file.starred = !prev;
+                let mut f = sheet.file.clone();
+                f.starred = !prev;
+                self.cache.upsert_file(f);
+                (sheet.file.id.clone(), prev, !prev)
+            }
             _ => return,
         };
         let tx = self.bg_tx.clone();
@@ -3519,15 +3846,22 @@ impl App {
     }
 
     fn trigger_edit_own_comment_or_reply(&mut self) {
-        let ActiveView::Doc(doc) = &self.active_view else {
-            return;
+        let (selected, focused_idx) = match &self.active_view {
+            ActiveView::Doc(doc) => (
+                doc.selected_comment().cloned(),
+                doc.comments_sidebar.selected_msg_idx,
+            ),
+            ActiveView::Sheet(sheet) => (
+                sheet.selected_comment().cloned(),
+                sheet.comments_sidebar.selected_msg_idx,
+            ),
+            ActiveView::Dashboard => return,
         };
-        let Some(c) = doc.selected_comment().cloned() else {
+        let Some(c) = selected else {
             self.toast_info("No comment thread selected");
             return;
         };
         let active_replies: Vec<_> = c.replies.iter().filter(|r| !r.deleted).collect();
-        let focused_idx = doc.comments_sidebar.selected_msg_idx;
 
         // If `n`/`p` focused message is authored by you, edit it directly!
         if focused_idx == 0 && c.author.me {
@@ -3583,16 +3917,24 @@ impl App {
     }
 
     fn trigger_delete_own_comment_or_reply(&mut self) {
-        let ActiveView::Doc(doc) = &self.active_view else {
-            return;
+        let (file_id, selected, focused_idx) = match &self.active_view {
+            ActiveView::Doc(doc) => (
+                doc.file.id.clone(),
+                doc.selected_comment().cloned(),
+                doc.comments_sidebar.selected_msg_idx,
+            ),
+            ActiveView::Sheet(sheet) => (
+                sheet.file.id.clone(),
+                sheet.selected_comment().cloned(),
+                sheet.comments_sidebar.selected_msg_idx,
+            ),
+            ActiveView::Dashboard => return,
         };
-        let Some(c) = doc.selected_comment().cloned() else {
+        let Some(c) = selected else {
             self.toast_info("No comment thread selected");
             return;
         };
-        let file_id = doc.file.id.clone();
         let active_replies: Vec<_> = c.replies.iter().filter(|r| !r.deleted).collect();
-        let focused_idx = doc.comments_sidebar.selected_msg_idx;
 
         // 1. Focused reply authored by you
         if focused_idx > 0 {
@@ -3642,8 +3984,255 @@ impl App {
         self.toast_warning("You can only delete your own comments or replies");
     }
 
+    fn apply_sheet_table_action(&mut self, act: SheetTableMenuAction) {
+        let mut should_flush = false;
+        let msg = if let ActiveView::Sheet(sheet) = &mut self.active_view {
+            let (r1, c1, r2, c2) = sheet.selection_bounds();
+            let cur_r = sheet.cursor_row;
+            let cur_c = sheet.cursor_col;
+            match act {
+                SheetTableMenuAction::InsertRowBelow => {
+                    if let Some(grid) = sheet.workbook.active_mut() {
+                        let target = (cur_r + 1).min(grid.rows.len());
+                        grid.rows.insert(target, Vec::new());
+                        grid.row_hidden.insert(target, false);
+                        grid.loaded_rows += 1;
+                        grid.total_rows += 1;
+                        sheet.pending_batch.queue_insert_row(grid.sheet_id, target);
+                        sheet.last_edit_at = Some(Instant::now());
+                    }
+                    Some("Inserted row below (auto-saving)")
+                }
+                SheetTableMenuAction::InsertRowAbove => {
+                    if let Some(grid) = sheet.workbook.active_mut() {
+                        let target = cur_r.min(grid.rows.len());
+                        grid.rows.insert(target, Vec::new());
+                        grid.row_hidden.insert(target, false);
+                        grid.loaded_rows += 1;
+                        grid.total_rows += 1;
+                        sheet.pending_batch.queue_insert_row(grid.sheet_id, target);
+                        sheet.last_edit_at = Some(Instant::now());
+                    }
+                    Some("Inserted row above (auto-saving)")
+                }
+                SheetTableMenuAction::DeleteRow => {
+                    if let Some(grid) = sheet.workbook.active_mut() {
+                        if cur_r < grid.rows.len() {
+                            grid.rows.remove(cur_r);
+                            if cur_r < grid.row_hidden.len() {
+                                grid.row_hidden.remove(cur_r);
+                            }
+                            grid.loaded_rows = grid.loaded_rows.saturating_sub(1);
+                            grid.total_rows = grid.total_rows.saturating_sub(1).max(1);
+                        }
+                        sheet.pending_batch.queue_delete_row(grid.sheet_id, cur_r);
+                        sheet.last_edit_at = Some(Instant::now());
+                    }
+                    Some("Deleted current row (auto-saving)")
+                }
+                SheetTableMenuAction::InsertColRight => {
+                    if let Some(grid) = sheet.workbook.active_mut() {
+                        let target = cur_c + 1;
+                        for row in &mut grid.rows {
+                            if target <= row.len() {
+                                row.insert(target, Default::default());
+                            }
+                        }
+                        if target <= grid.col_hidden.len() {
+                            grid.col_hidden.insert(target, false);
+                        }
+                        grid.total_cols += 1;
+                        sheet.pending_batch.queue_insert_col(grid.sheet_id, target);
+                        sheet.last_edit_at = Some(Instant::now());
+                    }
+                    Some("Inserted column right (auto-saving)")
+                }
+                SheetTableMenuAction::InsertColLeft => {
+                    if let Some(grid) = sheet.workbook.active_mut() {
+                        let target = cur_c;
+                        for row in &mut grid.rows {
+                            if target <= row.len() {
+                                row.insert(target, Default::default());
+                            }
+                        }
+                        if target <= grid.col_hidden.len() {
+                            grid.col_hidden.insert(target, false);
+                        }
+                        grid.total_cols += 1;
+                        sheet.pending_batch.queue_insert_col(grid.sheet_id, target);
+                        sheet.last_edit_at = Some(Instant::now());
+                    }
+                    Some("Inserted column left (auto-saving)")
+                }
+                SheetTableMenuAction::DeleteCol => {
+                    if let Some(grid) = sheet.workbook.active_mut() {
+                        for row in &mut grid.rows {
+                            if cur_c < row.len() {
+                                row.remove(cur_c);
+                            }
+                        }
+                        if cur_c < grid.col_hidden.len() {
+                            grid.col_hidden.remove(cur_c);
+                        }
+                        grid.total_cols = grid.total_cols.saturating_sub(1).max(1);
+                        sheet.pending_batch.queue_delete_col(grid.sheet_id, cur_c);
+                        sheet.last_edit_at = Some(Instant::now());
+                    }
+                    Some("Deleted current column (auto-saving)")
+                }
+                SheetTableMenuAction::Merge => {
+                    if sheet.merge_selection() {
+                        Some("Merged selected range (auto-saving)")
+                    } else {
+                        Some("Select a multi-cell range (`v`) to merge")
+                    }
+                }
+                SheetTableMenuAction::Unmerge => {
+                    sheet.unmerge_selection();
+                    Some("Unmerged selection (auto-saving)")
+                }
+                SheetTableMenuAction::SortAsc | SheetTableMenuAction::SortDesc => {
+                    let asc = act == SheetTableMenuAction::SortAsc;
+                    if let Some(grid) = sheet.workbook.active() {
+                        let (sr1, sc1, sr2, sc2) = if sheet.visual_anchor.is_some() {
+                            (r1, c1, r2, c2)
+                        } else {
+                            let start_r = grid.frozen_rows.min(grid.last_populated_row());
+                            (
+                                start_r,
+                                0,
+                                grid.last_populated_row().max(start_r),
+                                grid.last_populated_col(),
+                            )
+                        };
+                        sheet.pending_batch.queue_sort_range(
+                            grid.sheet_id,
+                            sr1,
+                            sc1,
+                            sr2,
+                            sc2,
+                            cur_c,
+                            asc,
+                        );
+                        sheet.last_edit_at = Some(Instant::now());
+                        should_flush = true;
+                    }
+                    if asc {
+                        Some("Sorting ascending (reloading evaluated grid)...")
+                    } else {
+                        Some("Sorting descending (reloading evaluated grid)...")
+                    }
+                }
+                SheetTableMenuAction::FreezeRows => {
+                    if let Some(grid) = sheet.workbook.active_mut() {
+                        let target = cur_r + 1;
+                        let new_f = if grid.frozen_rows == target {
+                            0
+                        } else {
+                            target
+                        };
+                        grid.frozen_rows = new_f;
+                        let fc = grid.frozen_cols;
+                        sheet.pending_batch.queue_freeze(grid.sheet_id, new_f, fc);
+                        sheet.last_edit_at = Some(Instant::now());
+                        if new_f == 0 {
+                            Some("Unfroze all rows")
+                        } else {
+                            Some("Froze rows up to cursor")
+                        }
+                    } else {
+                        None
+                    }
+                }
+                SheetTableMenuAction::FreezeCols => {
+                    if let Some(grid) = sheet.workbook.active_mut() {
+                        let target = cur_c + 1;
+                        let new_f = if grid.frozen_cols == target {
+                            0
+                        } else {
+                            target
+                        };
+                        grid.frozen_cols = new_f;
+                        let fr = grid.frozen_rows;
+                        sheet.pending_batch.queue_freeze(grid.sheet_id, fr, new_f);
+                        sheet.last_edit_at = Some(Instant::now());
+                        if new_f == 0 {
+                            Some("Unfroze all columns")
+                        } else {
+                            Some("Froze columns up to cursor")
+                        }
+                    } else {
+                        None
+                    }
+                }
+                SheetTableMenuAction::None | SheetTableMenuAction::Close => None,
+            }
+        } else {
+            None
+        };
+        if let Some(m) = msg {
+            self.toast_info(m);
+        }
+        if should_flush {
+            self.spawn_flush_active_sheet();
+        }
+    }
+
+    fn open_sheet_cell_editor(
+        &mut self,
+        cursor_at_start: bool,
+        clear_existing: bool,
+        allow_interactive_widgets: bool,
+    ) {
+        let can_edit = matches!(
+            &self.active_view,
+            ActiveView::Sheet(s) if s.can_edit() || self.offline
+        );
+        if !can_edit {
+            self.toast_warning("Read-only spreadsheet — you do not have edit permissions");
+            return;
+        }
+        if let ActiveView::Sheet(sheet) = &mut self.active_view {
+            sheet.editing = true;
+            let (r, c) = sheet
+                .workbook
+                .active()
+                .map(|g| g.anchor_of(sheet.cursor_row, sheet.cursor_col))
+                .unwrap_or((sheet.cursor_row, sheet.cursor_col));
+            if allow_interactive_widgets && !clear_existing {
+                if let Some(cell) = sheet.workbook.active().and_then(|g| g.cell(r, c)) {
+                    if cell.is_checkbox() {
+                        let next_val = if cell.checkbox_checked() {
+                            "FALSE"
+                        } else {
+                            "TRUE"
+                        };
+                        sheet.apply_cell_edits(vec![(r, c, next_val.to_string())]);
+                        self.toast_info(format!("Toggled checkbox → {next_val}"));
+                        return;
+                    }
+                    if let Some(opts) = cell.dropdown_options() {
+                        let cur = cell.display_value();
+                        self.dropdown_picker_modal.open_for(r, c, opts, &cur);
+                        return;
+                    }
+                }
+            }
+            let val = sheet
+                .workbook
+                .active()
+                .map(|g| g.editable_value(r, c))
+                .unwrap_or_default();
+            sheet
+                .cell_editor
+                .open_cell_with_opts(r, c, &val, cursor_at_start, clear_existing);
+        }
+    }
+
     fn handle_sheet_key(&mut self, key: KeyEvent) {
-        // Route keys to the floating multi-line cell editor when open
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        // 1. Floating cell-anchored editor when open (Ctrl+C cancels cleanly without quitting!)
         let cell_ed_open = matches!(&self.active_view, ActiveView::Sheet(s) if s.cell_editor.open);
         if cell_ed_open {
             let action = if let ActiveView::Sheet(sheet) = &mut self.active_view {
@@ -3651,87 +4240,104 @@ impl App {
             } else {
                 CellEditorAction::None
             };
-            if let CellEditorAction::Commit {
-                row,
-                col,
-                new_value,
-                move_after,
-            } = action
-            {
-                if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    sheet.apply_cell_edits(vec![(row, col, new_value)]);
-                    match move_after {
-                        CellCommitMove::Stay => {}
-                        CellCommitMove::Down => sheet.move_cursor(1, 0),
-                        CellCommitMove::Right => sheet.move_cursor(0, 1),
-                        CellCommitMove::Left => sheet.move_cursor(0, -1),
-                    }
-                }
-            }
-            return;
-        }
-
-        // Ctrl+S flushes pending sheet edits immediately
-        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.spawn_flush_active_sheet();
-            return;
-        }
-
-        if self.page_search_active {
-            if key.code == KeyCode::Esc && self.page_search_input.mode() == ViMode::Normal {
-                self.page_search_active = false;
-                return;
-            }
-            if key.code == KeyCode::Enter {
-                let q = self.page_search_input.text().trim().to_string();
-                self.page_search_active = false;
-                if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    let count = sheet.run_search(&q);
-                    self.toast_info(format!("Found {count} matching cells"));
-                }
-                return;
-            }
-            match self.page_search_input.handle_key(key) {
-                ViAction::Submit => {
-                    let q = self.page_search_input.text().trim().to_string();
-                    self.page_search_active = false;
+            match action {
+                CellEditorAction::Commit {
+                    row,
+                    col,
+                    new_value,
+                    move_after,
+                } => {
                     if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                        let count = sheet.run_search(&q);
-                        self.toast_info(format!("Found {count} matching cells"));
+                        sheet.apply_cell_edits(vec![(row, col, new_value)]);
+                        match move_after {
+                            CellCommitMove::Stay => {}
+                            CellCommitMove::Down => sheet.move_cursor(1, 0),
+                            CellCommitMove::Right => sheet.move_cursor(0, 1),
+                            CellCommitMove::Left => sheet.move_cursor(0, -1),
+                        }
                     }
+                    self.maybe_load_active_sheet_chunk();
                 }
-                ViAction::Escape => self.page_search_active = false,
-                _ => {}
+                CellEditorAction::Cancel => {
+                    self.toast_info("Cancelled cell edit");
+                }
+                CellEditorAction::None => {}
             }
             return;
         }
 
         let me = self.current_user().cloned();
 
-        if self.pending_g_chord {
-            self.pending_g_chord = false;
-            if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                match key.code {
-                    KeyCode::Char('g') => {
-                        sheet.cursor_row = 0;
-                        return;
-                    }
-                    KeyCode::Char('t') if sheet.workbook.sheets.len() > 1 => {
-                        let next = (sheet.workbook.active_sheet + 1) % sheet.workbook.sheets.len();
-                        sheet.switch_sheet(next, me.as_ref());
-                        self.maybe_load_active_sheet_chunk();
-                        return;
-                    }
-                    KeyCode::Char('T') if sheet.workbook.sheets.len() > 1 => {
-                        let n = sheet.workbook.sheets.len();
-                        let prev = (sheet.workbook.active_sheet + n - 1) % n;
-                        sheet.switch_sheet(prev, me.as_ref());
-                        self.maybe_load_active_sheet_chunk();
-                        return;
-                    }
-                    _ => {}
-                }
+        // 2. `:` Go-To Cell / Range / Tab prompt bar
+        if self.sheet_goto_active {
+            if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
+                self.sheet_goto_active = false;
+                self.sheet_goto_input.clear();
+                return;
             }
+            if key.code == KeyCode::Enter {
+                let raw = self.sheet_goto_input.text().trim().to_string();
+                self.sheet_goto_active = false;
+                self.sheet_goto_input.clear();
+                let sheet_names: Vec<String> = match &self.active_view {
+                    ActiveView::Sheet(s) => {
+                        s.workbook.sheets.iter().map(|g| g.title.clone()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                if let Some(target) = parse_goto_target(&raw, &sheet_names) {
+                    let mut switched_msg = None;
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        let target_sheet = match target {
+                            GotoTarget::Cell { sheet_idx, .. }
+                            | GotoTarget::Range { sheet_idx, .. } => sheet_idx,
+                            GotoTarget::Row(_) => None,
+                        };
+                        if let Some(ti) = target_sheet {
+                            if ti < sheet.workbook.sheets.len() {
+                                let name = sheet.workbook.sheets[ti].title.clone();
+                                sheet.switch_sheet(ti, me.as_ref());
+                                switched_msg = Some(format!("Switched to tab \"{name}\""));
+                            }
+                        }
+                        if let Some(grid) = sheet.workbook.active() {
+                            let max_r = grid.total_rows.saturating_sub(1);
+                            let max_c = grid.total_cols.saturating_sub(1);
+                            match target {
+                                GotoTarget::Range { r1, c1, r2, c2, .. } => {
+                                    let r1 = r1.min(max_r);
+                                    let c1 = c1.min(max_c);
+                                    let r2 = r2.min(max_r);
+                                    let c2 = c2.min(max_c);
+                                    sheet.visual_anchor = Some((r1, c1));
+                                    sheet.cursor_row = r2;
+                                    sheet.cursor_col = c2;
+                                }
+                                GotoTarget::Cell { row, col, .. } => {
+                                    sheet.visual_anchor = None;
+                                    sheet.cursor_row = row.min(max_r);
+                                    sheet.cursor_col = col.min(max_c);
+                                }
+                                GotoTarget::Row(r) => {
+                                    sheet.visual_anchor = None;
+                                    sheet.cursor_row = r.min(max_r);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(m) = switched_msg {
+                        self.toast_info(m);
+                    }
+                    self.maybe_load_active_sheet_chunk();
+                } else if !raw.is_empty() {
+                    self.toast_warning(format!(
+                        "Invalid target `{raw}` (try C34, A1:D10, 'Tab'!B2, or 42)"
+                    ));
+                }
+                return;
+            }
+            let _ = self.sheet_goto_input.handle_key(key);
+            return;
         }
 
         let in_comments = matches!(
@@ -3739,12 +4345,239 @@ impl App {
             ActiveView::Sheet(s) if s.pane_mode == SheetPaneMode::CommentsSplit
         );
 
+        // 3. Live incremental `/` search (Grid cells + notes, or Comments sidebar)
+        if self.page_search_active {
+            if key.code == KeyCode::Esc {
+                self.page_search_active = false;
+                self.page_search_input.clear();
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    if in_comments {
+                        sheet.comments_sidebar.search_query = None;
+                    } else {
+                        sheet.search_query = None;
+                        sheet.search_matches.clear();
+                    }
+                }
+                return;
+            }
+            if key.code == KeyCode::Enter {
+                let q = self.page_search_input.text().trim().to_string();
+                self.page_search_active = false;
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    if in_comments {
+                        sheet.comments_sidebar.search_query =
+                            if q.is_empty() { None } else { Some(q.clone()) };
+                        if !q.is_empty() {
+                            if let Some(idx) = sheet.displayed_comments.iter().position(|d| {
+                                crate::ui::comments::comment_matches_query(&d.comment, &q)
+                            }) {
+                                sheet.comment_cursor = idx;
+                                sheet.comments_sidebar.scroll_to_thread(idx);
+                            }
+                        }
+                    } else {
+                        let count = sheet.run_search(&q);
+                        self.toast_info(format!("Found {count} matching cell(s)"));
+                    }
+                }
+                self.maybe_load_active_sheet_chunk();
+                return;
+            }
+            match self.page_search_input.handle_key(key) {
+                ViAction::Submit => {
+                    let q = self.page_search_input.text().trim().to_string();
+                    self.page_search_active = false;
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        if in_comments {
+                            sheet.comments_sidebar.search_query =
+                                if q.is_empty() { None } else { Some(q) };
+                        } else {
+                            let count = sheet.run_search(&q);
+                            self.toast_info(format!("Found {count} matching cell(s)"));
+                        }
+                    }
+                    self.maybe_load_active_sheet_chunk();
+                }
+                ViAction::Escape => {
+                    self.page_search_active = false;
+                    self.page_search_input.clear();
+                }
+                _ => {
+                    // Live incremental search highlighting as you type!
+                    let q = self.page_search_input.text().trim().to_string();
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        if in_comments {
+                            sheet.comments_sidebar.search_query =
+                                if q.is_empty() { None } else { Some(q) };
+                        } else {
+                            sheet.run_search(&q);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // 4. Global Sheet Ctrl+S (retry failed / flush pending / star in Viewing) & Ctrl+Q (discard)
+        if ctrl && key.code == KeyCode::Char('s') {
+            let (has_failed, has_pending, editing) = match &self.active_view {
+                ActiveView::Sheet(s) => (
+                    s.failed_batch.is_some(),
+                    !s.pending_batch.is_empty(),
+                    s.editing,
+                ),
+                _ => return,
+            };
+            if has_failed {
+                self.retry_failed_sheet_flush();
+            } else if has_pending {
+                self.spawn_flush_active_sheet();
+            } else if !editing {
+                // Toggle Drive Star in Viewing mode!
+                self.toggle_star_active_doc();
+            } else {
+                self.toast_info("All edits already saved");
+            }
+            return;
+        }
+
+        if ctrl && key.code == KeyCode::Char('q') {
+            let (has_failed, has_pending, editing) = match &self.active_view {
+                ActiveView::Sheet(s) => (
+                    s.failed_batch.is_some(),
+                    !s.pending_batch.is_empty(),
+                    s.editing,
+                ),
+                _ => return,
+            };
+            if has_failed {
+                self.confirm_modal.open_for(
+                    "Discard Failed Sheet Save",
+                    "Discard the failed save batch and reload from Google Sheets?",
+                    true,
+                    PendingConfirmAction::DiscardSheetFailedBatch,
+                );
+            } else if editing && has_pending {
+                self.confirm_modal.open_for(
+                    "Discard Uncommitted Sheet Edits",
+                    "Discard pending edits and return to Viewing mode?",
+                    true,
+                    PendingConfirmAction::DiscardSheetEditSession,
+                );
+            } else if editing {
+                if let ActiveView::Sheet(s) = &mut self.active_view {
+                    s.editing = false;
+                }
+                self.toast_info("Returned to Viewing mode");
+            }
+            return;
+        }
+
+        // 5. `g` chords: `gg`, `gt`, `gT`
+        if self.pending_g_chord {
+            self.pending_g_chord = false;
+            let count = if let ActiveView::Sheet(s) = &mut self.active_view {
+                s.count_prefix.take()
+            } else {
+                None
+            };
+            match key.code {
+                KeyCode::Char('g') => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        if in_comments {
+                            sheet.comments_sidebar.scroll = 0;
+                        } else {
+                            let target_r = count.map(|n| n.saturating_sub(1)).unwrap_or(0);
+                            if let Some(grid) = sheet.workbook.active() {
+                                sheet.cursor_row = target_r.min(grid.total_rows.saturating_sub(1));
+                            }
+                        }
+                    }
+                    self.maybe_load_active_sheet_chunk();
+                    return;
+                }
+                KeyCode::Char('t') => {
+                    if matches!(&self.active_view, ActiveView::Sheet(s) if !s.pending_batch.is_empty() && s.failed_batch.is_none())
+                    {
+                        self.spawn_flush_active_sheet();
+                    }
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        if sheet.workbook.sheets.len() > 1 {
+                            let next =
+                                (sheet.workbook.active_sheet + 1) % sheet.workbook.sheets.len();
+                            sheet.switch_sheet(next, me.as_ref());
+                        }
+                    }
+                    self.maybe_load_active_sheet_chunk();
+                    return;
+                }
+                KeyCode::Char('T') => {
+                    if matches!(&self.active_view, ActiveView::Sheet(s) if !s.pending_batch.is_empty() && s.failed_batch.is_none())
+                    {
+                        self.spawn_flush_active_sheet();
+                    }
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        let n = sheet.workbook.sheets.len();
+                        if n > 1 {
+                            let prev = (sheet.workbook.active_sheet + n - 1) % n;
+                            sheet.switch_sheet(prev, me.as_ref());
+                        }
+                    }
+                    self.maybe_load_active_sheet_chunk();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 6. Count prefix accumulation (`1..9999`) in Grid focus!
+        if !in_comments && !ctrl {
+            if let KeyCode::Char(d @ '0'..='9') = key.code {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    if d != '0' || sheet.count_prefix.is_some() {
+                        let cur = sheet.count_prefix.unwrap_or(0);
+                        let next = cur
+                            .saturating_mul(10)
+                            .saturating_add((d as u8 - b'0') as usize)
+                            .min(9999);
+                        sheet.count_prefix = Some(next);
+                        return;
+                    }
+                }
+            }
+        }
+
+        let explicit_count = if let ActiveView::Sheet(s) = &mut self.active_view {
+            if key.code == KeyCode::Char('g') {
+                s.count_prefix
+            } else {
+                s.count_prefix.take()
+            }
+        } else {
+            None
+        };
+        let count = explicit_count.unwrap_or(1).max(1);
+        let editing = matches!(&self.active_view, ActiveView::Sheet(s) if s.editing);
+        let has_failed =
+            matches!(&self.active_view, ActiveView::Sheet(s) if s.failed_batch.is_some());
+
+        // 7. Shared & Comments-focus keys
         match key.code {
             KeyCode::Esc => {
+                if has_failed {
+                    self.toast_warning(
+                        "Save failed — press Ctrl+S to retry or Ctrl+Q to discard before leaving",
+                    );
+                    return;
+                }
                 let mut should_back = false;
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    if sheet.visual_anchor.is_some() {
+                    if sheet.count_prefix.is_some() {
+                        sheet.count_prefix = None;
+                    } else if sheet.visual_anchor.is_some() {
                         sheet.visual_anchor = None;
+                    } else if in_comments && sheet.comments_sidebar.search_query.is_some() {
+                        sheet.comments_sidebar.search_query = None;
                     } else if sheet.search_query.is_some() {
                         sheet.search_query = None;
                         sheet.search_matches.clear();
@@ -3753,73 +4586,460 @@ impl App {
                     }
                 }
                 if should_back {
+                    if matches!(&self.active_view, ActiveView::Sheet(s) if !s.pending_batch.is_empty())
+                    {
+                        self.spawn_flush_active_sheet();
+                    }
                     if self.single_file_mode {
                         self.exit_modal.open();
                     } else {
                         self.return_to_dashboard();
                     }
                 }
+                return;
             }
-            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('o') if ctrl => {
+                if matches!(&self.active_view, ActiveView::Sheet(s) if !s.pending_batch.is_empty() && s.failed_batch.is_none())
+                {
+                    self.spawn_flush_active_sheet();
+                }
                 if let ActiveView::Sheet(sheet) = &self.active_view {
                     let file = sheet.file.clone();
                     self.open_file_in_new_tab(file);
                     self.return_to_dashboard();
                 }
+                return;
             }
-            KeyCode::Tab => {
-                if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    sheet.user_overrode_pane = true;
-                    sheet.pane_mode = sheet.pane_mode.next();
+            KeyCode::Tab | KeyCode::BackTab => {
+                let forward = key.code == KeyCode::Tab;
+                if self.last_term_width < 60 {
+                    self.toast_info("Terminal < 60 cols — comments sidebar hidden");
+                    return;
                 }
-            }
-            KeyCode::BackTab => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    let was_full = sheet.pane_mode == SheetPaneMode::GridFull;
                     sheet.user_overrode_pane = true;
-                    sheet.pane_mode = sheet.pane_mode.prev();
-                }
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    if in_comments {
-                        if !sheet.displayed_comments.is_empty() {
-                            sheet.comment_cursor =
-                                (sheet.comment_cursor + 1).min(sheet.displayed_comments.len() - 1);
-                            sheet.sync_cursor_to_comment();
-                        }
+                    sheet.pane_mode = if forward {
+                        sheet.pane_mode.next()
                     } else {
-                        sheet.move_cursor(1, 0);
-                        self.maybe_load_active_sheet_chunk();
+                        sheet.pane_mode.prev()
+                    };
+                    if was_full && sheet.pane_mode != SheetPaneMode::GridFull {
+                        if sheet.comment_cfg.base == CommentBaseFilter::Hidden {
+                            sheet.comment_cfg.base = CommentBaseFilter::OpenOnly;
+                            sheet.recompute_comment_views(me.as_ref());
+                        }
+                        if sheet.displayed_comments.is_empty()
+                            && sheet.comment_cfg.base == CommentBaseFilter::OpenOnly
+                            && sheet.comments.iter().any(|c| !c.deleted && c.resolved)
+                        {
+                            sheet.comment_cfg.base = CommentBaseFilter::OpenAndResolved;
+                            sheet.recompute_comment_views(me.as_ref());
+                        }
                     }
                 }
+                return;
+            }
+            // `J`/`K` step comment threads from EITHER column (auto-revealing & chunk-loading!)
+            KeyCode::Char('J') => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    sheet.step_comment_thread(true, me.as_ref());
+                    sheet
+                        .comments_sidebar
+                        .scroll_to_thread(sheet.comment_cursor);
+                }
+                self.maybe_load_active_sheet_chunk();
+                return;
+            }
+            KeyCode::Char('K') => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    sheet.step_comment_thread(false, me.as_ref());
+                    sheet
+                        .comments_sidebar
+                        .scroll_to_thread(sheet.comment_cursor);
+                }
+                self.maybe_load_active_sheet_chunk();
+                return;
+            }
+            KeyCode::Char('C') => {
+                let multi = matches!(&self.active_view, ActiveView::Sheet(s) if s.workbook.sheets.len() > 1);
+                self.comment_filter_modal.open_for(multi);
+                return;
+            }
+            KeyCode::Char('c') => {
+                if let ActiveView::Sheet(sheet) = &self.active_view {
+                    let q = if in_comments {
+                        None
+                    } else {
+                        let val = sheet
+                            .workbook
+                            .active()
+                            .map(|g| g.display_value(sheet.cursor_row, sheet.cursor_col))
+                            .unwrap_or_default();
+                        if val.trim().is_empty() {
+                            None
+                        } else {
+                            Some(val)
+                        }
+                    };
+                    self.comment_modal.open_new(q);
+                }
+                return;
+            }
+            KeyCode::Char('r') if !ctrl => {
+                if let ActiveView::Sheet(sheet) = &self.active_view {
+                    if let Some(c) = sheet.selected_comment() {
+                        self.comment_modal
+                            .open_reply(c.id.clone(), c.author.display().to_string());
+                    } else {
+                        self.toast_info("No comment selected to reply to");
+                    }
+                }
+                return;
+            }
+            KeyCode::Char('D') => {
+                let target = if let ActiveView::Sheet(sheet) = &self.active_view {
+                    sheet
+                        .selected_comment()
+                        .cloned()
+                        .map(|c| (sheet.file.id.clone(), c))
+                } else {
+                    None
+                };
+                if let Some((file_id, comment)) = target {
+                    let title = if comment.resolved {
+                        "Reopen Comment"
+                    } else {
+                        "Resolve Comment"
+                    };
+                    let msg = if comment.resolved {
+                        "Reopen this comment thread?"
+                    } else {
+                        "Mark this comment thread as resolved?"
+                    };
+                    self.confirm_modal.open_for(
+                        title,
+                        msg,
+                        false,
+                        PendingConfirmAction::ResolveToggle { file_id, comment },
+                    );
+                } else {
+                    self.toast_info("No comment thread selected");
+                }
+                return;
+            }
+            KeyCode::Char('X') => {
+                self.trigger_delete_own_comment_or_reply();
+                return;
+            }
+            KeyCode::Char('/') => {
+                self.page_search_active = true;
+                self.page_search_input.clear();
+                self.page_search_input.set_mode(ViMode::Insert);
+                return;
+            }
+            _ => {}
+        }
+
+        // 8. Comments sidebar focus keys (full Wave 2 parity!)
+        if in_comments {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        sheet.comments_sidebar.scroll_by(1);
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        sheet.comments_sidebar.scroll_by(-1);
+                    }
+                }
+                KeyCode::Char('d') if !ctrl => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        sheet.comments_sidebar.scroll_by(10);
+                    }
+                }
+                KeyCode::Char('u') if !ctrl => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        sheet.comments_sidebar.scroll_by(-10);
+                    }
+                }
+                KeyCode::Char('f') if ctrl => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        let step = ((sheet.comments_sidebar.view_height as f32) * 0.8)
+                            .round()
+                            .max(1.0) as isize;
+                        sheet.comments_sidebar.scroll_by(step);
+                    }
+                }
+                KeyCode::Char('b') if ctrl => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        let step = ((sheet.comments_sidebar.view_height as f32) * 0.8)
+                            .round()
+                            .max(1.0) as isize;
+                        sheet.comments_sidebar.scroll_by(-step);
+                    }
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        let step = ((sheet.comments_sidebar.view_height as f32) * 0.8)
+                            .round()
+                            .max(1.0) as isize;
+                        sheet.comments_sidebar.scroll_by(step);
+                    }
+                }
+                KeyCode::PageUp => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        let step = ((sheet.comments_sidebar.view_height as f32) * 0.8)
+                            .round()
+                            .max(1.0) as isize;
+                        sheet.comments_sidebar.scroll_by(-step);
+                    }
+                }
+                KeyCode::Char('g') => self.pending_g_chord = true,
+                KeyCode::Home => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        sheet.comments_sidebar.scroll = 0;
+                    }
+                }
+                KeyCode::Char('G') | KeyCode::End => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        let max_s = sheet
+                            .comments_sidebar
+                            .total_lines
+                            .saturating_sub(sheet.comments_sidebar.view_height);
+                        sheet.comments_sidebar.scroll = max_s;
+                    }
+                }
+                KeyCode::Char('H') => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        sheet
+                            .comments_sidebar
+                            .scroll_to_thread(sheet.comment_cursor);
+                    }
+                }
+                KeyCode::Char('L') => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        if let Some(&(_, end)) = sheet
+                            .comments_sidebar
+                            .thread_line_ranges
+                            .get(sheet.comment_cursor)
+                        {
+                            sheet.comments_sidebar.scroll =
+                                end.saturating_sub(sheet.comments_sidebar.view_height).min(
+                                    sheet
+                                        .comments_sidebar
+                                        .total_lines
+                                        .saturating_sub(sheet.comments_sidebar.view_height),
+                                );
+                        }
+                    }
+                }
+                KeyCode::Char('n') => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        if let Some(c) = sheet.selected_comment() {
+                            let total = 1 + c.replies.iter().filter(|r| !r.deleted).count();
+                            sheet.comments_sidebar.selected_msg_idx =
+                                (sheet.comments_sidebar.selected_msg_idx + 1) % total.max(1);
+                        }
+                    }
+                }
+                KeyCode::Char('p') => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        if let Some(c) = sheet.selected_comment() {
+                            let total =
+                                (1 + c.replies.iter().filter(|r| !r.deleted).count()).max(1);
+                            sheet.comments_sidebar.selected_msg_idx =
+                                (sheet.comments_sidebar.selected_msg_idx + total - 1) % total;
+                        }
+                    }
+                }
+                KeyCode::Char('e') => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        if let Some(c) = sheet.selected_comment().cloned() {
+                            sheet.comments_sidebar.toggle_expand_focused_msg(&c);
+                        }
+                    }
+                }
+                KeyCode::Char('E') => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        if let Some(c) = sheet.selected_comment().cloned() {
+                            sheet.comments_sidebar.toggle_expand_all_msgs(&c);
+                        }
+                    }
+                }
+                KeyCode::Char('t') => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        if let Some(dc) =
+                            sheet.displayed_comments.get(sheet.comment_cursor).cloned()
+                        {
+                            sheet.comments_sidebar.toggle_thread_fold(&dc, true);
+                        }
+                    }
+                }
+                KeyCode::Char('T') => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        let items = sheet.displayed_comments.clone();
+                        sheet.comments_sidebar.toggle_all_folds(&items);
+                    }
+                }
+                KeyCode::Char('i') => {
+                    self.trigger_edit_own_comment_or_reply();
+                }
+                KeyCode::Enter => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        sheet.sync_cursor_to_comment(me.as_ref());
+                        sheet.pane_mode = SheetPaneMode::GridSplit;
+                    }
+                    self.maybe_load_active_sheet_chunk();
+                }
+                KeyCode::Char('[') => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        sheet.comments_width_pct =
+                            sheet.comments_width_pct.saturating_sub(4).max(20);
+                    }
+                }
+                KeyCode::Char(']') => {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        sheet.comments_width_pct = (sheet.comments_width_pct + 4).min(55);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 9. Grid focus keys!
+        match key.code {
+            // Mode toggle (`M`: Viewing <-> Editing)
+            KeyCode::Char('M') => {
+                let mut flush_now = false;
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    if sheet.editing {
+                        sheet.editing = false;
+                        if !sheet.pending_batch.is_empty() && sheet.failed_batch.is_none() {
+                            flush_now = true;
+                        }
+                        self.toast_info("Switched to Viewing mode");
+                    } else if !sheet.can_edit() && !self.offline {
+                        self.toast_warning("Read-only spreadsheet — cannot enter Editing mode");
+                    } else {
+                        sheet.editing = true;
+                        self.toast_info(
+                            "Entered Editing mode (Ctrl+S save · M Viewing · Ctrl+Q discard)",
+                        );
+                    }
+                }
+                if flush_now {
+                    self.spawn_flush_active_sheet();
+                }
+            }
+            // Merge-aware movement skipping hidden rows/cols, with count prefix
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    for _ in 0..count {
+                        sheet.move_cursor(1, 0);
+                    }
+                }
+                self.maybe_load_active_sheet_chunk();
+            }
+            KeyCode::Char('k') if editing && ctrl => {
+                if let ActiveView::Sheet(sheet) = &self.active_view {
+                    let (r, c) = sheet
+                        .workbook
+                        .active()
+                        .map(|g| g.anchor_of(sheet.cursor_row, sheet.cursor_col))
+                        .unwrap_or((sheet.cursor_row, sheet.cursor_col));
+                    let (txt, url) = sheet
+                        .workbook
+                        .active()
+                        .and_then(|g| g.cell(r, c))
+                        .map(|cell| {
+                            (
+                                cell.display_value(),
+                                cell.primary_url().unwrap_or_default().to_string(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    self.hyperlink_target_is_sheet = true;
+                    self.hyperlink_modal.open_for(&txt, &url, r, c, r, c);
+                }
+            }
+            KeyCode::Char('i') if editing && ctrl => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    sheet.apply_selection_format(SheetFormatAction::ToggleItalic);
+                }
+                self.toast_info("Toggled italic");
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    if in_comments {
-                        sheet.comment_cursor = sheet.comment_cursor.saturating_sub(1);
-                        sheet.sync_cursor_to_comment();
-                    } else {
+                    for _ in 0..count {
                         sheet.move_cursor(-1, 0);
                     }
                 }
             }
             KeyCode::Char('h') | KeyCode::Left => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    if !in_comments {
+                    for _ in 0..count {
                         sheet.move_cursor(0, -1);
                     }
                 }
             }
             KeyCode::Char('l') | KeyCode::Right => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    if !in_comments {
+                    for _ in 0..count {
                         sheet.move_cursor(0, 1);
                     }
                 }
             }
+            // Excel-style block jumps (`w`/`b`/`{`/`}`)
+            KeyCode::Char('w') => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    for _ in 0..count {
+                        sheet.block_jump(0, 1);
+                    }
+                }
+            }
+            KeyCode::Char('b') if !ctrl && !editing => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    for _ in 0..count {
+                        sheet.block_jump(0, -1);
+                    }
+                }
+            }
+            KeyCode::Char('{') => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    for _ in 0..count {
+                        sheet.block_jump(-1, 0);
+                    }
+                }
+            }
+            KeyCode::Char('}') => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    for _ in 0..count {
+                        sheet.block_jump(1, 0);
+                    }
+                }
+                self.maybe_load_active_sheet_chunk();
+            }
             KeyCode::Char('0') | KeyCode::Home => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     sheet.cursor_col = 0;
+                }
+            }
+            KeyCode::Char('^') => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    if let Some(grid) = sheet.workbook.active() {
+                        if let Some(first) = grid
+                            .rows
+                            .get(sheet.cursor_row)
+                            .and_then(|row| row.iter().position(|c| !c.is_empty()))
+                        {
+                            sheet.cursor_col = first;
+                        } else {
+                            sheet.cursor_col = 0;
+                        }
+                    }
                 }
             }
             KeyCode::Char('$') | KeyCode::End => {
@@ -3829,36 +5049,73 @@ impl App {
                             .rows
                             .get(sheet.cursor_row)
                             .and_then(|row| row.iter().rposition(|c| !c.is_empty()))
-                            .unwrap_or(grid.total_cols.saturating_sub(1));
+                            .unwrap_or_else(|| grid.last_populated_col());
                         sheet.cursor_col = last_nonempty;
                     }
                 }
             }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            // Viewport-scaled half-page & full-page scrolling
+            KeyCode::Char('d') if ctrl || !editing => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    sheet.move_cursor(15, 0);
-                    self.maybe_load_active_sheet_chunk();
+                    let step = (sheet.view_rows / 2).max(4) * count;
+                    sheet.move_cursor(step as isize, 0);
+                }
+                self.maybe_load_active_sheet_chunk();
+            }
+            KeyCode::Char('u') if ctrl || !editing => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    let step = (sheet.view_rows / 2).max(4) * count;
+                    sheet.move_cursor(-(step as isize), 0);
                 }
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('f') if ctrl => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    sheet.move_cursor(-15, 0);
+                    let step = ((sheet.view_rows as f32) * 0.8).round().max(4.0) as isize;
+                    sheet.move_cursor(step * (count as isize), 0);
+                }
+                self.maybe_load_active_sheet_chunk();
+            }
+            KeyCode::Char('b') if ctrl => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    let step = ((sheet.view_rows as f32) * 0.8).round().max(4.0) as isize;
+                    sheet.move_cursor(-step * (count as isize), 0);
+                }
+            }
+            KeyCode::PageDown => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    let step = ((sheet.view_rows as f32) * 0.8).round().max(4.0) as isize;
+                    sheet.move_cursor(step * (count as isize), 0);
+                }
+                self.maybe_load_active_sheet_chunk();
+            }
+            KeyCode::PageUp => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    let step = ((sheet.view_rows as f32) * 0.8).round().max(4.0) as isize;
+                    sheet.move_cursor(-step * (count as isize), 0);
                 }
             }
             KeyCode::Char('g') => self.pending_g_chord = true,
             KeyCode::Char('G') => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     if let Some(grid) = sheet.workbook.active() {
-                        let last = grid
-                            .rows
-                            .iter()
-                            .rposition(|row| row.iter().any(|c| !c.is_empty()))
-                            .unwrap_or(0);
-                        sheet.cursor_row = last;
+                        let target = if let Some(n) = explicit_count {
+                            n.saturating_sub(1).min(grid.total_rows.saturating_sub(1))
+                        } else {
+                            grid.last_populated_row()
+                        };
+                        sheet.cursor_row = target;
                     }
                 }
+                self.maybe_load_active_sheet_chunk();
             }
-            KeyCode::Char('v') if !in_comments => {
+            // `:` Go-To prompt bar
+            KeyCode::Char(':') => {
+                self.sheet_goto_active = true;
+                self.sheet_goto_input.clear();
+                self.sheet_goto_input.set_mode(ViMode::Insert);
+            }
+            // Visual selection
+            KeyCode::Char('v') => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     if sheet.visual_anchor.is_some() {
                         sheet.visual_anchor = None;
@@ -3867,96 +5124,274 @@ impl App {
                     }
                 }
             }
+            // Display toggles: `W` wrap, `|` wrapped-row dividers, `=` raw formulas
             KeyCode::Char('W') => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     sheet.wrap_cells = !sheet.wrap_cells;
                     let wrapped = sheet.wrap_cells;
                     self.toast_info(if wrapped {
-                        "Cell wrapping enabled"
+                        "Multi-line row wrap enabled (up to 4 lines/row)"
                     } else {
-                        "Cell wrapping disabled (overflow active)"
+                        "Row wrap disabled (horizontal overflow active)"
                     });
                 }
             }
+            KeyCode::Char('|') => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    sheet.show_row_dividers = !sheet.show_row_dividers;
+                    let on = sheet.show_row_dividers;
+                    self.toast_info(if on {
+                        "Wrapped row dividers shown"
+                    } else {
+                        "Wrapped row dividers hidden"
+                    });
+                }
+            }
+            KeyCode::Char('=') => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    sheet.show_formulas = !sheet.show_formulas;
+                    let on = sheet.show_formulas;
+                    self.toast_info(if on {
+                        "Showing raw formulas in grid"
+                    } else {
+                        "Showing evaluated values in grid"
+                    });
+                }
+            }
+            // Column width manual overrides (`[` / `]` ±4)
             KeyCode::Char('[') => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    let n = sheet.workbook.sheets.len();
-                    if n > 1 {
-                        let prev = (sheet.workbook.active_sheet + n - 1) % n;
-                        sheet.switch_sheet(prev, me.as_ref());
-                        self.maybe_load_active_sheet_chunk();
+                    let c = sheet.cursor_col;
+                    if let Some(grid) = sheet.workbook.active_mut() {
+                        let cur = grid.col_width_overrides.get(&c).copied().unwrap_or(16);
+                        let next = cur.saturating_sub(4).max(6);
+                        grid.col_width_overrides.insert(c, next);
                     }
                 }
             }
             KeyCode::Char(']') => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    let c = sheet.cursor_col;
+                    if let Some(grid) = sheet.workbook.active_mut() {
+                        let cur = grid.col_width_overrides.get(&c).copied().unwrap_or(16);
+                        let next = (cur + 4).min(80);
+                        grid.col_width_overrides.insert(c, next);
+                    }
+                }
+            }
+            // Worksheet tab switching (`<` / `>`) and searchable Tabs modal (`o`)
+            KeyCode::Char('<') => {
+                if matches!(&self.active_view, ActiveView::Sheet(s) if !s.pending_batch.is_empty() && s.failed_batch.is_none())
+                {
+                    self.spawn_flush_active_sheet();
+                }
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    let n = sheet.workbook.sheets.len();
+                    if n > 1 {
+                        let prev = (sheet.workbook.active_sheet + n - 1) % n;
+                        sheet.switch_sheet(prev, me.as_ref());
+                    }
+                }
+                self.maybe_load_active_sheet_chunk();
+            }
+            KeyCode::Char('>') => {
+                if matches!(&self.active_view, ActiveView::Sheet(s) if !s.pending_batch.is_empty() && s.failed_batch.is_none())
+                {
+                    self.spawn_flush_active_sheet();
+                }
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     let n = sheet.workbook.sheets.len();
                     if n > 1 {
                         let next = (sheet.workbook.active_sheet + 1) % n;
                         sheet.switch_sheet(next, me.as_ref());
-                        self.maybe_load_active_sheet_chunk();
                     }
                 }
+                self.maybe_load_active_sheet_chunk();
             }
+            KeyCode::Char('o') => {
+                if let ActiveView::Sheet(sheet) = &self.active_view {
+                    let entries: Vec<SheetTabEntry> = sheet
+                        .workbook
+                        .sheets
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, g)| SheetTabEntry {
+                            idx,
+                            sheet_id: g.sheet_id,
+                            title: g.title.clone(),
+                            cols: g.total_cols,
+                            rows: g.total_rows,
+                            hidden: g.hidden,
+                        })
+                        .collect();
+                    self.sheet_tabs_modal
+                        .open_with(entries, sheet.workbook.active_sheet);
+                }
+            }
+            // Refresh active sheet from API (`R`)
+            KeyCode::Char('R') => {
+                if self.offline {
+                    self.toast_warning("Offline mode — cannot refresh from Google Sheets");
+                } else if let ActiveView::Sheet(sheet) = &self.active_view {
+                    let file = sheet.file.clone();
+                    let gid = sheet.workbook.active().map(|g| g.sheet_id);
+                    self.toast_info("Refreshing spreadsheet...");
+                    self.spawn_fetch_sheet(file, gid);
+                }
+            }
+            // Search navigation (`n`, and `N` in Viewing mode)
+            KeyCode::Char('n') => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    sheet.next_search_match(true);
+                }
+                self.maybe_load_active_sheet_chunk();
+            }
+            KeyCode::Char('N') if !editing => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    sheet.next_search_match(false);
+                }
+                self.maybe_load_active_sheet_chunk();
+            }
+            // Links (`O`), Browser (`B`), Yank (`y`), Deep-link (`Y`), Snooze (`z`), Share (`p` in Viewing)
             KeyCode::Char('O') => {
                 if let ActiveView::Sheet(sheet) = &self.active_view {
-                    let text = sheet.full_plain_text();
-                    let links = sheet.all_links();
-                    self.link_picker.open_from_sources(&text, &links);
+                    let links = sheet.all_links_prioritized();
+                    self.link_picker.open_from_sources("", &links);
                     if self.link_picker.links.is_empty() {
                         self.link_picker.close();
                         self.toast_info("No links found in this worksheet");
                     }
                 }
             }
+            KeyCode::Char('B') if !editing => {
+                if let ActiveView::Sheet(sheet) = &self.active_view {
+                    let url = sheet.active_cell_deep_link();
+                    self.open_in_browser(&url);
+                }
+            }
             KeyCode::Char('y') => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     let tsv = sheet.yank_selection();
                     let _ = copy_to_clipboard(&tsv);
-                    self.toast_success("Yanked cell/range (formulas ready for A1-shifted `p`)");
+                    self.toast_success("Yanked TSV (formulas ready for A1-shifted `p`)");
                 }
             }
             KeyCode::Char('Y') => {
                 if let ActiveView::Sheet(sheet) = &self.active_view {
-                    let md = format!("[{}]({})", sheet.file.name, sheet.file.web_url());
-                    let _ = copy_to_clipboard(&md);
-                    self.toast_success("Copied Markdown link to clipboard (OSC 52)");
+                    let url = sheet.active_cell_deep_link();
+                    let _ = copy_to_clipboard(&url);
+                    self.toast_success("Copied cell deep link (&range=...) to clipboard");
                 }
             }
-            KeyCode::Char('p') if !in_comments => {
-                if self.offline {
-                    self.toast_warning("Offline mode — editing disabled");
-                } else if let ActiveView::Sheet(sheet) = &mut self.active_view {
+            KeyCode::Char('z') if !editing => {
+                if let ActiveView::Sheet(sheet) = &self.active_view {
+                    let id = sheet.file.id.clone();
+                    let name = sheet.file.name.clone();
+                    let is_snoozed = self.state.is_snoozed(&id, Utc::now());
+                    self.snooze_target_ids = vec![id];
+                    self.snooze_modal.open_for(name, is_snoozed);
+                }
+            }
+            KeyCode::Char('p') if !editing => {
+                if let ActiveView::Sheet(sheet) = &self.active_view {
+                    let file = sheet.file.clone();
+                    self.open_sharing_modal(file);
+                }
+            }
+            // External `$EDITOR`/Neovim TSV bulk edit (`I` in Viewing mode!)
+            KeyCode::Char('I') if !editing => {
+                if let ActiveView::Sheet(sheet) = &self.active_view {
+                    if !sheet.can_edit() && !self.offline {
+                        self.toast_warning("Read-only spreadsheet — cannot edit in $EDITOR");
+                    } else {
+                        self.pending_external_sheet_editor = Some(PendingExternalSheetEditor {
+                            file_id: sheet.file.id.clone(),
+                            sheet_idx: sheet.workbook.active_sheet,
+                            cursor_row: sheet.cursor_row,
+                            cursor_col: sheet.cursor_col,
+                        });
+                    }
+                }
+            }
+            // Cell-anchored Floating Editor triggers & Checkbox/Dropdown interactive widgets
+            KeyCode::Enter => self.open_sheet_cell_editor(false, false, true),
+            KeyCode::Char(' ') if editing => {
+                let is_cb = matches!(
+                    &self.active_view,
+                    ActiveView::Sheet(s) if s.workbook.active().and_then(|g| {
+                        let (ar, ac) = g.anchor_of(s.cursor_row, s.cursor_col);
+                        g.cell(ar, ac)
+                    }).is_some_and(|c| c.is_checkbox())
+                );
+                if is_cb {
+                    self.open_sheet_cell_editor(false, false, true);
+                }
+            }
+            KeyCode::Char('i') | KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::F(2) => {
+                self.open_sheet_cell_editor(false, false, false);
+            }
+            KeyCode::Char('I') if editing => {
+                self.open_sheet_cell_editor(true, false, false);
+            }
+            KeyCode::Char('s') => {
+                self.open_sheet_cell_editor(false, true, false);
+            }
+            // Formatting (`b`/`B` menu; `Ctrl+i` quick italic and `Ctrl+k` 2-field Hyperlink handled above)
+            KeyCode::Char('b') | KeyCode::Char('B') if editing && !ctrl => {
+                self.sheet_format_modal.open_menu();
+            }
+            // Unified Table Menu (`t`: rows/cols/merge/sort/freeze)
+            KeyCode::Char('t') if editing => {
+                self.sheet_table_modal.open_menu();
+            }
+            // Multi-line Cell Note Modal (`N` in Editing)
+            KeyCode::Char('N') if editing => {
+                if let ActiveView::Sheet(sheet) = &self.active_view {
+                    let (r, c) = sheet
+                        .workbook
+                        .active()
+                        .map(|g| g.anchor_of(sheet.cursor_row, sheet.cursor_col))
+                        .unwrap_or((sheet.cursor_row, sheet.cursor_col));
+                    let existing = sheet
+                        .workbook
+                        .active()
+                        .and_then(|g| g.cell(r, c))
+                        .and_then(|cd| cd.note.as_deref())
+                        .unwrap_or("");
+                    self.cell_note_modal
+                        .open_for(r, c, format_cell_a1(r, c), existing);
+                }
+            }
+            // Paste (`p`/`P` in Editing), Cut (`d` in Editing), Clear (`x`/`Delete` in Editing), Undo/Redo (`u`/`Ctrl+r` in Editing)
+            KeyCode::Char('p') | KeyCode::Char('P') if editing => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     if sheet.clipboard.cells.is_empty() {
                         self.toast_info("Nothing yanked yet (`y` to yank cells)");
                     } else {
                         let edits = sheet.clipboard.paste_at(sheet.cursor_row, sheet.cursor_col);
-                        let count = edits.len();
+                        let n = edits.len();
                         sheet.apply_cell_edits(edits);
-                        self.toast_success(format!(
-                            "Pasted {count} cell(s) with A1 formula shifting"
-                        ));
+                        self.toast_success(format!("Pasted {n} cell(s) with A1 formula shifting"));
                     }
                 }
             }
-            KeyCode::Char('i') | KeyCode::Enter if !in_comments => {
-                if self.offline {
-                    self.toast_warning("Offline mode — editing disabled");
-                } else if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    let r = sheet.cursor_row;
-                    let c = sheet.cursor_col;
-                    let val = sheet
-                        .workbook
-                        .active()
-                        .map(|g| g.editable_value(r, c))
-                        .unwrap_or_default();
-                    sheet.cell_editor.open_cell(r, c, &val);
+            KeyCode::Char('d') if editing && !ctrl => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    let (r1, c1, r2, c2) = sheet.selection_bounds();
+                    let tsv = sheet.yank_selection();
+                    let _ = copy_to_clipboard(&tsv);
+                    let mut clears = Vec::new();
+                    for r in r1..=r2 {
+                        for c in c1..=c2 {
+                            clears.push((r, c, String::new()));
+                        }
+                    }
+                    sheet.apply_cell_edits(clears);
+                    self.toast_info("Cut selected cell(s)");
                 }
             }
-            KeyCode::Char('x') | KeyCode::Delete if !in_comments => {
-                if self.offline {
-                    self.toast_warning("Offline mode — editing disabled");
-                } else if let ActiveView::Sheet(sheet) = &mut self.active_view {
+            KeyCode::Char('x') | KeyCode::Delete if editing => {
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     let (r1, c1, r2, c2) = sheet.selection_bounds();
                     let mut clears = Vec::new();
                     for r in r1..=r2 {
@@ -3969,232 +5404,23 @@ impl App {
                     self.toast_info("Cleared selected cell(s)");
                 }
             }
-            KeyCode::Char('u')
-                if !in_comments && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
+            KeyCode::Char('u') if editing && !ctrl => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     if sheet.undo() {
                         self.toast_info("Undo");
+                    } else {
+                        self.toast_info("Nothing to undo");
                     }
                 }
             }
-            KeyCode::Char('r') if !in_comments && key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('r') if editing && ctrl => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     if sheet.redo() {
                         self.toast_info("Redo");
-                    }
-                }
-            }
-            KeyCode::Char('o') if !in_comments => {
-                if !self.offline {
-                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                        if let Some(grid) = sheet.workbook.active_mut() {
-                            let target = (sheet.cursor_row + 1).min(grid.rows.len());
-                            grid.rows.insert(target, Vec::new());
-                            grid.loaded_rows += 1;
-                            grid.total_rows += 1;
-                            sheet.pending_batch.queue_insert_row(grid.sheet_id, target);
-                            sheet.last_edit_at = Some(Instant::now());
-                        }
-                    }
-                    self.toast_info("Inserted row below (auto-saving)");
-                }
-            }
-            KeyCode::Char('D') if !in_comments => {
-                if !self.offline {
-                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                        if let Some(grid) = sheet.workbook.active_mut() {
-                            if sheet.cursor_row < grid.rows.len() {
-                                grid.rows.remove(sheet.cursor_row);
-                                grid.loaded_rows = grid.loaded_rows.saturating_sub(1);
-                            }
-                            sheet
-                                .pending_batch
-                                .queue_delete_row(grid.sheet_id, sheet.cursor_row);
-                            sheet.last_edit_at = Some(Instant::now());
-                        }
-                    }
-                    self.toast_info("Deleted row (auto-saving)");
-                }
-            }
-            KeyCode::Char('m') if !in_comments => {
-                if !self.offline {
-                    let merged = if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                        sheet.merge_selection()
                     } else {
-                        false
-                    };
-                    if merged {
-                        self.toast_info("Merged range (auto-saving)");
-                    } else {
-                        self.toast_info("Select a multi-cell range (`v`) to merge");
+                        self.toast_info("Nothing to redo");
                     }
                 }
-            }
-            KeyCode::Char('M') if !in_comments => {
-                if !self.offline {
-                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                        sheet.unmerge_selection();
-                    }
-                    self.toast_info("Unmerged selection (auto-saving)");
-                }
-            }
-            KeyCode::Char('E') if !in_comments => {
-                if !self.offline {
-                    if let ActiveView::Sheet(sheet) = &self.active_view {
-                        let r = sheet.cursor_row;
-                        let c = sheet.cursor_col;
-                        let existing = sheet
-                            .workbook
-                            .active()
-                            .and_then(|g| g.cell(r, c))
-                            .and_then(|cd| cd.note.as_deref())
-                            .unwrap_or("");
-                        self.text_prompt.open_for(
-                            "Edit Cell Note",
-                            "Note text (empty clears note)",
-                            existing,
-                            PromptPurpose::SheetCellNote { row: r, col: c },
-                        );
-                    }
-                }
-            }
-            KeyCode::Char('+') if !in_comments => {
-                if !self.offline {
-                    self.text_prompt.open_for(
-                        "Add New Worksheet Tab",
-                        "Sheet title...",
-                        "",
-                        PromptPurpose::SheetAddTab,
-                    );
-                }
-            }
-            KeyCode::Char('R') if !in_comments => {
-                if !self.offline {
-                    if let ActiveView::Sheet(sheet) = &self.active_view {
-                        let cur = sheet
-                            .workbook
-                            .active()
-                            .map(|g| g.title.as_str())
-                            .unwrap_or("");
-                        self.text_prompt.open_for(
-                            "Rename Worksheet Tab",
-                            "New tab title...",
-                            cur,
-                            PromptPurpose::SheetRenameTab,
-                        );
-                    }
-                }
-            }
-            KeyCode::Char('X') if !in_comments => {
-                if !self.offline {
-                    let deleted = if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                        if sheet.workbook.sheets.len() <= 1 {
-                            false
-                        } else if let Some(grid) = sheet.workbook.active() {
-                            let sid = grid.sheet_id;
-                            sheet.pending_batch.queue_delete_sheet(sid);
-                            sheet.last_edit_at = Some(Instant::now());
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if deleted {
-                        self.spawn_flush_active_sheet();
-                    } else {
-                        self.toast_warning("Cannot delete the only worksheet tab");
-                    }
-                }
-            }
-            KeyCode::Char('/') => {
-                self.page_search_active = true;
-                self.page_search_input.clear();
-                self.page_search_input.set_mode(ViMode::Insert);
-            }
-            KeyCode::Char('n') => {
-                if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    sheet.next_search_match(true);
-                }
-            }
-            KeyCode::Char('N') => {
-                if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    sheet.next_search_match(false);
-                }
-            }
-            KeyCode::Char('c') => {
-                if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    let val = sheet
-                        .workbook
-                        .active()
-                        .map(|g| g.display_value(sheet.cursor_row, sheet.cursor_col))
-                        .unwrap_or_default();
-                    let q = if val.trim().is_empty() {
-                        None
-                    } else {
-                        Some(val)
-                    };
-                    self.comment_modal.open_new(q);
-                }
-            }
-            KeyCode::Char('C') => {
-                self.comment_modal.open_new(None);
-            }
-            KeyCode::Char('r') if in_comments => {
-                if let ActiveView::Sheet(sheet) = &self.active_view {
-                    if let Some(c) = sheet.selected_comment() {
-                        self.comment_modal
-                            .open_reply(c.id.clone(), c.author.display().to_string());
-                    }
-                }
-            }
-            KeyCode::Char('e') if in_comments => {
-                if let ActiveView::Sheet(sheet) = &self.active_view {
-                    if let Some(c) = sheet.selected_comment() {
-                        self.comment_modal.open_edit(c.id.clone(), &c.content);
-                    }
-                }
-            }
-            KeyCode::Char('x') if in_comments => {
-                let target = if let ActiveView::Sheet(sheet) = &self.active_view {
-                    sheet
-                        .selected_comment()
-                        .cloned()
-                        .map(|c| (sheet.file.id.clone(), c))
-                } else {
-                    None
-                };
-                if let Some((fid, comment)) = target {
-                    self.toggle_resolve_selected_comment(fid, comment);
-                }
-            }
-            KeyCode::Char('f') => {
-                if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    sheet.comment_filter = sheet.comment_filter.cycle();
-                    sheet.recompute_comment_views(me.as_ref());
-                    let label = sheet.comment_filter.label();
-                    self.toast_info(format!("Comments filter: {label}"));
-                }
-            }
-            KeyCode::Char('S') => {
-                if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    sheet.comment_sort = sheet.comment_sort.toggle();
-                    sheet.recompute_comment_views(me.as_ref());
-                    let label = sheet.comment_sort.label();
-                    self.toast_info(format!("Comments sort: {label}"));
-                }
-            }
-            KeyCode::Char('P') if !in_comments => {
-                if let ActiveView::Sheet(sheet) = &self.active_view {
-                    let file = sheet.file.clone();
-                    self.open_sharing_modal(file);
-                }
-            }
-            KeyCode::Char('I') => {
-                // TODO: External $EDITOR TSV bulk edit deferred by design.
-                self.toast_info("External $EDITOR mode is not enabled yet (TODO)");
             }
             _ => {}
         }
@@ -4838,6 +6064,9 @@ impl App {
             || (self.blink_ticks / 7).is_multiple_of(2);
         let filter_counts_and_cfg = match &self.active_view {
             ActiveView::Doc(doc) => Some((doc.comment_cfg, doc.compute_filter_counts(me.as_ref()))),
+            ActiveView::Sheet(sheet) => {
+                Some((sheet.comment_cfg, sheet.compute_filter_counts(me.as_ref())))
+            }
             _ => None,
         };
 
@@ -4845,12 +6074,16 @@ impl App {
             let full = frame.area();
             let buf = frame.buffer_mut();
 
-            let page_search_h = if self.page_search_active { 3 } else { 0 };
+            let bottom_prompt_h = if self.page_search_active || self.sheet_goto_active {
+                3
+            } else {
+                0
+            };
             let layout = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Min(1),
-                    Constraint::Length(page_search_h),
+                    Constraint::Length(bottom_prompt_h),
                     Constraint::Length(2),
                 ])
                 .split(full);
@@ -4917,14 +6150,36 @@ impl App {
                     desired_cursor = ed_cur;
                 }
                 ActiveView::Sheet(sheet) => {
-                    render_sheet_page(layout[0], buf, sheet, now);
+                    render_sheet_page(
+                        layout[0],
+                        buf,
+                        sheet,
+                        spinner_tick,
+                        theme_mode == ThemeMode::Light,
+                        now,
+                        &mut self.hyperlinks,
+                    );
                     if sheet.cell_editor.open {
-                        desired_cursor = sheet.cell_editor.render(full, buf);
+                        desired_cursor = sheet.cell_editor.render_anchored(
+                            sheet.grid_screen_rect,
+                            sheet.active_cell_screen_rect,
+                            buf,
+                        );
                     }
                 }
             }
 
-            if self.page_search_active && layout[1].height >= 3 {
+            if self.sheet_goto_active && layout[1].height >= 3 {
+                let block = Block::default()
+                    .title(" : Go To Cell / Range / Tab (Enter: jump · Esc: cancel) ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(theme::focused_border_style())
+                    .style(Style::default().bg(ratatui::style::Color::Reset));
+                let inner = block.inner(layout[1]);
+                block.render(layout[1], buf);
+                desired_cursor = self.sheet_goto_input.render(inner, buf, true);
+            } else if self.page_search_active && layout[1].height >= 3 {
                 let block = Block::default()
                     .title(" Search (live filter · Enter: jump · Esc: cancel) ")
                     .borders(Borders::ALL)
@@ -4972,6 +6227,21 @@ impl App {
             if self.insert_table_modal.open {
                 self.insert_table_modal.render(full, buf);
             }
+            if self.sheet_tabs_modal.open {
+                self.sheet_tabs_modal.render(full, buf);
+            }
+            if self.dropdown_picker_modal.open {
+                self.dropdown_picker_modal.render(full, buf);
+            }
+            if self.sheet_format_modal.open {
+                self.sheet_format_modal.render(full, buf);
+            }
+            if self.sheet_table_modal.open {
+                self.sheet_table_modal.render(full, buf);
+            }
+            if self.cell_note_modal.open {
+                desired_cursor = self.cell_note_modal.render(full, buf);
+            }
             if self.conflict_modal.open {
                 self.conflict_modal.render(full, buf);
             }
@@ -5016,11 +6286,13 @@ impl App {
                 &self.active_view,
                 ActiveView::Sheet(s) if s.cell_editor.open
             ) || self.comment_modal.open
+                || self.cell_note_modal.open
                 || self.text_prompt.open
                 || self.hyperlink_modal.open
                 || self.create_modal.open
                 || self.search_active
-                || self.page_search_active);
+                || self.page_search_active
+                || self.sheet_goto_active);
         let appearance = if modal_insert {
             CursorAppearance::ModalInsertBar
         } else if let ActiveView::Doc(d) = &self.active_view {
@@ -5239,30 +6511,51 @@ impl App {
                     .active()
                     .map(|g| g.title.as_str())
                     .unwrap_or("Sheet");
+                let mode_lbl = if sheet.editing { "EDIT" } else { "VIEW" };
+                let count_str = sheet
+                    .count_prefix
+                    .map(|n| format!(" · {n}_"))
+                    .unwrap_or_default();
+                let a1 = format_cell_a1(sheet.cursor_row, sheet.cursor_col);
                 self.footer.summary = format!(
-                    "Sheet · {} · [{tab_name}] · R{}C{}",
+                    "Sheet · {} · [{tab_name}] · {a1} · {mode_lbl}{count_str}",
                     sheet.file.name,
-                    sheet.cursor_row + 1,
-                    sheet.cursor_col + 1
                 );
                 self.footer.hints = if sheet.pane_mode == SheetPaneMode::CommentsSplit {
                     vec![
                         KeyHint::enabled("Tab", "Layout"),
-                        KeyHint::enabled("r", "Reply"),
-                        KeyHint::enabled("x", "Resolve"),
-                        KeyHint::enabled("f", "Filter"),
-                        KeyHint::enabled("S", "Sort"),
+                        KeyHint::enabled("J/K", "Thread"),
+                        KeyHint::enabled("n/p", "Msg"),
+                        KeyHint::enabled("r/i", "Reply/Edit"),
+                        KeyHint::enabled("D/X", "Resolve/Del"),
+                        KeyHint::enabled("C", "Filter"),
+                        KeyHint::enabled("t/T", "Fold"),
+                        KeyHint::enabled("Enter", "Jump"),
                         KeyHint::enabled("Esc", esc_label),
+                    ]
+                } else if sheet.editing {
+                    vec![
+                        KeyHint::enabled("Enter/i", "Edit Cell"),
+                        KeyHint::enabled("b", "Format"),
+                        KeyHint::enabled("t", "Table/Sort"),
+                        KeyHint::enabled("Ctrl+K", "Link"),
+                        KeyHint::enabled("N", "Note"),
+                        KeyHint::enabled("y/p/d", "Yank/Paste/Cut"),
+                        KeyHint::enabled("u/Ctrl+R", "Undo/Redo"),
+                        KeyHint::enabled("Ctrl+S", "Save"),
+                        KeyHint::enabled("M", "Viewing"),
+                        KeyHint::enabled("Ctrl+Q", "Discard"),
                     ]
                 } else {
                     vec![
-                        KeyHint::enabled("i/Enter", "Edit"),
-                        KeyHint::enabled("y/p", "Yank/Paste"),
-                        KeyHint::enabled("u/Ctrl+R", "Undo/Redo"),
-                        KeyHint::enabled("Ctrl+S", "Save"),
-                        KeyHint::enabled("[/]/+", "Tabs"),
-                        KeyHint::enabled("Tab", "Comments"),
-                        KeyHint::enabled("E", "Note"),
+                        KeyHint::enabled("M/Enter", "Edit"),
+                        KeyHint::enabled("I", "$EDITOR"),
+                        KeyHint::enabled(":", "GoTo"),
+                        KeyHint::enabled("o/</>", "Tabs"),
+                        KeyHint::enabled("W/|/=", "Wrap/Div/Fx"),
+                        KeyHint::enabled("[/]", "Col Width"),
+                        KeyHint::enabled("J/K/Tab", "Comments"),
+                        KeyHint::enabled("O/p", "Links/Share"),
                         KeyHint::enabled("Esc", esc_label),
                     ]
                 };
@@ -5306,15 +6599,19 @@ impl App {
                     self.spawn_flush_active_sheet();
                 }
             }
-            PromptPurpose::SheetRenameTab => {
+            PromptPurpose::SheetRenameTab { sheet_id } => {
                 if !value.is_empty() {
                     if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                        if let Some(grid) = sheet.workbook.active_mut() {
-                            let sid = grid.sheet_id;
+                        if let Some(grid) = sheet
+                            .workbook
+                            .sheets
+                            .iter_mut()
+                            .find(|g| g.sheet_id == sheet_id)
+                        {
                             grid.title = value.clone();
-                            sheet.pending_batch.queue_rename_sheet(sid, &value);
-                            sheet.last_edit_at = Some(Instant::now());
                         }
+                        sheet.pending_batch.queue_rename_sheet(sheet_id, &value);
+                        sheet.last_edit_at = Some(Instant::now());
                     }
                     self.spawn_flush_active_sheet();
                 }
@@ -5890,38 +7187,198 @@ impl App {
         });
     }
 
-    fn spawn_flush_active_sheet(&mut self) {
+    /// Cleanly suspends TUI, exports the active worksheet populated matrix to a temp `.tsv` via
+    /// RFC4180 encoding, launches `$VISUAL` / `$EDITOR` / `nvim +{row+1}`, restores TUI + Kitty
+    /// image cache, diffs cell-by-cell against the original matrix, and flushes ONLY changed cells!
+    async fn run_external_sheet_editor_roundtrip(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        req: PendingExternalSheetEditor,
+    ) {
+        let (orig_matrix, tab_title) = match &self.active_view {
+            ActiveView::Sheet(sheet) if sheet.file.id == req.file_id => {
+                let Some(grid) = sheet.workbook.sheets.get(req.sheet_idx) else {
+                    return;
+                };
+                let max_r = grid.last_populated_row().max(req.cursor_row);
+                let max_c = grid.last_populated_col().max(req.cursor_col);
+                let mut rows = Vec::with_capacity(max_r + 1);
+                for r in 0..=max_r {
+                    let mut row = Vec::with_capacity(max_c + 1);
+                    for c in 0..=max_c {
+                        row.push(grid.editable_value(r, c));
+                    }
+                    rows.push(row);
+                }
+                (rows, grid.title.clone())
+            }
+            _ => return,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "gdocs-dash-sheet-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_millis()
+        ));
+        if let Err(err) = std::fs::create_dir_all(&tmp_dir) {
+            self.toast_error(format!("Failed to create temp TSV dir: {err}"));
+            return;
+        }
+        let mut used = HashSet::new();
+        let base_name = sanitize_tab_filename(&tab_title, req.sheet_idx, &mut used);
+        let tsv_name = base_name.trim_end_matches(".md").to_string() + ".tsv";
+        let tsv_path = tmp_dir.join(tsv_name);
+        let tsv_content = encode_tsv_rfc4180(&orig_matrix);
+        if let Err(err) = std::fs::write(&tsv_path, &tsv_content) {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            self.toast_error(format!("Failed to write temp TSV: {err}"));
+            return;
+        }
+
+        // Suspend TUI cleanly
+        let kitty_kbd = is_kitty();
+        {
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(b"\x1b[0 q\x1b]112\x07");
+            let _ = delete_kitty_images(&mut stdout);
+            if kitty_kbd {
+                let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
+            }
+            let _ = crossterm::execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
+            let _ = disable_raw_mode();
+            let _ = stdout.flush();
+        }
+        self.last_cursor_appearance = CursorAppearance::Default;
+
+        // Launch `$VISUAL` -> `$EDITOR` -> `nvim +{row+1}`
+        let (bin, extra_args) = resolve_external_editor();
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.args(&extra_args);
+        cmd.arg(format!("+{}", req.cursor_row + 1));
+        cmd.arg(&tsv_path);
+
+        let status_res = cmd
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status();
+
+        // Restore TUI cleanly + invalidate Kitty image transmission state
+        {
+            let mut stdout = io::stdout();
+            let _ = enable_raw_mode();
+            let _ = crossterm::execute!(stdout, EnterAlternateScreen, EnableMouseCapture);
+            if kitty_kbd {
+                let _ = crossterm::execute!(
+                    stdout,
+                    PushKeyboardEnhancementFlags(
+                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    )
+                );
+            }
+            let _ = stdout.flush();
+        }
+        for img in self.loaded_images.values_mut() {
+            img.transmitted = false;
+            img.virtual_placement = None;
+        }
+        self.last_zoom_payload = None;
+        let _ = terminal.clear();
+
+        let edited_raw = std::fs::read_to_string(&tsv_path).ok();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        match status_res {
+            Ok(st) if st.success() => {}
+            Ok(st) => {
+                self.toast_warning(format!("Editor exited with status {st}; skipping TSV sync"));
+                return;
+            }
+            Err(err) => {
+                self.toast_error(format!("Failed to launch `{bin}`: {err}"));
+                return;
+            }
+        }
+
+        let Some(edited) = edited_raw else {
+            return;
+        };
+        let new_matrix = parse_tsv_rfc4180(&edited);
+        let max_rows = orig_matrix.len().max(new_matrix.len());
+        let mut diffs: Vec<(usize, usize, String)> = Vec::new();
+        for r in 0..max_rows {
+            let old_row = orig_matrix.get(r).map(Vec::as_slice).unwrap_or(&[]);
+            let new_row = new_matrix.get(r).map(Vec::as_slice).unwrap_or(&[]);
+            let max_cols = old_row.len().max(new_row.len());
+            for c in 0..max_cols {
+                let old_v = old_row.get(c).map(String::as_str).unwrap_or("");
+                let new_v = new_row.get(c).map(String::as_str).unwrap_or("");
+                if old_v != new_v {
+                    diffs.push((r, c, new_v.to_string()));
+                }
+            }
+        }
+
+        if diffs.is_empty() {
+            self.toast_info("No TSV cell changes detected");
+            return;
+        }
+        let n = diffs.len();
+        if let ActiveView::Sheet(sheet) = &mut self.active_view {
+            if sheet.file.id == req.file_id {
+                sheet.apply_cell_edits(diffs);
+            }
+        }
+        self.toast_info(format!("Syncing {n} changed cell(s) from $EDITOR..."));
+        self.spawn_flush_active_sheet();
+    }
+
+    fn dispatch_sheet_batch(&mut self, file_id: String, snapshot: SheetPendingBatch) {
         if self.offline {
             self.toast_warning("Offline mode — cannot save to Google Sheets");
+            if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                if sheet.file.id == file_id {
+                    sheet.pending_batch.merge_from(snapshot);
+                }
+            }
             return;
         }
         let Some(clients) = self.clients.clone() else {
             return;
         };
-        let ActiveView::Sheet(sheet) = &mut self.active_view else {
-            return;
-        };
-        if sheet.saving || sheet.pending_batch.is_empty() {
+        let reload_needed = snapshot.needs_reload();
+        let (values, structs) = snapshot.to_api_payload();
+        if values.is_empty() && structs.is_empty() {
             return;
         }
-        let (values, structs) = sheet.pending_batch.drain();
-        let reload_needed = !structs.is_empty();
-        sheet.saving = true;
-        sheet.last_edit_at = None;
-        let file_id = sheet.file.id.clone();
+
+        if let ActiveView::Sheet(sheet) = &mut self.active_view {
+            if sheet.file.id == file_id {
+                sheet.saving = true;
+                sheet.last_edit_at = None;
+            }
+        }
 
         let tx = self.bg_tx.clone();
         self.in_flight += 1;
         tokio::spawn(async move {
             if !structs.is_empty() {
                 if let Err(err) = clients.sheets.batch_update(&file_id, structs).await {
-                    let _ = tx.send(BgEvent::ApiError(format!("Sheet structural save: {err:#}")));
+                    let _ = tx.send(BgEvent::SheetBatchFailed {
+                        file_id,
+                        batch: Box::new(snapshot),
+                        error: format!("Sheet structural save: {err:#}"),
+                    });
                     return;
                 }
             }
             if !values.is_empty() {
                 if let Err(err) = clients.sheets.values_batch_update(&file_id, values).await {
-                    let _ = tx.send(BgEvent::ApiError(format!("Sheet values save: {err:#}")));
+                    let _ = tx.send(BgEvent::SheetBatchFailed {
+                        file_id,
+                        batch: Box::new(snapshot),
+                        error: format!("Sheet values save: {err:#}"),
+                    });
                     return;
                 }
             }
@@ -5930,6 +7387,41 @@ impl App {
                 reload_needed,
             });
         });
+    }
+
+    fn spawn_flush_active_sheet(&mut self) {
+        let (file_id, snapshot) = match &mut self.active_view {
+            ActiveView::Sheet(sheet) => {
+                if sheet.saving || sheet.failed_batch.is_some() || sheet.pending_batch.is_empty() {
+                    return;
+                }
+                (sheet.file.id.clone(), sheet.pending_batch.take_all())
+            }
+            _ => return,
+        };
+        self.dispatch_sheet_batch(file_id, snapshot);
+    }
+
+    fn retry_failed_sheet_flush(&mut self) {
+        let (file_id, mut batch) = match &mut self.active_view {
+            ActiveView::Sheet(sheet) => {
+                if sheet.saving {
+                    return;
+                }
+                let Some((failed, _)) = sheet.failed_batch.take() else {
+                    return;
+                };
+                (sheet.file.id.clone(), failed)
+            }
+            _ => return,
+        };
+        if let ActiveView::Sheet(sheet) = &mut self.active_view {
+            if !sheet.pending_batch.is_empty() {
+                batch.merge_from(sheet.pending_batch.take_all());
+            }
+        }
+        self.toast_info("Retrying failed sheet save...");
+        self.dispatch_sheet_batch(file_id, batch);
     }
 
     fn open_sharing_modal(&mut self, file: DriveFile) {
@@ -6446,54 +7938,113 @@ fn sheet_help_sections() -> Vec<HelpSection> {
         HelpSection::new(
             "Google Sheets Navigation",
             vec![
-                HelpEntry::new("h / j / k / l", "Move active cell"),
-                HelpEntry::new("0 / $ / gg / G", "Row/sheet edges"),
-                HelpEntry::new("Ctrl+d / Ctrl+u", "Jump 15 rows down / up"),
-                HelpEntry::new("[ / ] / gt / gT", "Switch worksheet tabs"),
-                HelpEntry::new("v", "Toggle Visual range selection"),
-                HelpEntry::new("W", "Toggle cell wrap / horizontal overflow"),
-                HelpEntry::new("/ / n / N", "Search cells & jump matches"),
                 HelpEntry::new(
-                    "O / y / Y",
-                    "Link picker / Yank TSV / Copy Markdown [Title](url)",
+                    "[count] h / j / k / l",
+                    "Move active cell (merge-aware, skips hidden rows/cols)",
                 ),
                 HelpEntry::new(
-                    "Ctrl+o",
-                    "Pop sheet into new kmux tab & return to Dashboard",
+                    "w / b / { / }",
+                    "Excel block jumps (next/prev populated edge)",
+                ),
+                HelpEntry::new(
+                    "0 / ^ / $ / gg / [n]G",
+                    "Row start, first non-empty, row end, top, bottom/row N",
+                ),
+                HelpEntry::new(
+                    "u / d / Ctrl+u / Ctrl+d",
+                    "Viewport half-page scroll (Ctrl+b/f / PgUp/Dn full page)",
+                ),
+                HelpEntry::new(":", "Go-To prompt (:C34, :A1:D10 visual, :'Tab'!B2, :42)"),
+                HelpEntry::new(
+                    "o / < / > / gt / gT",
+                    "Searchable Tabs modal (add/rename/delete) & tab switch",
+                ),
+                HelpEntry::new(
+                    "W / | / =",
+                    "Toggle multi-line wrap (4 lines) / dividers / raw formulas",
+                ),
+                HelpEntry::new(
+                    "[ / ]",
+                    "Widen / narrow active col ±4 (Comments: resize split)",
+                ),
+                HelpEntry::new(
+                    "/ / n / N",
+                    "Live incremental search (cells + notes) & jump matches",
+                ),
+                HelpEntry::new(
+                    "v",
+                    "Visual range selection (live Count/Sum/Avg/Min/Max stats)",
+                ),
+                HelpEntry::new(
+                    "O / B / y / Y / R",
+                    "Links / Browser / Yank TSV / Cell deep-link / Refresh",
+                ),
+                HelpEntry::new(
+                    "p / z / Ctrl+S / Ctrl+o",
+                    "Share / Snooze / Star (Viewing) / Pop out to new kmux tab",
                 ),
             ],
         ),
         HelpSection::new(
-            "Editing & Structure",
+            "WYSIWYG Editing, Structure & $EDITOR",
             vec![
-                HelpEntry::new("i / Enter", "Open floating multi-line cell editor"),
                 HelpEntry::new(
-                    "Shift+Enter / Tab / Esc",
-                    "Newline / Save+Right / Save+Stay in editor",
+                    "M / I",
+                    "Toggle Viewing ↔ Editing / External $EDITOR TSV bulk edit",
                 ),
-                HelpEntry::new("y / p / x", "Yank / Paste (auto A1 formula shift) / Clear"),
-                HelpEntry::new("u / Ctrl+R / Ctrl+S", "Undo / Redo / Flush batch now"),
-                HelpEntry::new("o / D / m / M", "Insert row / Delete row / Merge / Unmerge"),
                 HelpEntry::new(
-                    "E / + / R / X",
-                    "Cell note / Add tab / Rename tab / Delete tab",
+                    "Enter / i / a / I / s / F2",
+                    "Cell-anchored editor (Enter toggles Checkbox / opens Dropdown)",
+                ),
+                HelpEntry::new(
+                    "Shift+Enter / Tab / Esc / Ctrl+C",
+                    "Newline / Save+Right / Save+Stay / Cancel edit cleanly",
+                ),
+                HelpEntry::new(
+                    "b / Ctrl+I / Ctrl+K",
+                    "Format menu (bold/italic/strike/align/fills) / Italic / Link",
+                ),
+                HelpEntry::new(
+                    "t",
+                    "Table menu (rows/cols, merge/unmerge, sort asc/desc, freeze)",
+                ),
+                HelpEntry::new("N", "Multi-line Cell Note editor (Ctrl+S save)"),
+                HelpEntry::new(
+                    "y / p / d / x",
+                    "Yank TSV / Paste (A1 formula shift) / Cut / Clear",
+                ),
+                HelpEntry::new(
+                    "u / Ctrl+R / Ctrl+S / Ctrl+Q",
+                    "Undo / Redo / Save or Retry / Discard session or failed batch",
                 ),
             ],
         ),
         HelpSection::new(
-            "Comments & Cell Notes",
+            "Comments Sidebar",
             vec![
                 HelpEntry::new(
                     "Tab / Shift+Tab",
                     "Cycle Grid (split) → Comments → Grid (full)",
                 ),
-                HelpEntry::new("c / C", "New cell-quoted comment / sheet comment"),
-                HelpEntry::new("r / e / x", "Reply / Edit / Resolve-Reopen (in Comments)"),
-                HelpEntry::new("f / S", "Cycle filter / Toggle sort"),
-                HelpEntry::new("P", "Sharing & Permissions modal"),
                 HelpEntry::new(
-                    "Esc",
-                    "Back to Dashboard (or Exit / Restart in single-file mode)",
+                    "J / K",
+                    "Select next / prev comment thread from either column",
+                ),
+                HelpEntry::new(
+                    "C / c",
+                    "Comment Filter & Sort modal / New comment (cell quote)",
+                ),
+                HelpEntry::new(
+                    "r / i / D / X",
+                    "Reply / Edit own / Resolve-Reopen / Delete own (confirm)",
+                ),
+                HelpEntry::new(
+                    "n / p / e / E / t / T",
+                    "Step messages, expand long messages, fold thread / all",
+                ),
+                HelpEntry::new(
+                    "Enter / Esc",
+                    "Jump to anchored cell & focus Grid / Back (or Exit)",
                 ),
             ],
         ),

@@ -11,8 +11,8 @@ use crate::model::sheet::{GoogleSpreadsheet, GridData};
 
 const SHEETS_API_BASE: &str = "https://sheets.googleapis.com/v4";
 
-const META_FIELDS: &str = "spreadsheetId,properties(title,locale,timeZone),sheets(properties(sheetId,title,index,gridProperties(rowCount,columnCount,frozenRowCount,frozenColumnCount),tabColor),merges)";
-const CHUNK_FIELDS: &str = "spreadsheetId,sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue,effectiveValue,formattedValue,effectiveFormat(backgroundColor,backgroundColorStyle,textFormat,horizontalAlignment,wrapStrategy),note,hyperlink)),columnMetadata(pixelSize)))";
+const META_FIELDS: &str = "spreadsheetId,properties(title,locale,timeZone),sheets(properties(sheetId,title,index,hidden,gridProperties(rowCount,columnCount,frozenRowCount,frozenColumnCount),tabColor,tabColorStyle),merges,basicFilter.range,charts(chartId,spec.title))";
+const CHUNK_FIELDS: &str = "spreadsheetId,sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue,effectiveValue,formattedValue,effectiveFormat(backgroundColor,backgroundColorStyle,textFormat(foregroundColorStyle,foregroundColor,bold,italic,underline,strikethrough,link),horizontalAlignment,wrapStrategy,borders(top.style,bottom.style,left.style,right.style)),note,hyperlink,dataValidation,chipRuns,textFormatRuns)),rowMetadata(pixelSize,hiddenByUser,hiddenByFilter),columnMetadata(pixelSize,hiddenByUser,hiddenByFilter)))";
 
 #[derive(Debug, Clone)]
 pub struct SheetsClient {
@@ -66,7 +66,7 @@ impl SheetsClient {
                 .row_count
                 .min(initial_rows)
                 .max(1);
-            let max_col = first.properties.grid_properties.column_count.clamp(1, 52);
+            let max_col = first.properties.grid_properties.column_count.clamp(1, 80);
             if let Ok(grid_data) = self
                 .get_sheet_chunk(spreadsheet_id, &first.properties.title, 1, max_row, max_col)
                 .await

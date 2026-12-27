@@ -1,4 +1,5 @@
-//! Google Sheets A1 notation helpers and automatic relative formula reference shifting.
+//! Google Sheets A1 notation helpers, Go-To parser, RFC4180 TSV codec, and exact relative
+//! formula reference shifting (with `#REF!` underflow and quoted-sheet/string protection).
 
 use regex::Regex;
 use std::sync::OnceLock;
@@ -36,6 +37,21 @@ pub fn format_cell_a1(row: usize, col: usize) -> String {
     format!("{}{}", col_index_to_letters(col), row + 1)
 }
 
+/// Parse a single A1 cell address like `"C34"` or `"$B$2"` into 0-based `(row, col)`.
+pub fn parse_cell_a1(token: &str) -> Option<(usize, usize)> {
+    let s = token.trim().replace('$', "");
+    let letter_len = s.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    if letter_len == 0 || letter_len > 3 || letter_len == s.len() {
+        return None;
+    }
+    let col = letters_to_col_index(&s[..letter_len])?;
+    let row_1based: usize = s[letter_len..].parse().ok()?;
+    if row_1based == 0 || col > 18_277 {
+        return None;
+    }
+    Some((row_1based - 1, col))
+}
+
 /// Format a qualified range for Google Sheets API v4 (e.g., `'Q1 Budget'!A1:C5`).
 pub fn format_sheet_range_a1(
     sheet_title: &str,
@@ -56,24 +72,123 @@ pub fn format_sheet_range_a1(
     }
 }
 
+/// Target parsed from the `:` Go-To Cell/Range/Tab prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GotoTarget {
+    /// Jump to 0-based `(row, col)` (optionally switching to `sheet_idx`).
+    Cell {
+        sheet_idx: Option<usize>,
+        row: usize,
+        col: usize,
+    },
+    /// Jump and select Visual range `(r1, c1)..=(r2, c2)` (optionally switching to `sheet_idx`).
+    Range {
+        sheet_idx: Option<usize>,
+        r1: usize,
+        c1: usize,
+        r2: usize,
+        c2: usize,
+    },
+    /// Jump to 0-based `row` on current column (`:42`).
+    Row(usize),
+}
+
+/// Parse `:C34`, `:A1:D10`, `:'Tab'!B2`, `:Tab!A1:C5`, or `:42`.
+pub fn parse_goto_target(input: &str, sheet_names: &[String]) -> Option<GotoTarget> {
+    let raw = input.trim().trim_start_matches(':').trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    // Pure 1-based row number (`:42`)
+    if raw.chars().all(|c| c.is_ascii_digit()) {
+        let r1: usize = raw.parse().ok()?;
+        if r1 >= 1 {
+            return Some(GotoTarget::Row(r1 - 1));
+        }
+        return None;
+    }
+
+    // Split optional sheet prefix before `!` (handling single-quoted `'Tab Name'!B2`)
+    let (sheet_idx, addr_part) = if let Some(rest) = raw.strip_prefix('\'') {
+        let mut sheet_name = String::new();
+        let mut chars = rest.char_indices().peekable();
+        let mut bang_after = None;
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\'' {
+                if let Some(&(_, '\'')) = chars.peek() {
+                    chars.next();
+                    sheet_name.push('\'');
+                } else {
+                    bang_after = Some(idx + 1);
+                    break;
+                }
+            } else {
+                sheet_name.push(ch);
+            }
+        }
+        let pos = bang_after?;
+        let after_quote = rest[pos..].strip_prefix('!')?;
+        let idx = find_sheet_idx(&sheet_name, sheet_names)?;
+        (Some(idx), after_quote.trim())
+    } else if let Some((sname, after)) = raw.split_once('!') {
+        let idx = find_sheet_idx(sname.trim(), sheet_names)?;
+        (Some(idx), after.trim())
+    } else {
+        (None, raw)
+    };
+
+    if let Some((left, right)) = addr_part.split_once(':') {
+        let (r1, c1) = parse_cell_a1(left)?;
+        let (r2, c2) = parse_cell_a1(right)?;
+        return Some(GotoTarget::Range {
+            sheet_idx,
+            r1: r1.min(r2),
+            c1: c1.min(c2),
+            r2: r1.max(r2),
+            c2: c1.max(c2),
+        });
+    }
+
+    let (row, col) = parse_cell_a1(addr_part)?;
+    Some(GotoTarget::Cell {
+        sheet_idx,
+        row,
+        col,
+    })
+}
+
+fn find_sheet_idx(query: &str, sheet_names: &[String]) -> Option<usize> {
+    let ql = query.to_ascii_lowercase();
+    sheet_names
+        .iter()
+        .position(|s| s.to_ascii_lowercase() == ql)
+        .or_else(|| {
+            sheet_names
+                .iter()
+                .position(|s| s.to_ascii_lowercase().starts_with(&ql))
+        })
+}
+
 /// Shift relative A1 cell references in a Google Sheets formula by `(row_delta, col_delta)`.
 ///
 /// - Respects absolute anchors (`$A$1`, `$A1`, `A$1`).
-/// - Handles cell ranges (`A1:C10`) and sheet-qualified refs (`'Summary'!B2`).
-/// - Leaves quoted string literals (`"A1"`) and function names (`LOG10(A1)`) untouched.
+/// - Skips `"..."` double-quoted string literals (`""` escapes), `'...'` single-quoted sheet names
+///   (`'Q1'!B2`, `'A1 Sheet'!B2`), and unquoted sheet prefixes before `!` (`Q1!A1`).
+/// - Skips function names (`LOG10(A1)`), member tokens (`.`), and identifier prefixes/suffixes.
+/// - Emits `#REF!` on negative row/col underflow instead of silently clamping to `A1`.
 pub fn shift_formula_references(formula: &str, row_delta: isize, col_delta: isize) -> String {
     if !formula.starts_with('=') || (row_delta == 0 && col_delta == 0) {
         return formula.to_string();
     }
 
-    // Split formula into string-literal chunks vs code chunks so we never mutate inside "..."
+    // Split formula into verbatim quoted chunks (`"..."` and `'...'`) vs code chunks
     let mut out = String::with_capacity(formula.len() + 8);
     let mut chars = formula.char_indices().peekable();
     let mut code_start = 0usize;
 
     while let Some((idx, ch)) = chars.next() {
-        if ch == '"' {
-            // Flush preceding code chunk
+        if ch == '"' || ch == '\'' {
             if idx > code_start {
                 out.push_str(&shift_code_chunk(
                     &formula[code_start..idx],
@@ -81,16 +196,18 @@ pub fn shift_formula_references(formula: &str, row_delta: isize, col_delta: isiz
                     col_delta,
                 ));
             }
-            // Copy string literal verbatim (handling doubled "" escapes)
+            let quote = ch;
             let lit_start = idx;
             let mut lit_end = formula.len();
             while let Some((j, c2)) = chars.next() {
-                if c2 == '"' {
-                    if let Some(&(_, '"')) = chars.peek() {
-                        chars.next();
-                        continue;
+                if c2 == quote {
+                    if let Some(&(_, c3)) = chars.peek() {
+                        if c3 == quote {
+                            chars.next();
+                            continue;
+                        }
                     }
-                    lit_end = j + 1;
+                    lit_end = j + quote.len_utf8();
                     break;
                 }
             }
@@ -112,10 +229,8 @@ pub fn shift_formula_references(formula: &str, row_delta: isize, col_delta: isiz
 
 fn shift_code_chunk(chunk: &str, row_delta: isize, col_delta: isize) -> String {
     static REF_RE: OnceLock<Regex> = OnceLock::new();
-    let re = REF_RE.get_or_init(|| {
-        // Match optional `$` + 1..=3 letters + optional `$` + 1..=7 digits not preceded by identifier char
-        Regex::new(r"(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]{0,6})").unwrap()
-    });
+    let re =
+        REF_RE.get_or_init(|| Regex::new(r"(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]{0,6})").unwrap());
 
     let bytes = chunk.as_bytes();
     let mut out = String::with_capacity(chunk.len());
@@ -126,14 +241,21 @@ fn shift_code_chunk(chunk: &str, row_delta: isize, col_delta: isize) -> String {
         let start = m.start();
         let end = m.end();
 
-        // Skip if preceded by alphanumeric or underscore (e.g., function name `LOG10` or identifier `VAR_A1`)
-        let prev_is_ident =
-            start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-        // Skip if followed by `(` (function call like `A1(`) or alphanumeric/underscore
-        let next_is_ident_or_call = end < bytes.len()
-            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'(');
+        // Skip if preceded by identifier char or `.`
+        let prev_is_ident = start > 0
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || bytes[start - 1] == b'_'
+                || bytes[start - 1] == b'.');
+        // Skip if followed by `(` (function), `.` (field), `!` (unquoted sheet prefix `Q1!A1`),
+        // or identifier char
+        let next_is_non_ref = end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric()
+                || bytes[end] == b'_'
+                || bytes[end] == b'('
+                || bytes[end] == b'.'
+                || bytes[end] == b'!');
 
-        if prev_is_ident || next_is_ident_or_call {
+        if prev_is_ident || next_is_non_ref {
             continue;
         }
 
@@ -149,31 +271,115 @@ fn shift_code_chunk(chunk: &str, row_delta: isize, col_delta: isize) -> String {
             continue;
         };
         if col_idx > 18_277 {
-            // Beyond Sheets ZZZ limit
             continue;
         }
 
-        let new_col = if col_abs.is_empty() {
-            (col_idx as isize + col_delta).max(0) as usize
+        let new_col_signed = if col_abs.is_empty() {
+            col_idx as isize + col_delta
         } else {
-            col_idx
+            col_idx as isize
         };
-        let new_row = if row_abs.is_empty() {
-            (row_1based as isize - 1 + row_delta).max(0) as usize + 1
+        let new_row_signed = if row_abs.is_empty() {
+            row_1based as isize + row_delta
         } else {
-            row_1based
+            row_1based as isize
         };
 
         out.push_str(&chunk[last..start]);
-        out.push_str(col_abs);
-        out.push_str(&col_index_to_letters(new_col));
-        out.push_str(row_abs);
-        out.push_str(&new_row.to_string());
+        if new_col_signed < 0 || new_row_signed < 1 || new_col_signed > 18_277 {
+            out.push_str("#REF!");
+        } else {
+            out.push_str(col_abs);
+            out.push_str(&col_index_to_letters(new_col_signed as usize));
+            out.push_str(row_abs);
+            out.push_str(&new_row_signed.to_string());
+        }
         last = end;
     }
 
     out.push_str(&chunk[last..]);
     out
+}
+
+// ---------------------------------------------------------------------------
+// RFC4180-Quoted TSV Codec (Yank/Paste & `$EDITOR` Bulk Edit)
+// ---------------------------------------------------------------------------
+
+/// Encode a 2D matrix into RFC4180-quoted TSV (quoting cells with `\t`, `\n`, `\r`, or `"`).
+pub fn encode_tsv_rfc4180(rows: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    for (r_idx, row) in rows.iter().enumerate() {
+        if r_idx > 0 {
+            out.push('\n');
+        }
+        for (c_idx, cell) in row.iter().enumerate() {
+            if c_idx > 0 {
+                out.push('\t');
+            }
+            if cell.contains(['\t', '\n', '\r', '"']) {
+                out.push('"');
+                out.push_str(&cell.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(cell);
+            }
+        }
+    }
+    out
+}
+
+/// Parse RFC4180-quoted TSV back into a 2D matrix (preserving embedded newlines & tabs inside quotes).
+pub fn parse_tsv_rfc4180(input: &str) -> Vec<Vec<String>> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else {
+            match ch {
+                '"' if field.is_empty() => {
+                    in_quotes = true;
+                }
+                '\t' => {
+                    cur_row.push(std::mem::take(&mut field));
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    cur_row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut cur_row));
+                }
+                '\n' => {
+                    cur_row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut cur_row));
+                }
+                other => field.push(other),
+            }
+        }
+    }
+
+    if !field.is_empty() || !cur_row.is_empty() {
+        cur_row.push(field);
+        rows.push(cur_row);
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -192,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn formula_shifting_respects_anchors_strings_and_functions() {
+    fn formula_shifting_handles_quoted_sheets_unquoted_sheets_strings_and_underflow_ref() {
         assert_eq!(
             shift_formula_references("=SUM(B2:B10)+$A$1+$C2+D$4", 2, 1),
             "=SUM(C4:C12)+$A$1+$C4+E$4"
@@ -201,9 +407,62 @@ mod tests {
             shift_formula_references(r#"=IF(A1>0, "A1 ok", LOG10(B2))"#, 1, 2),
             r#"=IF(C2>0, "A1 ok", LOG10(D3))"#
         );
+        // Quoted sheet name containing an A1-like token ('A1 Sheet'!B2) and unquoted Q1!A1!
         assert_eq!(
-            shift_formula_references("='Summary'!A2*B2", 3, 0),
-            "='Summary'!A5*B5"
+            shift_formula_references("='A1 Sheet'!B2 + Q1!A1", 2, 1),
+            "='A1 Sheet'!C4 + Q1!B3"
         );
+        // Negative row/col underflow MUST emit #REF!, never clamp!
+        assert_eq!(shift_formula_references("=A1+B2", -1, 0), "=#REF!+B1");
+        assert_eq!(shift_formula_references("=A2+B2", 0, -1), "=#REF!+A2");
+        // Dot member token skipped
+        assert_eq!(shift_formula_references("=A1.B2+C3", 1, 0), "=A1.B2+C4");
+    }
+
+    #[test]
+    fn goto_parser_handles_cell_range_tab_and_row() {
+        let tabs = vec!["Overview".into(), "Q1 Budget".into()];
+        assert_eq!(
+            parse_goto_target(":C34", &tabs),
+            Some(GotoTarget::Cell {
+                sheet_idx: None,
+                row: 33,
+                col: 2
+            })
+        );
+        assert_eq!(
+            parse_goto_target("A1:D10", &tabs),
+            Some(GotoTarget::Range {
+                sheet_idx: None,
+                r1: 0,
+                c1: 0,
+                r2: 9,
+                c2: 3
+            })
+        );
+        assert_eq!(
+            parse_goto_target("'Q1 Budget'!B2", &tabs),
+            Some(GotoTarget::Cell {
+                sheet_idx: Some(1),
+                row: 1,
+                col: 1
+            })
+        );
+        assert_eq!(parse_goto_target("42", &tabs), Some(GotoTarget::Row(41)));
+    }
+
+    #[test]
+    fn rfc4180_tsv_roundtrips_multiline_tabs_and_quotes() {
+        let matrix = vec![
+            vec![
+                "Line 1\nLine 2".into(),
+                "Has\tTab".into(),
+                "Say \"Hi\"".into(),
+            ],
+            vec!["Plain".into(), "=SUM(A1:A2)".into(), "".into()],
+        ];
+        let encoded = encode_tsv_rfc4180(&matrix);
+        let decoded = parse_tsv_rfc4180(&encoded);
+        assert_eq!(decoded, matrix);
     }
 }

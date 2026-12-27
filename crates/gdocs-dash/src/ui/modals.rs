@@ -636,7 +636,7 @@ impl SnoozeModal {
 pub enum PromptPurpose {
     DocLink,
     SheetAddTab,
-    SheetRenameTab,
+    SheetRenameTab { sheet_id: i64 },
     SheetCellNote { row: usize, col: usize },
 }
 
@@ -1606,5 +1606,975 @@ impl InsertTableModal {
             )),
         ];
         Paragraph::new(lines).render(inner, buf);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Searchable Worksheet Tabs Modal (`o` on SheetPage)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct SheetTabEntry {
+    pub idx: usize,
+    pub sheet_id: i64,
+    pub title: String,
+    pub cols: usize,
+    pub rows: usize,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SheetTabsModalAction {
+    None,
+    Close,
+    Switch(usize),
+    AddTab,
+    RenameTab {
+        sheet_id: i64,
+        current_title: String,
+    },
+    RequestDeleteTab {
+        sheet_id: i64,
+        title: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SheetTabsModal {
+    pub open: bool,
+    pub entries: Vec<SheetTabEntry>,
+    pub current_idx: usize,
+    pub cursor: usize,
+    pub search_active: bool,
+    pub query: String,
+}
+
+impl SheetTabsModal {
+    pub fn open_with(&mut self, entries: Vec<SheetTabEntry>, current_idx: usize) {
+        self.open = true;
+        self.entries = entries;
+        self.current_idx = current_idx;
+        self.cursor = current_idx.min(self.entries.len().saturating_sub(1));
+        self.search_active = false;
+        self.query.clear();
+    }
+
+    fn filtered(&self) -> Vec<&SheetTabEntry> {
+        let q = self.query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            self.entries.iter().collect()
+        } else {
+            self.entries
+                .iter()
+                .filter(|e| e.title.to_ascii_lowercase().contains(&q))
+                .collect()
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> SheetTabsModalAction {
+        if !self.open {
+            return SheetTabsModalAction::None;
+        }
+        if self.search_active {
+            match key.code {
+                KeyCode::Esc => {
+                    self.search_active = false;
+                    self.query.clear();
+                    self.cursor = 0;
+                }
+                KeyCode::Enter => {
+                    self.search_active = false;
+                }
+                KeyCode::Backspace => {
+                    self.query.pop();
+                    self.cursor = 0;
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.query.push(c);
+                    self.cursor = 0;
+                }
+                _ => {}
+            }
+            return SheetTabsModalAction::None;
+        }
+
+        let vis = self.filtered();
+        let len = vis.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') => {
+                self.open = false;
+                SheetTabsModalAction::Close
+            }
+            KeyCode::Char('/') => {
+                self.search_active = true;
+                SheetTabsModalAction::None
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if len > 0 {
+                    self.cursor = (self.cursor + 1).min(len - 1);
+                }
+                SheetTabsModalAction::None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.cursor = self.cursor.saturating_sub(1);
+                SheetTabsModalAction::None
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.cursor = 0;
+                SheetTabsModalAction::None
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.cursor = len.saturating_sub(1);
+                SheetTabsModalAction::None
+            }
+            KeyCode::Enter => {
+                if let Some(e) = vis.get(self.cursor) {
+                    let idx = e.idx;
+                    self.open = false;
+                    SheetTabsModalAction::Switch(idx)
+                } else {
+                    SheetTabsModalAction::None
+                }
+            }
+            KeyCode::Char('a') => {
+                self.open = false;
+                SheetTabsModalAction::AddTab
+            }
+            KeyCode::Char('r') => {
+                if let Some(e) = vis.get(self.cursor) {
+                    let sid = e.sheet_id;
+                    let title = e.title.clone();
+                    self.open = false;
+                    SheetTabsModalAction::RenameTab {
+                        sheet_id: sid,
+                        current_title: title,
+                    }
+                } else {
+                    SheetTabsModalAction::None
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(e) = vis.get(self.cursor) {
+                    let sid = e.sheet_id;
+                    let title = e.title.clone();
+                    self.open = false;
+                    SheetTabsModalAction::RequestDeleteTab {
+                        sheet_id: sid,
+                        title,
+                    }
+                } else {
+                    SheetTabsModalAction::None
+                }
+            }
+            _ => SheetTabsModalAction::None,
+        }
+    }
+
+    pub fn render(&self, area: Rect, buf: &mut Buffer) {
+        if !self.open {
+            return;
+        }
+        let rect = centered_fixed_rect(64, 18, area);
+        Clear.render(rect, buf);
+        let block = Block::default()
+            .title(Span::styled(
+                format!(" \u{f021b} Worksheet Tabs ({}) ", self.entries.len()),
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_alignment(Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::focused_border_style())
+            .style(Style::default().bg(Color::Reset));
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+        if inner.height < 5 || inner.width < 24 {
+            return;
+        }
+
+        let vis = self.filtered();
+        let list_h = usize::from(inner.height.saturating_sub(3));
+        let start = if self.cursor >= list_h && list_h > 0 {
+            self.cursor + 1 - list_h
+        } else {
+            0
+        };
+
+        let mut lines = Vec::new();
+        if self.search_active || !self.query.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("  / ", Style::default().fg(theme::MOCHA_YELLOW)),
+                Span::styled(self.query.clone(), theme::text_style()),
+                if self.search_active {
+                    Span::styled("█", Style::default().fg(theme::MOCHA_BLUE))
+                } else {
+                    Span::raw("")
+                },
+            ]));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "  Press / to filter tabs",
+                theme::dim_style(),
+            )));
+        }
+
+        for (vi, e) in vis.iter().enumerate().skip(start).take(list_h) {
+            let sel = vi == self.cursor;
+            let row_bg = if sel {
+                theme::MOCHA_SURFACE0
+            } else {
+                Color::Reset
+            };
+            let mut spans = vec![
+                Span::styled(
+                    if sel { " ▶ " } else { "   " },
+                    Style::default()
+                        .fg(theme::MOCHA_BLUE)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{}: {}", e.idx + 1, e.title),
+                    if sel {
+                        Style::default()
+                            .fg(theme::MOCHA_TEXT)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        theme::text_style().bg(row_bg)
+                    },
+                ),
+            ];
+            if e.idx == self.current_idx {
+                spans.push(Span::styled(
+                    " (current)",
+                    Style::default().fg(theme::MOCHA_GREEN).bg(row_bg),
+                ));
+            }
+            if e.hidden {
+                spans.push(Span::styled(
+                    " [hidden]",
+                    Style::default().fg(theme::MOCHA_OVERLAY1).bg(row_bg),
+                ));
+            }
+            spans.push(Span::styled(
+                format!("  {}×{}", e.cols, e.rows),
+                theme::dim_style().bg(row_bg),
+            ));
+            lines.push(Line::from(spans));
+        }
+
+        Paragraph::new(lines).render(
+            Rect::new(
+                inner.x,
+                inner.y,
+                inner.width,
+                inner.height.saturating_sub(1),
+            ),
+            buf,
+        );
+        Paragraph::new(Line::from(Span::styled(
+            "Enter Switch · / Search · a Add · r Rename · x Delete · Esc Close",
+            theme::dim_style(),
+        )))
+        .render(
+            Rect::new(
+                inner.x + 1,
+                inner.y + inner.height.saturating_sub(1),
+                inner.width.saturating_sub(2),
+                1,
+            ),
+            buf,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dropdown Picker Modal (`Enter` on a ONE_OF_LIST cell in Editing mode)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropdownPickerAction {
+    None,
+    Cancel,
+    Select {
+        row: usize,
+        col: usize,
+        value: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DropdownPickerModal {
+    pub open: bool,
+    pub row: usize,
+    pub col: usize,
+    pub options: Vec<String>,
+    pub current_value: String,
+    pub cursor: usize,
+}
+
+impl DropdownPickerModal {
+    pub fn open_for(&mut self, row: usize, col: usize, options: Vec<String>, current: &str) {
+        self.open = true;
+        self.row = row;
+        self.col = col;
+        self.current_value = current.to_string();
+        self.cursor = options
+            .iter()
+            .position(|o| o.eq_ignore_ascii_case(current))
+            .unwrap_or(0);
+        self.options = options;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> DropdownPickerAction {
+        if !self.open {
+            return DropdownPickerAction::None;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.open = false;
+                DropdownPickerAction::Cancel
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !self.options.is_empty() {
+                    self.cursor = (self.cursor + 1) % self.options.len();
+                }
+                DropdownPickerAction::None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if !self.options.is_empty() {
+                    self.cursor = (self.cursor + self.options.len() - 1) % self.options.len();
+                }
+                DropdownPickerAction::None
+            }
+            KeyCode::Char(d @ '1'..='9') => {
+                let idx = (d as u8 - b'1') as usize;
+                if let Some(val) = self.options.get(idx).cloned() {
+                    self.open = false;
+                    DropdownPickerAction::Select {
+                        row: self.row,
+                        col: self.col,
+                        value: val,
+                    }
+                } else {
+                    DropdownPickerAction::None
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(val) = self.options.get(self.cursor).cloned() {
+                    self.open = false;
+                    DropdownPickerAction::Select {
+                        row: self.row,
+                        col: self.col,
+                        value: val,
+                    }
+                } else {
+                    self.open = false;
+                    DropdownPickerAction::Cancel
+                }
+            }
+            _ => DropdownPickerAction::None,
+        }
+    }
+
+    pub fn render(&self, area: Rect, buf: &mut Buffer) {
+        if !self.open {
+            return;
+        }
+        let h = (self.options.len() as u16 + 4).clamp(6, 16);
+        let rect = centered_fixed_rect(48, h, area);
+        Clear.render(rect, buf);
+        let block = Block::default()
+            .title(Span::styled(
+                " ▾ Choose Dropdown Value ",
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_alignment(Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::focused_border_style())
+            .style(Style::default().bg(Color::Reset));
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+        if inner.height < 3 || inner.width < 16 {
+            return;
+        }
+
+        let vis_h = usize::from(inner.height.saturating_sub(1));
+        let start = if self.cursor >= vis_h && vis_h > 0 {
+            self.cursor + 1 - vis_h
+        } else {
+            0
+        };
+        let mut lines = Vec::new();
+        for (i, opt) in self.options.iter().enumerate().skip(start).take(vis_h) {
+            let sel = i == self.cursor;
+            let bg = if sel {
+                theme::MOCHA_SURFACE0
+            } else {
+                Color::Reset
+            };
+            let hotkey = if i < 9 {
+                format!("[{}] ", i + 1)
+            } else {
+                "    ".to_string()
+            };
+            let cur_mark = if opt.eq_ignore_ascii_case(&self.current_value) {
+                " \u{f00c}"
+            } else {
+                ""
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if sel { " ▶ " } else { "   " },
+                    Style::default().fg(theme::MOCHA_BLUE).bg(bg),
+                ),
+                Span::styled(
+                    hotkey,
+                    Style::default()
+                        .fg(theme::MOCHA_PEACH)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(opt.clone(), theme::text_style().bg(bg)),
+                Span::styled(cur_mark, Style::default().fg(theme::MOCHA_GREEN).bg(bg)),
+            ]));
+        }
+        Paragraph::new(lines).render(
+            Rect::new(
+                inner.x,
+                inner.y,
+                inner.width,
+                inner.height.saturating_sub(1),
+            ),
+            buf,
+        );
+        Paragraph::new(Line::from(Span::styled(
+            " 1-9 / Enter: Select · j/k: Move · Esc: Cancel",
+            theme::dim_style(),
+        )))
+        .render(
+            Rect::new(
+                inner.x,
+                inner.y + inner.height.saturating_sub(1),
+                inner.width,
+                1,
+            ),
+            buf,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sheet Format Menu Modal (`b` / `B` in Editing mode)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SheetFormatAction {
+    None,
+    Close,
+    ToggleBold,
+    ToggleItalic,
+    ToggleStrike,
+    Align(&'static str),
+    ToggleWrap,
+    SetFill(Option<crate::model::doc::RgbColor>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SheetFormatMenuModal {
+    pub open: bool,
+}
+
+impl SheetFormatMenuModal {
+    pub fn open_menu(&mut self) {
+        self.open = true;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> SheetFormatAction {
+        if !self.open {
+            return SheetFormatAction::None;
+        }
+        use crate::model::doc::RgbColor;
+        let act = match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => SheetFormatAction::Close,
+            KeyCode::Char('b') => SheetFormatAction::ToggleBold,
+            KeyCode::Char('i') => SheetFormatAction::ToggleItalic,
+            KeyCode::Char('s') => SheetFormatAction::ToggleStrike,
+            KeyCode::Char('l') => SheetFormatAction::Align("LEFT"),
+            KeyCode::Char('c') => SheetFormatAction::Align("CENTER"),
+            KeyCode::Char('r') => SheetFormatAction::Align("RIGHT"),
+            KeyCode::Char('w') => SheetFormatAction::ToggleWrap,
+            KeyCode::Char('0') => SheetFormatAction::SetFill(None),
+            // 1-6 soft dark-friendly fill swatches (stored as standard Sheets RGB)
+            KeyCode::Char('1') => SheetFormatAction::SetFill(Some(RgbColor {
+                red: 0.81,
+                green: 0.89,
+                blue: 0.95,
+            })), // Blue
+            KeyCode::Char('2') => SheetFormatAction::SetFill(Some(RgbColor {
+                red: 0.85,
+                green: 0.92,
+                blue: 0.83,
+            })), // Green
+            KeyCode::Char('3') => SheetFormatAction::SetFill(Some(RgbColor {
+                red: 1.0,
+                green: 0.95,
+                blue: 0.80,
+            })), // Yellow
+            KeyCode::Char('4') => SheetFormatAction::SetFill(Some(RgbColor {
+                red: 0.96,
+                green: 0.80,
+                blue: 0.80,
+            })), // Red
+            KeyCode::Char('5') => SheetFormatAction::SetFill(Some(RgbColor {
+                red: 0.85,
+                green: 0.82,
+                blue: 0.91,
+            })), // Mauve
+            KeyCode::Char('6') => SheetFormatAction::SetFill(Some(RgbColor {
+                red: 0.88,
+                green: 0.89,
+                blue: 0.91,
+            })), // Gray
+            _ => return SheetFormatAction::None,
+        };
+        self.open = false;
+        act
+    }
+
+    pub fn render(&self, area: Rect, buf: &mut Buffer) {
+        if !self.open {
+            return;
+        }
+        let rect = centered_fixed_rect(54, 15, area);
+        Clear.render(rect, buf);
+        let block = Block::default()
+            .title(Span::styled(
+                " Cell Formatting ",
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_alignment(Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::focused_border_style())
+            .style(Style::default().bg(Color::Reset));
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+        if inner.height < 10 || inner.width < 28 {
+            return;
+        }
+
+        let lines = vec![
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    "[b]",
+                    Style::default()
+                        .fg(theme::MOCHA_PEACH)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Bold    ", theme::text_style()),
+                Span::styled(
+                    "[i]",
+                    Style::default()
+                        .fg(theme::MOCHA_MAUVE)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Italic    ", theme::text_style()),
+                Span::styled(
+                    "[s]",
+                    Style::default()
+                        .fg(theme::MOCHA_RED)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Strikethrough", theme::text_style()),
+            ]),
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    "[l]",
+                    Style::default()
+                        .fg(theme::MOCHA_BLUE)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Left    ", theme::text_style()),
+                Span::styled(
+                    "[c]",
+                    Style::default()
+                        .fg(theme::MOCHA_BLUE)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Center    ", theme::text_style()),
+                Span::styled(
+                    "[r]",
+                    Style::default()
+                        .fg(theme::MOCHA_BLUE)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Right", theme::text_style()),
+            ]),
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    "[w]",
+                    Style::default()
+                        .fg(theme::MOCHA_TEAL)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Toggle Wrap / Overflow", theme::text_style()),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Fill Swatches:",
+                Style::default()
+                    .fg(theme::MOCHA_SUBTEXT1)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    " 1 Blue ",
+                    Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(theme::MOCHA_BLUE),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    " 2 Green ",
+                    Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(theme::MOCHA_GREEN),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    " 3 Yellow ",
+                    Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(theme::MOCHA_YELLOW),
+                ),
+            ]),
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    " 4 Red  ",
+                    Style::default().fg(theme::MOCHA_CRUST).bg(theme::MOCHA_RED),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    " 5 Mauve ",
+                    Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(theme::MOCHA_MAUVE),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    " 6 Gray   ",
+                    Style::default()
+                        .fg(theme::MOCHA_TEXT)
+                        .bg(theme::MOCHA_SURFACE1),
+                ),
+            ]),
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    "[0]",
+                    Style::default()
+                        .fg(theme::MOCHA_OVERLAY2)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Clear Fill", theme::text_style()),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled("  Esc: Close", theme::dim_style())),
+        ];
+        Paragraph::new(lines).render(inner, buf);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Sheet Table Menu Modal (`t` in Editing mode)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SheetTableMenuAction {
+    None,
+    Close,
+    InsertRowBelow,
+    InsertRowAbove,
+    DeleteRow,
+    InsertColRight,
+    InsertColLeft,
+    DeleteCol,
+    Merge,
+    Unmerge,
+    SortAsc,
+    SortDesc,
+    FreezeRows,
+    FreezeCols,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SheetTableMenuModal {
+    pub open: bool,
+}
+
+impl SheetTableMenuModal {
+    pub fn open_menu(&mut self) {
+        self.open = true;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> SheetTableMenuAction {
+        if !self.open {
+            return SheetTableMenuAction::None;
+        }
+        let act = match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('t') => SheetTableMenuAction::Close,
+            KeyCode::Char('r') => SheetTableMenuAction::InsertRowBelow,
+            KeyCode::Char('R') => SheetTableMenuAction::InsertRowAbove,
+            KeyCode::Char('x') => SheetTableMenuAction::DeleteRow,
+            KeyCode::Char('c') => SheetTableMenuAction::InsertColRight,
+            KeyCode::Char('C') => SheetTableMenuAction::InsertColLeft,
+            KeyCode::Char('X') => SheetTableMenuAction::DeleteCol,
+            KeyCode::Char('m') => SheetTableMenuAction::Merge,
+            KeyCode::Char('u') => SheetTableMenuAction::Unmerge,
+            KeyCode::Char('a') => SheetTableMenuAction::SortAsc,
+            KeyCode::Char('d') => SheetTableMenuAction::SortDesc,
+            KeyCode::Char('f') => SheetTableMenuAction::FreezeRows,
+            KeyCode::Char('F') => SheetTableMenuAction::FreezeCols,
+            _ => return SheetTableMenuAction::None,
+        };
+        self.open = false;
+        act
+    }
+
+    pub fn render(&self, area: Rect, buf: &mut Buffer) {
+        if !self.open {
+            return;
+        }
+        let rect = centered_fixed_rect(54, 17, area);
+        Clear.render(rect, buf);
+        let block = Block::default()
+            .title(Span::styled(
+                " Sheet Structure, Sort & Freeze ",
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_alignment(Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::focused_border_style())
+            .style(Style::default().bg(Color::Reset));
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+        if inner.height < 12 || inner.width < 28 {
+            return;
+        }
+
+        let items = [
+            ("r", "Insert row below", theme::MOCHA_GREEN),
+            ("R", "Insert row above", theme::MOCHA_GREEN),
+            ("x", "Delete current row", theme::MOCHA_RED),
+            ("c", "Insert column right", theme::MOCHA_SAPPHIRE),
+            ("C", "Insert column left", theme::MOCHA_SAPPHIRE),
+            ("X", "Delete current column", theme::MOCHA_RED),
+            ("m", "Merge selected range", theme::MOCHA_MAUVE),
+            ("u", "Unmerge selected range", theme::MOCHA_PEACH),
+            (
+                "a",
+                "Sort range ascending (by cursor col)",
+                theme::MOCHA_TEAL,
+            ),
+            (
+                "d",
+                "Sort range descending (by cursor col)",
+                theme::MOCHA_TEAL,
+            ),
+            (
+                "f",
+                "Freeze / unfreeze rows up to cursor",
+                theme::MOCHA_BLUE,
+            ),
+            (
+                "F",
+                "Freeze / unfreeze cols up to cursor",
+                theme::MOCHA_BLUE,
+            ),
+        ];
+
+        let mut lines: Vec<Line<'static>> = items
+            .iter()
+            .map(|(k, lbl, col)| {
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("[{k}]"),
+                        Style::default().fg(*col).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled((*lbl).to_string(), theme::text_style()),
+                ])
+            })
+            .collect();
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Esc / t: Close",
+            theme::dim_style(),
+        )));
+        Paragraph::new(lines).render(inner, buf);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Line Cell Note Modal (`N` in Editing mode)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CellNoteModalAction {
+    None,
+    Cancel,
+    RequestDiscard,
+    Save {
+        row: usize,
+        col: usize,
+        note: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CellNoteModal {
+    pub open: bool,
+    pub row: usize,
+    pub col: usize,
+    pub cell_a1: String,
+    pub input: ViInput,
+    initial_note: String,
+}
+
+impl Default for CellNoteModal {
+    fn default() -> Self {
+        Self {
+            open: false,
+            row: 0,
+            col: 0,
+            cell_a1: String::new(),
+            input: ViInput::new(true, ViMode::Insert)
+                .with_placeholder("Enter cell note (empty clears note)..."),
+            initial_note: String::new(),
+        }
+    }
+}
+
+impl CellNoteModal {
+    pub fn open_for(&mut self, row: usize, col: usize, cell_a1: String, existing: &str) {
+        self.open = true;
+        self.row = row;
+        self.col = col;
+        self.cell_a1 = cell_a1;
+        self.initial_note = existing.to_string();
+        self.input.set_text(existing);
+        self.input.set_mode(ViMode::Insert);
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub fn has_changes(&self) -> bool {
+        self.input.text() != self.initial_note
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> CellNoteModalAction {
+        if !self.open {
+            return CellNoteModalAction::None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('s') {
+            self.open = false;
+            return CellNoteModalAction::Save {
+                row: self.row,
+                col: self.col,
+                note: self.input.text().trim_end().to_string(),
+            };
+        }
+        if ctrl && key.code == KeyCode::Char('c') {
+            if self.has_changes() {
+                return CellNoteModalAction::RequestDiscard;
+            }
+            self.open = false;
+            return CellNoteModalAction::Cancel;
+        }
+        if key.code == KeyCode::Esc && self.input.mode() == ViMode::Normal {
+            if self.has_changes() {
+                return CellNoteModalAction::RequestDiscard;
+            }
+            self.open = false;
+            return CellNoteModalAction::Cancel;
+        }
+        match self.input.handle_key(key) {
+            ViAction::Escape => {
+                if self.has_changes() {
+                    CellNoteModalAction::RequestDiscard
+                } else {
+                    self.open = false;
+                    CellNoteModalAction::Cancel
+                }
+            }
+            _ => CellNoteModalAction::None,
+        }
+    }
+
+    pub fn render(&mut self, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
+        if !self.open {
+            return None;
+        }
+        let rect = centered_fixed_rect(64, 13, area);
+        Clear.render(rect, buf);
+        let block = Block::default()
+            .title(Span::styled(
+                format!(" \u{f039e} Cell Note ({}) ", self.cell_a1),
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_alignment(Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::focused_border_style())
+            .style(Style::default().bg(Color::Reset));
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+        if inner.height < 4 || inner.width < 16 {
+            return None;
+        }
+        let input_area = Rect::new(
+            inner.x + 1,
+            inner.y,
+            inner.width.saturating_sub(2),
+            inner.height.saturating_sub(2),
+        );
+        let cursor = self.input.render(input_area, buf, true);
+        Paragraph::new(Line::from(Span::styled(
+            "Ctrl+S: Save Note (empty clears) · Enter: Newline · Esc: Cancel",
+            theme::dim_style(),
+        )))
+        .render(
+            Rect::new(
+                inner.x + 1,
+                inner.y + inner.height.saturating_sub(1),
+                inner.width.saturating_sub(2),
+                1,
+            ),
+            buf,
+        );
+        cursor
     }
 }

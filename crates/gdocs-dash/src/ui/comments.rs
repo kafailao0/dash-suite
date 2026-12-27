@@ -1371,6 +1371,12 @@ pub enum PendingConfirmAction {
     },
     DiscardEditSession,
     DiscardFailedBatch,
+    DeleteSheetTab {
+        sheet_id: i64,
+        title: String,
+    },
+    DiscardSheetEditSession,
+    DiscardSheetFailedBatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
