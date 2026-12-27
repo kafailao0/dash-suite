@@ -1,0 +1,29 @@
+[package]
+name = "cal-dash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Rich Google Calendar terminal dashboard built on dash-ui and dash-auth"
+
+[dependencies]
+dash-auth.workspace = true
+dash-ui.workspace = true
+tokio.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+reqwest.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+anyhow.workspace = true
+regex.workspace = true
+unicode-width.workspace = true
+url.workspace = true
+dirs.workspace = true
+signal-hook.workspace = true
+libc.workspace = true

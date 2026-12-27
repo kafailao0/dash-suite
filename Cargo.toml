@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/cal-dash",
     "crates/dash-auth",
     "crates/dash-ui",
     "crates/drive-dash",

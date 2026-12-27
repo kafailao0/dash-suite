@@ -27,6 +27,7 @@ use url::Url;
 
 pub const SCOPE_GMAIL_MODIFY: &str = "https://www.googleapis.com/auth/gmail.modify";
 pub const SCOPE_GMAIL_SETTINGS_BASIC: &str = "https://www.googleapis.com/auth/gmail.settings.basic";
+pub const SCOPE_CALENDAR: &str = "https://www.googleapis.com/auth/calendar";
 pub const SCOPE_CALENDAR_EVENTS: &str = "https://www.googleapis.com/auth/calendar.events";
 pub const SCOPE_DRIVE: &str = "https://www.googleapis.com/auth/drive";
 pub const SCOPE_DOCUMENTS: &str = "https://www.googleapis.com/auth/documents";
@@ -176,6 +177,11 @@ fn move_secret_file(src: &Path, dst: &Path) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Return `true` when `granted` directly matches or is a strict superset of `required`.
+pub fn scope_satisfies(granted: &str, required: &str) -> bool {
+    granted == required || (granted == SCOPE_CALENDAR && required == SCOPE_CALENDAR_EVENTS)
 }
 
 /// Merge requested OAuth scopes with any existing granted scopes, preserving order and deduplicating.
@@ -383,7 +389,10 @@ impl StoredToken {
     pub fn has_scope(&self, scope: &str) -> bool {
         self.scope
             .as_deref()
-            .map(|s| s.split_whitespace().any(|part| part == scope))
+            .map(|s| {
+                s.split_whitespace()
+                    .any(|part| scope_satisfies(part, scope))
+            })
             .unwrap_or(false)
     }
 
@@ -1115,5 +1124,48 @@ mod tests {
             parse_redirect_input("http://127.0.0.1:8765/?state=wrong&code=4/xyz", "abc").is_err()
         );
         assert!(parse_redirect_input("http://127.0.0.1:8765/?error=access_denied", "abc").is_err());
+    }
+
+    #[tokio::test]
+    async fn calendar_scope_satisfies_calendar_events_superset() {
+        assert!(scope_satisfies(SCOPE_CALENDAR, SCOPE_CALENDAR));
+        assert!(scope_satisfies(SCOPE_CALENDAR, SCOPE_CALENDAR_EVENTS));
+        assert!(scope_satisfies(
+            SCOPE_CALENDAR_EVENTS,
+            SCOPE_CALENDAR_EVENTS
+        ));
+        assert!(!scope_satisfies(SCOPE_CALENDAR_EVENTS, SCOPE_CALENDAR));
+
+        let full_token = StoredToken {
+            access_token: "tok".to_string(),
+            refresh_token: Some("ref".to_string()),
+            token_type: "Bearer".to_string(),
+            expires_at: Utc::now() + Duration::hours(1),
+            scope: Some(format!("{SCOPE_GMAIL_MODIFY} {SCOPE_CALENDAR}")),
+        };
+        assert!(full_token.has_scope(SCOPE_CALENDAR));
+        assert!(full_token.has_scope(SCOPE_CALENDAR_EVENTS));
+        assert!(full_token.has_all_scopes(&[
+            SCOPE_GMAIL_MODIFY.to_string(),
+            SCOPE_CALENDAR_EVENTS.to_string(),
+        ]));
+
+        let events_only = StoredToken {
+            scope: Some(SCOPE_CALENDAR_EVENTS.to_string()),
+            ..full_token.clone()
+        };
+        assert!(events_only.has_scope(SCOPE_CALENDAR_EVENTS));
+        assert!(!events_only.has_scope(SCOPE_CALENDAR));
+
+        let base = std::env::temp_dir().join(format!("dash-auth-cal-scope-{}", generate_state()));
+        let paths = GoogleAuthPaths::from_xdg_config(base.clone(), None);
+        save_client_credentials_from_pair(&paths, "cid", "sec").unwrap();
+        full_token.save(&paths.token_file).unwrap();
+
+        let tm = TokenManager::load(&paths.client_secret_file, &paths.token_file).unwrap();
+        assert!(tm.has_scope(SCOPE_CALENDAR).await);
+        assert!(tm.has_scope(SCOPE_CALENDAR_EVENTS).await);
+        assert!(!tm.has_scope(SCOPE_DRIVE).await);
+        let _ = fs::remove_dir_all(&base);
     }
 }
