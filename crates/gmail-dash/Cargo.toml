@@ -8,6 +8,7 @@ readme.workspace = true
 description = "Terminal dashboard for Gmail built on dash-ui"
 
 [dependencies]
+dash-auth.workspace = true
 dash-ui.workspace = true
 tokio.workspace = true
 ratatui.workspace = true

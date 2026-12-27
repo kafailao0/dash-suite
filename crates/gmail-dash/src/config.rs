@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use dash_auth::{expand_tilde, sanitize_account_name, GoogleAuthPaths};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -12,6 +13,7 @@ pub const DEFAULT_BADGE_TAB: &str = "Primary";
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub account: Option<String>,
+    pub auth: GoogleAuthPaths,
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
@@ -25,6 +27,9 @@ pub struct AppPaths {
 impl AppPaths {
     /// Resolve XDG paths using `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`
     /// with `~/.config`, `~/.local/share`, and `~/.cache` fallbacks.
+    ///
+    /// Also moves legacy `$XDG_CONFIG_HOME/gmail-dash/{client_secret,token}.json` into
+    /// the unified `$XDG_CONFIG_HOME/dash-suite/google/` store on first run.
     pub fn resolve(account: Option<&str>) -> Result<Self> {
         let home = dirs::home_dir().context("could not determine home directory")?;
 
@@ -41,7 +46,9 @@ impl AppPaths {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".cache"));
 
-        Ok(Self::from_roots(xdg_config, xdg_data, xdg_cache, account))
+        let paths = Self::from_roots(xdg_config, xdg_data, xdg_cache, account);
+        let _ = paths.auth.migrate_from_legacy_gmail();
+        Ok(paths)
     }
 
     /// Construct `AppPaths` from explicit XDG base directories (useful for testing).
@@ -51,6 +58,7 @@ impl AppPaths {
         xdg_cache: PathBuf,
         account: Option<&str>,
     ) -> Self {
+        let auth = GoogleAuthPaths::from_xdg_config(xdg_config.clone(), account);
         let clean_account = account
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "default")
@@ -70,13 +78,14 @@ impl AppPaths {
         };
 
         let config_file = config_dir.join("config.toml");
-        let token_file = config_dir.join("token.json");
+        let token_file = auth.token_file.clone();
         let state_file = data_dir.join("state.json");
         let cache_file = cache_dir.join("cache.json");
         let attachments_dir = cache_dir.join("attachments");
 
         Self {
             account: clean_account,
+            auth,
             config_dir,
             data_dir,
             cache_dir,
@@ -90,6 +99,7 @@ impl AppPaths {
 
     /// Create all required application directories if they do not exist.
     pub fn ensure_dirs(&self) -> Result<()> {
+        self.auth.ensure_dir()?;
         for dir in [
             &self.config_dir,
             &self.data_dir,
@@ -101,18 +111,6 @@ impl AppPaths {
         }
         Ok(())
     }
-}
-
-fn sanitize_account_name(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 /// Configuration for a single Gmail tab/view.
@@ -279,11 +277,25 @@ impl Config {
     }
 
     /// Resolve `client_secret_path`, expanding leading `~/` and falling back to
-    /// `$XDG_CONFIG_HOME/gmail-dash/client_secret.json`.
+    /// the unified `$XDG_CONFIG_HOME/dash-suite/google/client_secret.json`.
+    ///
+    /// If `config.toml` still points to the legacy `$XDG_CONFIG_HOME/gmail-dash/client_secret.json`
+    /// that was auto-moved to `dash-suite/google/`, transparently returns the unified path.
     pub fn resolved_client_secret_path(&self, paths: &AppPaths) -> PathBuf {
         match &self.client_secret_path {
-            Some(p) => expand_tilde(p),
-            None => paths.config_dir.join("client_secret.json"),
+            Some(p) => {
+                let expanded = expand_tilde(p);
+                let legacy = paths.config_dir.join("client_secret.json");
+                if expanded == legacy
+                    && !expanded.exists()
+                    && paths.auth.client_secret_file.exists()
+                {
+                    paths.auth.client_secret_file.clone()
+                } else {
+                    expanded
+                }
+            }
+            None => paths.auth.client_secret_file.clone(),
         }
     }
 
@@ -322,17 +334,6 @@ impl Config {
         }
         scopes
     }
-}
-
-fn expand_tilde(path: &Path) -> PathBuf {
-    if let Some(s) = path.to_str() {
-        if let Some(rest) = s.strip_prefix("~/") {
-            if let Some(home) = dirs::home_dir() {
-                return home.join(rest);
-            }
-        }
-    }
-    path.to_path_buf()
 }
 
 #[cfg(test)]

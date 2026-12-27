@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/dash-auth",
     "crates/dash-ui",
     "crates/gmail-dash",
     "crates/keep-dash",
@@ -14,6 +15,7 @@ repository = "https://github.com/kafailao0/dash-suite"
 readme = "README.md"
 
 [workspace.dependencies]
+dash-auth = { path = "crates/dash-auth" }
 dash-ui = { path = "crates/dash-ui" }
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"

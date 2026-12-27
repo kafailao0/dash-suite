@@ -32,8 +32,8 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 
 use crate::auth::{
-    save_client_credentials_from_json, save_client_credentials_from_pair, start_login_session,
-    ClientCredentials, TokenManager, SCOPE_GMAIL_SETTINGS_BASIC,
+    load_token_manager, save_client_credentials_from_json, save_client_credentials_from_pair,
+    start_login_session, ClientCredentials, SCOPE_GMAIL_SETTINGS_BASIC,
 };
 use crate::cache::CacheStore;
 use crate::calendar::{CalendarClient, RsvpStatus};
@@ -275,7 +275,7 @@ impl App {
         let (gmail, calendar, drive, people, auth_warning) = if offline {
             (None, None, None, None, None)
         } else {
-            match TokenManager::load(&config, &paths) {
+            match load_token_manager(&config, &paths) {
                 Ok(tm) => (
                     Some(GmailClient::new(tm.clone())),
                     Some(CalendarClient::new(tm.clone(), config.enable_calendar)),
@@ -3624,7 +3624,7 @@ impl App {
             AppEvent::LoginCompleted => {
                 self.login_task = None;
                 self.login_manual_tx = None;
-                match TokenManager::load(&self.config, &self.paths) {
+                match load_token_manager(&self.config, &self.paths) {
                     Ok(tm) => {
                         self.gmail = Some(GmailClient::new(tm.clone()));
                         self.calendar =
