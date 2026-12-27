@@ -700,14 +700,23 @@ impl App {
         let parent_items = self.visible_parent_items();
         let parent_active_id = self.active_tab().stack.last().map(|s| s.id.clone());
 
-        // Adjust scroll to keep cursor visible
-        let list_rows = self.layout.current_list_rows.max(1);
+        // Adjust scroll to keep cursor visible and clamp empty bottom space
+        let list_rows = if self.layout.current_list_rows > 0 {
+            self.layout.current_list_rows
+        } else {
+            terminal
+                .size()
+                .map(|s| usize::from(s.height.saturating_sub(5)).max(1))
+                .unwrap_or(20)
+        };
+        let max_scroll = items.len().saturating_sub(list_rows);
         let scroll = if let Some(ref mut s) = self.search {
             if cursor < s.scroll {
                 s.scroll = cursor;
             } else if cursor >= s.scroll + list_rows {
                 s.scroll = cursor + 1 - list_rows;
             }
+            s.scroll = s.scroll.min(max_scroll);
             s.scroll
         } else {
             let tab = self.active_tab_mut();
@@ -716,6 +725,7 @@ impl App {
             } else if cursor >= tab.scroll + list_rows {
                 tab.scroll = cursor + 1 - list_rows;
             }
+            tab.scroll = tab.scroll.min(max_scroll);
             tab.scroll
         };
 
