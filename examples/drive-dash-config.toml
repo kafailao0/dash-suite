@@ -1,0 +1,35 @@
+# Example configuration for drive-dash (~/.config/drive-dash/config.toml)
+#
+# Google OAuth credentials are shared automatically with gmail-dash at:
+#   ~/.config/dash-suite/google/client_secret.json
+#   ~/.config/dash-suite/google/token.json
+
+# Optional override for OAuth client_secret.json path
+# client_secret_path = "~/.config/dash-suite/google/client_secret.json"
+
+# Local loopback port for OAuth login flow
+oauth_port = 8765
+
+# Default directory for file downloads (`s`)
+download_dir = "~/Downloads"
+
+# File & folder icon style: "nerd" (default), "unicode", or "ascii"
+icons = "nerd"
+
+# Enable Kitty graphics inline preview for images, PDFs, and Slides thumbnails
+inline_images = true
+
+# Disk cache cap in megabytes (~/.cache/drive-dash/blobs)
+cache_max_mb = 200
+
+# Optional external editor override for `e` edit-and-sync-back (defaults to $VISUAL -> $EDITOR -> nvim)
+# editor = "nvim"
+
+# Optional browser opener override for `O` (defaults to xdg-open / open)
+# open_command = "xdg-open"
+
+[export_formats]
+# Preferred default export format when downloading Google Workspace native files
+docs = "pdf"     # pdf | docx | md | txt
+sheets = "xlsx"  # xlsx | csv | pdf
+slides = "pdf"   # pdf | pptx | txt
