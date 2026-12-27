@@ -425,6 +425,31 @@ impl DriveClient {
         Ok(parsed.into_model())
     }
 
+    /// `DELETE /drive/v3/files/{fileId}/comments/{commentId}/replies/{replyId}`
+    pub async fn delete_reply(
+        &self,
+        file_id: &str,
+        comment_id: &str,
+        reply_id: &str,
+    ) -> Result<()> {
+        let auth = self.bearer().await?;
+        let resp = self
+            .http
+            .delete(format!(
+                "{DRIVE_API_BASE}/files/{file_id}/comments/{comment_id}/replies/{reply_id}"
+            ))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .context("Drive replies.delete request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format_google_api_error("Drive", status, &body));
+        }
+        Ok(())
+    }
+
     /// `GET /drive/v3/files/{fileId}/permissions`
     pub async fn list_permissions(&self, file_id: &str) -> Result<Vec<DrivePermission>> {
         let auth = self.bearer().await?;

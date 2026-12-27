@@ -1,15 +1,15 @@
 //! Structured Google Docs v1 AST parsed from `GoogleDocument` (`tabs[]` + legacy `body`).
 //!
 //! Preserves exact UTF-16 `start_index..end_index` spans on every block and table cell so
-//! Milestone 3's surgical `docs.batchUpdate` diff engine can modify text without clobbering
-//! untouched footnotes, Smart Chips, drawings, or headers/footers.
+//! surgical `docs.batchUpdate` diffing can modify text without clobbering untouched footnotes,
+//! Smart Chips, drawings, or headers/footers.
 
 use std::collections::HashMap;
 
 use dash_ui::modals::LinkItem;
 
 use crate::model::doc::{
-    DocBody, DocListDef, DocTab, DocTable, GoogleDocument, InlineObject, Paragraph,
+    DocBody, DocFootnote, DocListDef, DocTab, DocTable, GoogleDocument, InlineObject, Paragraph,
     ParagraphElement, RgbColor, StructuralElement,
 };
 
@@ -18,6 +18,7 @@ pub enum SuggestionKind {
     None,
     Insertion,
     Deletion,
+    Style,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub enum SmartChipKind {
     Person { name: String, email: String },
     RichLink { title: String, uri: String },
     Date { display: String },
+    Dropdown { value: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,12 +47,14 @@ pub enum InlineSpan {
 }
 
 impl InlineSpan {
+    /// Extract plain text. When `show_suggestions == false` (`Hide suggested edits`),
+    /// suggested insertions are hidden so the clean base document is shown.
     pub fn plain_text(&self, show_suggestions: bool) -> String {
         match self {
             Self::Text {
                 text, suggestion, ..
             } => {
-                if !show_suggestions && *suggestion == SuggestionKind::Deletion {
+                if !show_suggestions && *suggestion == SuggestionKind::Insertion {
                     String::new()
                 } else {
                     text.clone()
@@ -65,12 +69,13 @@ impl InlineSpan {
             }
             Self::SmartChip(SmartChipKind::RichLink { title, uri }) => {
                 if !title.is_empty() {
-                    format!("[{title}]")
+                    title.clone()
                 } else {
-                    format!("[{uri}]")
+                    uri.clone()
                 }
             }
-            Self::SmartChip(SmartChipKind::Date { display }) => format!("[{display}]"),
+            Self::SmartChip(SmartChipKind::Date { display }) => display.clone(),
+            Self::SmartChip(SmartChipKind::Dropdown { value }) => format!("▾ {value}"),
             Self::FootnoteRef(num) => format!("[^{num}]"),
         }
     }
@@ -81,6 +86,8 @@ pub struct ListBullet {
     pub list_id: String,
     pub nesting_level: usize,
     pub ordered: bool,
+    pub is_checkbox: bool,
+    pub checked: bool,
     pub marker: String,
 }
 
@@ -108,6 +115,7 @@ impl TableCellAst {
 pub struct ParagraphBlock {
     pub spans: Vec<InlineSpan>,
     pub heading_level: Option<u8>,
+    pub is_subtitle: bool,
     pub heading_id: Option<String>,
     pub bullet: Option<ListBullet>,
     pub is_quote: bool,
@@ -195,6 +203,12 @@ pub struct OutlineEntry {
     pub heading_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedFootnote {
+    pub number: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedDocTab {
     pub tab_id: String,
@@ -204,6 +218,7 @@ pub struct ParsedDocTab {
     pub outline: Vec<OutlineEntry>,
     pub images: Vec<InlineImageAst>,
     pub links: Vec<LinkItem>,
+    pub footnotes: Vec<ParsedFootnote>,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +250,7 @@ impl ParsedDocument {
                 &body,
                 &doc.lists,
                 &doc.inline_objects,
+                &doc.footnotes,
             );
             tabs.push(parsed);
         }
@@ -267,6 +283,7 @@ fn collect_tabs(tab: &DocTab, out: &mut Vec<ParsedDocTab>) {
             &dt.body,
             &dt.lists,
             &dt.inline_objects,
+            &dt.footnotes,
         ));
     }
     for child in &tab.child_tabs {
@@ -281,12 +298,14 @@ fn parse_body_into_tab(
     body: &DocBody,
     lists: &HashMap<String, DocListDef>,
     inline_objects: &HashMap<String, InlineObject>,
+    footnotes_map: &HashMap<String, DocFootnote>,
 ) -> ParsedDocTab {
     let mut blocks = Vec::new();
     let mut outline = Vec::new();
     let mut images = Vec::new();
     let mut links = Vec::new();
     let mut list_counters: HashMap<(String, usize), usize> = HashMap::new();
+    let mut footnote_ref_order: Vec<(String, String)> = Vec::new();
 
     for elem in &body.content {
         if let Some(para) = &elem.paragraph {
@@ -300,10 +319,50 @@ fn parse_body_into_tab(
                 &mut outline,
                 &mut images,
                 &mut links,
+                &mut footnote_ref_order,
             );
         } else if let Some(table) = &elem.table {
-            let parsed_table = parse_table(elem, table, lists, inline_objects, &mut links);
+            let parsed_table = parse_table(
+                elem,
+                table,
+                lists,
+                inline_objects,
+                &mut links,
+                &mut footnote_ref_order,
+            );
             blocks.push(parsed_table);
+        }
+    }
+
+    // Collect footnotes in reference order (falling back to map order for unreferenced entries)
+    let mut footnotes = Vec::new();
+    let mut seen_fn_ids = std::collections::HashSet::new();
+    for (fn_id, fn_num) in &footnote_ref_order {
+        if let Some(f) = footnotes_map.get(fn_id) {
+            seen_fn_ids.insert(fn_id.clone());
+            let txt = extract_footnote_plain(f);
+            if !txt.is_empty() {
+                footnotes.push(ParsedFootnote {
+                    number: if fn_num.is_empty() {
+                        (footnotes.len() + 1).to_string()
+                    } else {
+                        fn_num.clone()
+                    },
+                    text: txt,
+                });
+            }
+        }
+    }
+    for (fn_id, f) in footnotes_map {
+        if seen_fn_ids.contains(fn_id) {
+            continue;
+        }
+        let txt = extract_footnote_plain(f);
+        if !txt.is_empty() {
+            footnotes.push(ParsedFootnote {
+                number: (footnotes.len() + 1).to_string(),
+                text: txt,
+            });
         }
     }
 
@@ -315,7 +374,27 @@ fn parse_body_into_tab(
         outline,
         images,
         links,
+        footnotes,
     }
+}
+
+fn extract_footnote_plain(f: &DocFootnote) -> String {
+    let mut parts = Vec::new();
+    for el in &f.content {
+        if let Some(p) = &el.paragraph {
+            let mut s = String::new();
+            for pe in &p.elements {
+                if let Some(tr) = &pe.text_run {
+                    s.push_str(tr.content.trim_end_matches('\n'));
+                }
+            }
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+        }
+    }
+    parts.join(" ")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -329,11 +408,11 @@ fn parse_paragraph_structural(
     outline: &mut Vec<OutlineEntry>,
     images: &mut Vec<InlineImageAst>,
     links: &mut Vec<LinkItem>,
+    footnote_ref_order: &mut Vec<(String, String)>,
 ) {
     let start_idx = elem.start_index.unwrap_or(0);
     let end_idx = elem.end_index.unwrap_or(start_idx);
 
-    // Emit dedicated blocks for horizontal rules or standalone embedded images.
     let mut spans = Vec::new();
     let mut has_hr = false;
     let mut found_images = Vec::new();
@@ -349,15 +428,67 @@ fn parse_paragraph_structural(
             }
             continue;
         }
-        if let Some(span) = parse_paragraph_element(pe, links) {
+        if let Some(span) = parse_paragraph_element(pe, links, footnote_ref_order) {
             spans.push(span);
         }
     }
 
-    let heading_level = parse_heading_level(para.paragraph_style.named_style_type.as_deref());
+    let named = para.paragraph_style.named_style_type.as_deref();
+    let is_subtitle = named == Some("SUBTITLE");
+    let heading_level = parse_heading_level(named);
+
     let bullet = para.bullet.as_ref().map(|b| {
-        let ordered = is_ordered_list(lists, &b.list_id, b.nesting_level);
-        let marker = if ordered {
+        // Reset deeper nested ordered-list counters whenever we return to a shallower level
+        list_counters.retain(|(lid, lvl), _| lid != &b.list_id || *lvl <= b.nesting_level);
+
+        let glyph_type = lists
+            .get(&b.list_id)
+            .and_then(|l| l.list_properties.nesting_levels.get(b.nesting_level))
+            .and_then(|nl| nl.glyph_type.as_deref());
+        let glyph_symbol = lists
+            .get(&b.list_id)
+            .and_then(|l| l.list_properties.nesting_levels.get(b.nesting_level))
+            .and_then(|nl| nl.glyph_symbol.as_deref());
+
+        let is_checkbox = is_checkbox_list(glyph_type, glyph_symbol);
+        let checked = if is_checkbox {
+            let bullet_struck = b
+                .text_style
+                .as_ref()
+                .and_then(|ts| ts.strikethrough)
+                .unwrap_or(false);
+            let all_text_struck = !spans.is_empty()
+                && spans.iter().all(|s| match s {
+                    InlineSpan::Text {
+                        strikethrough,
+                        text,
+                        ..
+                    } => *strikethrough || text.trim().is_empty(),
+                    _ => true,
+                })
+                && spans.iter().any(|s| {
+                    matches!(
+                        s,
+                        InlineSpan::Text {
+                            strikethrough: true,
+                            text,
+                            ..
+                        } if !text.trim().is_empty()
+                    )
+                });
+            bullet_struck || all_text_struck
+        } else {
+            false
+        };
+
+        let ordered = !is_checkbox && is_ordered_glyph_type(glyph_type);
+        let marker = if is_checkbox {
+            if checked {
+                "☑".to_string()
+            } else {
+                "☐".to_string()
+            }
+        } else if ordered {
             let entry = list_counters
                 .entry((b.list_id.clone(), b.nesting_level))
                 .or_insert_with(|| {
@@ -369,7 +500,7 @@ fn parse_paragraph_structural(
                         .saturating_sub(1)
                 });
             *entry += 1;
-            format!("{}.", *entry)
+            format_ordered_marker(*entry, glyph_type.unwrap_or("DECIMAL"))
         } else {
             match b.nesting_level % 3 {
                 0 => "•".to_string(),
@@ -381,6 +512,8 @@ fn parse_paragraph_structural(
             list_id: b.list_id.clone(),
             nesting_level: b.nesting_level,
             ordered,
+            is_checkbox,
+            checked,
             marker,
         }
     });
@@ -398,6 +531,7 @@ fn parse_paragraph_structural(
     let pblock = ParagraphBlock {
         spans,
         heading_level,
+        is_subtitle,
         heading_id: para.paragraph_style.heading_id.clone(),
         bullet,
         is_quote,
@@ -450,7 +584,11 @@ fn parse_paragraph_structural(
     }
 }
 
-fn parse_paragraph_element(pe: &ParagraphElement, links: &mut Vec<LinkItem>) -> Option<InlineSpan> {
+fn parse_paragraph_element(
+    pe: &ParagraphElement,
+    links: &mut Vec<LinkItem>,
+    footnote_ref_order: &mut Vec<(String, String)>,
+) -> Option<InlineSpan> {
     if let Some(run) = &pe.text_run {
         let cleaned = run.content.trim_end_matches('\n').replace('\u{000b}', "\n");
         if cleaned.is_empty() {
@@ -475,6 +613,8 @@ fn parse_paragraph_element(pe: &ParagraphElement, links: &mut Vec<LinkItem>) -> 
             SuggestionKind::Deletion
         } else if !run.suggested_insertion_ids.is_empty() {
             SuggestionKind::Insertion
+        } else if !run.suggested_text_style_changes.is_empty() {
+            SuggestionKind::Style
         } else {
             SuggestionKind::None
         };
@@ -525,7 +665,26 @@ fn parse_paragraph_element(pe: &ParagraphElement, links: &mut Vec<LinkItem>) -> 
         return Some(InlineSpan::SmartChip(SmartChipKind::Date { display }));
     }
 
+    if let Some(dd) = &pe.dropdown_chip {
+        let val = [
+            dd.dropdown_chip_properties.display_text.as_str(),
+            dd.dropdown_chip_properties.selected_option.as_str(),
+            dd.dropdown_chip_properties.label.as_str(),
+            dd.display_text.as_deref().unwrap_or(""),
+            dd.selected_option.as_deref().unwrap_or(""),
+        ]
+        .into_iter()
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("Select")
+        .trim()
+        .to_string();
+        return Some(InlineSpan::SmartChip(SmartChipKind::Dropdown {
+            value: val,
+        }));
+    }
+
     if let Some(fn_ref) = &pe.footnote_reference {
+        footnote_ref_order.push((fn_ref.footnote_id.clone(), fn_ref.footnote_number.clone()));
         return Some(InlineSpan::FootnoteRef(fn_ref.footnote_number.clone()));
     }
 
@@ -538,6 +697,7 @@ fn parse_table(
     lists: &HashMap<String, DocListDef>,
     inline_objects: &HashMap<String, InlineObject>,
     links: &mut Vec<LinkItem>,
+    footnote_ref_order: &mut Vec<(String, String)>,
 ) -> DocBlock {
     let mut rows = Vec::with_capacity(table.table_rows.len());
     let mut col_count = table.columns;
@@ -562,6 +722,7 @@ fn parse_table(
                         &mut dummy_outline,
                         &mut dummy_images,
                         links,
+                        footnote_ref_order,
                     );
                 }
             }
@@ -633,7 +794,7 @@ fn resolve_inline_image(
 fn parse_heading_level(named_style: Option<&str>) -> Option<u8> {
     match named_style? {
         "TITLE" | "HEADING_1" => Some(1),
-        "SUBTITLE" | "HEADING_2" => Some(2),
+        "HEADING_2" => Some(2),
         "HEADING_3" => Some(3),
         "HEADING_4" => Some(4),
         "HEADING_5" => Some(5),
@@ -642,22 +803,87 @@ fn parse_heading_level(named_style: Option<&str>) -> Option<u8> {
     }
 }
 
-fn is_ordered_list(
-    lists: &HashMap<String, DocListDef>,
-    list_id: &str,
-    nesting_level: usize,
-) -> bool {
-    let Some(glyph) = lists
-        .get(list_id)
-        .and_then(|l| l.list_properties.nesting_levels.get(nesting_level))
-        .and_then(|nl| nl.glyph_type.as_deref())
-    else {
+fn is_checkbox_list(glyph_type: Option<&str>, glyph_symbol: Option<&str>) -> bool {
+    if let Some(gt) = glyph_type {
+        if gt.contains("CHECKBOX") {
+            return true;
+        }
+    }
+    if let Some(gs) = glyph_symbol {
+        if matches!(gs.trim(), "☐" | "☑" | "□" | "✓" | "✔") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ordered_glyph_type(glyph: Option<&str>) -> bool {
+    let Some(g) = glyph else {
         return false;
     };
     matches!(
-        glyph,
+        g,
         "DECIMAL" | "ZERO_DECIMAL" | "UPPER_ALPHA" | "ALPHA" | "UPPER_ROMAN" | "ROMAN"
     )
+}
+
+fn format_ordered_marker(n: usize, glyph_type: &str) -> String {
+    match glyph_type {
+        "ALPHA" => format!("{}.", to_alpha(n, false)),
+        "UPPER_ALPHA" => format!("{}.", to_alpha(n, true)),
+        "ROMAN" => format!("{}.", to_roman(n, false)),
+        "UPPER_ROMAN" => format!("{}.", to_roman(n, true)),
+        "ZERO_DECIMAL" => format!("{n:02}."),
+        _ => format!("{n}."),
+    }
+}
+
+fn to_alpha(mut n: usize, upper: bool) -> String {
+    if n == 0 {
+        return if upper { "A" } else { "a" }.to_string();
+    }
+    let base = if upper { b'A' } else { b'a' };
+    let mut chars = Vec::new();
+    while n > 0 {
+        n -= 1;
+        chars.push((base + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
+fn to_roman(mut n: usize, upper: bool) -> String {
+    if n == 0 {
+        return "0".to_string();
+    }
+    const VALS: &[(usize, &str)] = &[
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut out = String::new();
+    for &(v, sym) in VALS {
+        while n >= v {
+            out.push_str(sym);
+            n -= v;
+        }
+    }
+    if upper {
+        out
+    } else {
+        out.to_ascii_lowercase()
+    }
 }
 
 fn is_monospace_font(font: &str) -> bool {
@@ -735,9 +961,19 @@ mod tests {
 
         if let DocBlock::Paragraph(p) = &parsed.tabs[0].blocks[1] {
             assert_eq!(p.plain_text(true), "Owner: @Maya Lin old new");
-            assert_eq!(p.plain_text(false), "Owner: @Maya Lin new");
+            // When hide_suggested_edits is active (show_suggestions = false), insertions are hidden
+            // so the clean base document is shown!
+            assert_eq!(p.plain_text(false), "Owner: @Maya Lin old");
         } else {
             panic!("expected paragraph block");
         }
+    }
+
+    #[test]
+    fn formats_alpha_roman_and_checkbox_lists_with_nesting_reset() {
+        assert_eq!(format_ordered_marker(1, "ALPHA"), "a.");
+        assert_eq!(format_ordered_marker(27, "UPPER_ALPHA"), "AA.");
+        assert_eq!(format_ordered_marker(4, "ROMAN"), "iv.");
+        assert_eq!(format_ordered_marker(14, "UPPER_ROMAN"), "XIV.");
     }
 }

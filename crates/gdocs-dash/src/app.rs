@@ -23,10 +23,9 @@ use dash_ui::modals::{
     HelpSection, LinkPickerAction, LinkPickerModal, OpenUrlStatus, EXIT_CODE_RESTART,
 };
 use dash_ui::terminal::{
-    clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, compute_image_cell_size,
-    copy_to_clipboard, delete_kitty_images, emit_kitty_placements, emit_osc8_overlay_with_cursor,
-    encode_kitty_transmit_png, is_kitty, is_kmux_managed, query_terminal_cell_size,
-    restore_terminal, set_pin_icon, set_window_title, HyperlinkRegistry, KittyPlacement,
+    clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, copy_to_clipboard,
+    delete_kitty_images, emit_osc8_overlay_with_cursor, encode_kitty_transmit_png, is_kmux_managed,
+    query_terminal_cell_size, restore_terminal, set_pin_icon, set_window_title, HyperlinkRegistry,
 };
 use dash_ui::theme::{self, ThemeMode, ThemeWatcher};
 use dash_ui::vi_input::{emit_cursor_shape, ViAction, ViInput, ViMode};
@@ -49,22 +48,31 @@ use crate::docs::editor::{DocEditorAction, DocEditorState};
 use crate::model::doc::GoogleDocument;
 use crate::model::sheet::{GoogleSpreadsheet, GridData};
 use crate::model::{
-    format_relative_time, DashboardTab, DriveAbout, DriveCapabilities, DriveComment, DriveFile,
-    DrivePermission, DriveUser, FileKind, TriageGroup, TypeFilter, MIME_GOOGLE_DOC,
-    MIME_GOOGLE_SHEET,
+    format_relative_time, CommentBaseFilter, DashboardTab, DriveAbout, DriveCapabilities,
+    DriveComment, DriveFile, DrivePermission, DriveUser, FileKind, TriageGroup, TypeFilter,
+    MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET,
 };
 use crate::sheets::editor::{CellCommitMove, CellEditorAction};
 use crate::sheets::grid::{WorkbookState, SHEET_CHUNK_ROWS};
 use crate::state::{AppState, RestartViewState, SheetCursorMemory};
-use crate::ui::comments::{CommentComposerModal, CommentModalAction, CommentModalKind};
+use crate::ui::comments::{
+    CommentComposerModal, CommentFilterModal, CommentFilterModalAction, CommentModalAction,
+    CommentModalKind, CommentPostPickerAction, CommentPostPickerModal, ConfirmActionModal,
+    ConfirmModalOutcome, EditablePost, PendingConfirmAction,
+};
 use crate::ui::dashboard::{
     build_triage_rows, compute_file_attention, compute_tab_counts, render_dashboard, DashboardRow,
     DashboardView, TabCounts,
 };
 use crate::ui::doc_page::{
     render_doc_page, DocPageState, DocPaneMode, DocVisualMode, OutlineModalAction,
+    VisibleInlineImage,
 };
-use crate::ui::images::{decode_and_normalize_png, ImageZoomModal, LoadedDocImage};
+use crate::ui::images::{
+    cropped_png_b64, decode_and_normalize_png, encode_kitty_delete_id,
+    encode_kitty_virtual_placement, encode_kitty_zoom_transmit_and_place, kitty_images_enabled,
+    wrap_tmux_passthrough, ImageZoomModal, LoadedDocImage, ZoomRenderPayload, ZOOM_KITTY_IMAGE_ID,
+};
 use crate::ui::login::{AuthSessionStatus, LoginModal, LoginModalAction, LoginStep};
 use crate::ui::modals::{
     ApiErrorModal, ApiErrorModalAction, ConflictAction, ConflictModal, CreateFieldFocus,
@@ -247,6 +255,9 @@ pub struct App {
     create_modal: CreateFileModal,
     snooze_modal: SnoozeModal,
     comment_modal: CommentComposerModal,
+    comment_filter_modal: CommentFilterModal,
+    post_picker_modal: CommentPostPickerModal,
+    confirm_modal: ConfirmActionModal,
     text_prompt: TextPromptModal,
     conflict_modal: ConflictModal,
     api_error_modal: ApiErrorModal,
@@ -258,7 +269,7 @@ pub struct App {
     image_zoom_modal: ImageZoomModal,
     loaded_images: HashMap<String, LoadedDocImage>,
     next_kitty_image_id: u32,
-    last_kitty_placements: Vec<KittyPlacement>,
+    last_zoom_payload: Option<ZoomRenderPayload>,
     link_picker: LinkPickerModal,
     login_modal: LoginModal,
     help_modal: HelpModal,
@@ -268,6 +279,9 @@ pub struct App {
     theme_watcher: ThemeWatcher,
     focus: FocusState,
     last_cursor_insert: bool,
+    last_term_width: u16,
+    last_cursor_move: Instant,
+    blink_ticks: usize,
 
     // Async messaging
     bg_tx: mpsc::UnboundedSender<BgEvent>,
@@ -370,6 +384,9 @@ impl App {
             create_modal: CreateFileModal::default(),
             snooze_modal: SnoozeModal::default(),
             comment_modal: CommentComposerModal::default(),
+            comment_filter_modal: CommentFilterModal::default(),
+            post_picker_modal: CommentPostPickerModal::default(),
+            confirm_modal: ConfirmActionModal::default(),
             text_prompt: TextPromptModal::default(),
             conflict_modal: ConflictModal::default(),
             api_error_modal: ApiErrorModal::default(),
@@ -381,7 +398,7 @@ impl App {
             image_zoom_modal: ImageZoomModal::default(),
             loaded_images: HashMap::new(),
             next_kitty_image_id: 1,
-            last_kitty_placements: Vec::new(),
+            last_zoom_payload: None,
             link_picker: LinkPickerModal::default(),
             login_modal: LoginModal::default(),
             help_modal: HelpModal::new(dashboard_help_sections()),
@@ -391,6 +408,9 @@ impl App {
             theme_watcher: ThemeWatcher::new(),
             focus: FocusState::new(),
             last_cursor_insert: false,
+            last_term_width: 120,
+            last_cursor_move: Instant::now(),
+            blink_ticks: 0,
             bg_tx,
             bg_rx,
             login_cancel_tx: None,
@@ -633,6 +653,7 @@ impl App {
     }
 
     fn on_tick(&mut self) {
+        self.blink_ticks = self.blink_ticks.wrapping_add(1);
         self.theme_watcher.poll();
         self.footer.prune_expired_toast();
         self.footer.syncing = self.in_flight > 0;
@@ -1100,6 +1121,7 @@ impl App {
                             width_px,
                             height_px,
                             transmitted: false,
+                            virtual_placement: None,
                         },
                     );
                     continue;
@@ -1366,6 +1388,16 @@ impl App {
             }
             BgEvent::FileUpdated(file) => {
                 self.in_flight = self.in_flight.saturating_sub(1);
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if doc.file.id == file.id {
+                        doc.file.starred = file.starred;
+                    }
+                }
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    if sheet.file.id == file.id {
+                        sheet.file.starred = file.starred;
+                    }
+                }
                 self.cache.upsert_file(file);
                 let _ = self.cache.save_metadata();
                 self.rebuild_dashboard_rows();
@@ -1376,6 +1408,11 @@ impl App {
                 error,
             } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if doc.file.id == file_id {
+                        doc.file.starred = revert_starred;
+                    }
+                }
                 if let Some(mut existing) = self.cache.get_file(&file_id).cloned() {
                     existing.starred = revert_starred;
                     self.cache.upsert_file(existing);
@@ -1540,6 +1577,7 @@ impl App {
                         width_px,
                         height_px,
                         transmitted: false,
+                        virtual_placement: None,
                     },
                 );
             }
@@ -1708,6 +1746,9 @@ impl App {
             || self.create_modal.open
             || self.snooze_modal.open
             || self.comment_modal.open
+            || self.comment_filter_modal.open
+            || self.post_picker_modal.open
+            || self.confirm_modal.open
             || self.text_prompt.open
             || self.conflict_modal.open
             || self.api_error_modal.open
@@ -1790,6 +1831,42 @@ impl App {
 
         if self.image_zoom_modal.open {
             self.image_zoom_modal.handle_key(key);
+            return None;
+        }
+
+        if self.confirm_modal.open {
+            if let ConfirmModalOutcome::Confirm(action) = self.confirm_modal.handle_key(key) {
+                self.execute_confirm_action(*action);
+            }
+            return None;
+        }
+
+        if self.post_picker_modal.open {
+            if let CommentPostPickerAction::Pick(post) = self.post_picker_modal.handle_key(key) {
+                if let Some(rid) = post.reply_id {
+                    self.comment_modal
+                        .open_edit_reply(post.comment_id, rid, &post.full_content);
+                } else {
+                    self.comment_modal
+                        .open_edit(post.comment_id, &post.full_content);
+                }
+            }
+            return None;
+        }
+
+        if self.comment_filter_modal.open {
+            let me = self.current_user().cloned();
+            let cur_cfg = match &self.active_view {
+                ActiveView::Doc(d) => d.comment_cfg,
+                _ => Default::default(),
+            };
+            if let CommentFilterModalAction::Updated(new_cfg) =
+                self.comment_filter_modal.handle_key(key, cur_cfg)
+            {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.apply_comment_filter_config(new_cfg, me.as_ref());
+                }
+            }
             return None;
         }
 
@@ -2042,6 +2119,14 @@ impl App {
                     .update_comment(&file_id, &comment_id, &content)
                     .await
                     .map(|_| "Updated comment".to_string()),
+                CommentModalKind::EditReply {
+                    comment_id,
+                    reply_id,
+                } => clients
+                    .drive
+                    .update_reply(&file_id, &comment_id, &reply_id, &content)
+                    .await
+                    .map(|_| "Updated reply".to_string()),
             };
             match res {
                 Ok(message) => {
@@ -2052,6 +2137,67 @@ impl App {
                 }
             }
         });
+    }
+
+    fn execute_confirm_action(&mut self, action: PendingConfirmAction) {
+        if self.offline {
+            self.toast_warning("Offline mode — cannot modify comments");
+            return;
+        }
+        let Some(clients) = self.clients.clone() else {
+            return;
+        };
+        let tx = self.bg_tx.clone();
+        match action {
+            PendingConfirmAction::ResolveToggle { file_id, comment } => {
+                self.toggle_resolve_selected_comment(file_id, comment);
+            }
+            PendingConfirmAction::DeleteComment {
+                file_id,
+                comment_id,
+            } => {
+                self.in_flight += 1;
+                tokio::spawn(async move {
+                    match clients.drive.delete_comment(&file_id, &comment_id).await {
+                        Ok(()) => {
+                            let _ = tx.send(BgEvent::CommentMutated {
+                                file_id,
+                                message: "Deleted comment".to_string(),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(BgEvent::ApiError(format!("Delete comment failed: {err:#}")));
+                        }
+                    }
+                });
+            }
+            PendingConfirmAction::DeleteReply {
+                file_id,
+                comment_id,
+                reply_id,
+            } => {
+                self.in_flight += 1;
+                tokio::spawn(async move {
+                    match clients
+                        .drive
+                        .delete_reply(&file_id, &comment_id, &reply_id)
+                        .await
+                    {
+                        Ok(()) => {
+                            let _ = tx.send(BgEvent::CommentMutated {
+                                file_id,
+                                message: "Deleted reply".to_string(),
+                            });
+                        }
+                        Err(err) => {
+                            let _ =
+                                tx.send(BgEvent::ApiError(format!("Delete reply failed: {err:#}")));
+                        }
+                    }
+                });
+            }
+        }
     }
 
     fn toggle_resolve_selected_comment(&mut self, file_id: String, comment: DriveComment) {
@@ -2143,25 +2289,56 @@ impl App {
             if let ActiveView::Doc(doc) = &mut self.active_view {
                 match doc.outline_modal.handle_key(key) {
                     OutlineModalAction::SelectTab(idx) => doc.switch_tab(idx, me.as_ref()),
-                    OutlineModalAction::JumpHeading(b_idx) => doc.jump_to_block(b_idx),
+                    OutlineModalAction::JumpHeading(b_idx) => {
+                        doc.unfold_enclosing_headings(b_idx, me.as_ref());
+                        doc.jump_to_block(b_idx);
+                    }
                     OutlineModalAction::Close | OutlineModalAction::None => {}
                 }
             }
             return;
         }
 
-        // Handle in-doc search input
+        let me = self.current_user().cloned();
+        let in_comments = matches!(
+            &self.active_view,
+            ActiveView::Doc(d) if d.pane_mode == DocPaneMode::CommentsSplit
+        );
+
+        // Handle live incremental in-doc / in-comments search input
         if self.page_search_active {
-            if key.code == KeyCode::Esc && self.page_search_input.mode() == ViMode::Normal {
+            if key.code == KeyCode::Esc {
                 self.page_search_active = false;
+                self.page_search_input.clear();
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        doc.comments_sidebar.search_query = None;
+                    } else {
+                        doc.search_query = None;
+                        doc.search_spans.clear();
+                    }
+                }
                 return;
             }
             if key.code == KeyCode::Enter {
                 let q = self.page_search_input.text().trim().to_string();
                 self.page_search_active = false;
                 if let ActiveView::Doc(doc) = &mut self.active_view {
-                    let count = doc.run_search(&q, true);
-                    self.toast_info(format!("Found {count} matches"));
+                    if in_comments {
+                        doc.comments_sidebar.search_query =
+                            if q.is_empty() { None } else { Some(q.clone()) };
+                        if !q.is_empty() {
+                            if let Some(idx) = doc.displayed_comments.iter().position(|d| {
+                                crate::ui::comments::comment_matches_query(&d.comment, &q)
+                            }) {
+                                doc.comment_cursor = idx;
+                                doc.comments_sidebar.scroll_to_thread(idx);
+                            }
+                        }
+                    } else {
+                        let count = doc.run_search(&q, true, false);
+                        self.toast_info(format!("Found {count} matches"));
+                    }
                 }
                 return;
             }
@@ -2170,12 +2347,44 @@ impl App {
                     let q = self.page_search_input.text().trim().to_string();
                     self.page_search_active = false;
                     if let ActiveView::Doc(doc) = &mut self.active_view {
-                        let count = doc.run_search(&q, true);
-                        self.toast_info(format!("Found {count} matches"));
+                        if in_comments {
+                            doc.comments_sidebar.search_query =
+                                if q.is_empty() { None } else { Some(q) };
+                        } else {
+                            let count = doc.run_search(&q, true, false);
+                            self.toast_info(format!("Found {count} matches"));
+                        }
                     }
                 }
-                ViAction::Escape => self.page_search_active = false,
-                _ => {}
+                ViAction::Escape => {
+                    self.page_search_active = false;
+                    self.page_search_input.clear();
+                }
+                _ => {
+                    // Live incremental search as you type!
+                    let q = self.page_search_input.text().trim().to_string();
+                    if let ActiveView::Doc(doc) = &mut self.active_view {
+                        if in_comments {
+                            doc.comments_sidebar.search_query =
+                                if q.is_empty() { None } else { Some(q) };
+                        } else {
+                            doc.run_search(&q, true, false);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Pending `f<ch>` character find in Doc mode
+        let pending_find = matches!(&self.active_view, ActiveView::Doc(d) if d.pending_find_char);
+        if pending_find {
+            if let ActiveView::Doc(doc) = &mut self.active_view {
+                doc.pending_find_char = false;
+                if let KeyCode::Char(ch) = key.code {
+                    doc.find_char(ch, true);
+                    self.last_cursor_move = Instant::now();
+                }
             }
             return;
         }
@@ -2183,12 +2392,17 @@ impl App {
         // `g` chords: `gg`, `gt`, `gT`
         if self.pending_g_chord {
             self.pending_g_chord = false;
-            let me = self.current_user().cloned();
             if let ActiveView::Doc(doc) = &mut self.active_view {
                 match key.code {
                     KeyCode::Char('g') => {
-                        doc.cursor_line = 0;
-                        doc.sync_comment_to_cursor();
+                        if in_comments {
+                            doc.comments_sidebar.scroll = 0;
+                        } else {
+                            doc.cursor_line = 0;
+                            doc.clamp_cursor_to_selectable();
+                            doc.sync_comment_to_cursor();
+                            self.last_cursor_move = Instant::now();
+                        }
                         return;
                     }
                     KeyCode::Char('t') if doc.doc.tabs.len() > 1 => {
@@ -2206,11 +2420,8 @@ impl App {
             }
         }
 
-        let me = self.current_user().cloned();
-        let in_comments = matches!(
-            &self.active_view,
-            ActiveView::Doc(d) if d.pane_mode == DocPaneMode::CommentsSplit
-        );
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        self.last_cursor_move = Instant::now();
 
         match key.code {
             KeyCode::Esc => {
@@ -2218,9 +2429,11 @@ impl App {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if doc.visual != DocVisualMode::None {
                         doc.visual = DocVisualMode::None;
+                    } else if in_comments && doc.comments_sidebar.search_query.is_some() {
+                        doc.comments_sidebar.search_query = None;
                     } else if doc.search_query.is_some() {
                         doc.search_query = None;
-                        doc.search_matches.clear();
+                        doc.search_spans.clear();
                     } else {
                         should_back = true;
                     }
@@ -2233,108 +2446,296 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('o') if ctrl => {
                 if let ActiveView::Doc(doc) = &self.active_view {
                     let file = doc.file.clone();
                     self.open_file_in_new_tab(file);
                     self.return_to_dashboard();
                 }
             }
-            KeyCode::Tab => {
+            // Ctrl+S in Reader mode toggles Drive Star
+            KeyCode::Char('s') if ctrl => {
+                self.toggle_star_active_doc();
+            }
+            // Tab / Shift+Tab 3-state ring with < 60 col toast & OpenOnly -> OpenAndResolved upgrade
+            KeyCode::Tab | KeyCode::BackTab => {
+                if self.last_term_width < 60 {
+                    self.toast_warning("Terminal < 60 cols — widen window to view Comments split");
+                    return;
+                }
                 if let ActiveView::Doc(doc) = &mut self.active_view {
+                    let was_full = doc.pane_mode == DocPaneMode::DocFullWidth;
                     doc.user_overrode_pane = true;
-                    doc.pane_mode = doc.pane_mode.next();
+                    doc.pane_mode = if key.code == KeyCode::Tab {
+                        doc.pane_mode.next()
+                    } else {
+                        doc.pane_mode.prev()
+                    };
+                    if was_full && doc.pane_mode != DocPaneMode::DocFullWidth {
+                        if doc.comment_cfg.base == CommentBaseFilter::Hidden {
+                            doc.comment_cfg.base = CommentBaseFilter::OpenOnly;
+                            doc.recompute_comment_views(me.as_ref());
+                        }
+                        if doc.displayed_comments.is_empty()
+                            && doc.comment_cfg.base == CommentBaseFilter::OpenOnly
+                            && doc.comments.iter().any(|c| !c.deleted && c.resolved)
+                        {
+                            doc.comment_cfg.base = CommentBaseFilter::OpenAndResolved;
+                            doc.recompute_comment_views(me.as_ref());
+                            self.toast_info("Showing resolved comments (no open comments)");
+                        }
+                    }
                 }
             }
-            KeyCode::BackTab => {
+            // J / K: step next/prev visible comment thread from EITHER column!
+            KeyCode::Char('J') => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
-                    doc.user_overrode_pane = true;
-                    doc.pane_mode = doc.pane_mode.prev();
+                    if !doc.step_comment_thread(true, me.as_ref()) {
+                        self.toast_info("No visible comment threads");
+                    }
                 }
             }
+            KeyCode::Char('K') => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if !doc.step_comment_thread(false, me.as_ref()) {
+                        self.toast_info("No visible comment threads");
+                    }
+                }
+            }
+            // Vertical scroll / motion (pure scroll in Comments focus, Vim cursor in Doc focus!)
             KeyCode::Char('j') | KeyCode::Down => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if in_comments {
-                        if !doc.displayed_comments.is_empty() {
-                            doc.comment_cursor =
-                                (doc.comment_cursor + 1).min(doc.displayed_comments.len() - 1);
-                            doc.sync_cursor_to_comment();
-                        }
-                    } else if !doc.rendered.lines.is_empty() {
-                        doc.cursor_line = (doc.cursor_line + 1).min(doc.rendered.lines.len() - 1);
-                        doc.sync_comment_to_cursor();
+                        doc.comments_sidebar.scroll_by(1);
+                    } else {
+                        doc.move_vertical(1);
                     }
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if in_comments {
-                        doc.comment_cursor = doc.comment_cursor.saturating_sub(1);
-                        doc.sync_cursor_to_comment();
+                        doc.comments_sidebar.scroll_by(-1);
                     } else {
-                        doc.cursor_line = doc.cursor_line.saturating_sub(1);
+                        doc.move_vertical(-1);
+                    }
+                }
+            }
+            KeyCode::Char('d') if ctrl || key.modifiers.is_empty() => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        doc.comments_sidebar.scroll_by(10);
+                    } else {
+                        let step = doc.half_page_lines();
+                        doc.move_vertical(step);
+                    }
+                }
+            }
+            KeyCode::Char('u') if ctrl || key.modifiers.is_empty() => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        doc.comments_sidebar.scroll_by(-10);
+                    } else {
+                        let step = doc.half_page_lines();
+                        doc.move_vertical(-step);
+                    }
+                }
+            }
+            KeyCode::Char('f') if ctrl => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        let step = ((doc.comments_sidebar.view_height * 4) / 5).max(1) as isize;
+                        doc.comments_sidebar.scroll_by(step);
+                    } else {
+                        let step = doc.page_lines();
+                        doc.move_vertical(step);
+                    }
+                }
+            }
+            KeyCode::Char('b') if ctrl => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        let step = ((doc.comments_sidebar.view_height * 4) / 5).max(1) as isize;
+                        doc.comments_sidebar.scroll_by(-step);
+                    } else {
+                        let step = doc.page_lines();
+                        doc.move_vertical(-step);
+                    }
+                }
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        let step = ((doc.comments_sidebar.view_height * 4) / 5).max(1) as isize;
+                        doc.comments_sidebar.scroll_by(step);
+                    } else {
+                        let step = doc.page_lines();
+                        doc.move_vertical(step);
+                    }
+                }
+            }
+            KeyCode::PageUp => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        let step = ((doc.comments_sidebar.view_height * 4) / 5).max(1) as isize;
+                        doc.comments_sidebar.scroll_by(-step);
+                    } else {
+                        let step = doc.page_lines();
+                        doc.move_vertical(-step);
+                    }
+                }
+            }
+            KeyCode::Home => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        doc.comments_sidebar.scroll = 0;
+                    } else {
+                        doc.cursor_line = 0;
+                        doc.clamp_cursor_to_selectable();
                         doc.sync_comment_to_cursor();
                     }
                 }
             }
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::End | KeyCode::Char('G') => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
-                    if !in_comments {
-                        doc.cursor_col = doc.cursor_col.saturating_sub(1);
+                    if in_comments {
+                        let max_s = doc
+                            .comments_sidebar
+                            .total_lines
+                            .saturating_sub(doc.comments_sidebar.view_height.max(1));
+                        doc.comments_sidebar.scroll = max_s;
+                    } else {
+                        doc.cursor_line = doc.rendered.lines.len().saturating_sub(1);
+                        doc.clamp_cursor_to_selectable();
+                        doc.sync_comment_to_cursor();
                     }
-                }
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                if let ActiveView::Doc(doc) = &mut self.active_view {
-                    if !in_comments {
-                        let line_len = doc
-                            .rendered
-                            .lines
-                            .get(doc.cursor_line)
-                            .map(|l| l.plain_text.chars().count())
-                            .unwrap_or(0);
-                        doc.cursor_col = (doc.cursor_col + 1).min(line_len.saturating_sub(1));
-                    }
-                }
-            }
-            KeyCode::Char('0') | KeyCode::Home => {
-                if let ActiveView::Doc(doc) = &mut self.active_view {
-                    doc.cursor_col = 0;
-                }
-            }
-            KeyCode::Char('$') | KeyCode::End => {
-                if let ActiveView::Doc(doc) = &mut self.active_view {
-                    let line_len = doc
-                        .rendered
-                        .lines
-                        .get(doc.cursor_line)
-                        .map(|l| l.plain_text.chars().count())
-                        .unwrap_or(0);
-                    doc.cursor_col = line_len.saturating_sub(1);
-                }
-            }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if let ActiveView::Doc(doc) = &mut self.active_view {
-                    doc.cursor_line =
-                        (doc.cursor_line + 15).min(doc.rendered.lines.len().saturating_sub(1));
-                    doc.sync_comment_to_cursor();
-                }
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if let ActiveView::Doc(doc) = &mut self.active_view {
-                    doc.cursor_line = doc.cursor_line.saturating_sub(15);
-                    doc.sync_comment_to_cursor();
                 }
             }
             KeyCode::Char('g') => {
                 self.pending_g_chord = true;
             }
-            KeyCode::Char('G') => {
+            // Horizontal Vim motions & character find (Doc focus)
+            KeyCode::Char('h') | KeyCode::Left if !in_comments => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
-                    doc.cursor_line = doc.rendered.lines.len().saturating_sub(1);
-                    doc.sync_comment_to_cursor();
+                    doc.move_left();
                 }
             }
+            KeyCode::Char('l') | KeyCode::Right if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.move_right();
+                }
+            }
+            KeyCode::Char('0') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.move_line_start_zero();
+                }
+            }
+            KeyCode::Char('^') | KeyCode::Char('_') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.move_first_non_blank();
+                }
+            }
+            KeyCode::Char('$') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.move_line_end();
+                }
+            }
+            KeyCode::Char('w') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.move_word_forward(false);
+                }
+            }
+            KeyCode::Char('W') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.move_word_forward(true);
+                }
+            }
+            KeyCode::Char('b') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.move_word_backward(false);
+                }
+            }
+            KeyCode::Char('B') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.move_word_backward(true);
+                }
+            }
+            KeyCode::Char('e') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.move_word_end(false);
+                }
+            }
+            KeyCode::Char('E') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.move_word_end(true);
+                }
+            }
+            KeyCode::Char('%') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.jump_matching_bracket();
+                }
+            }
+            KeyCode::Char('{') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.jump_paragraph(false);
+                }
+            }
+            KeyCode::Char('}') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.jump_paragraph(true);
+                }
+            }
+            KeyCode::Char('-') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.move_line_first_non_blank(-1);
+                }
+            }
+            KeyCode::Char('+') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.move_line_first_non_blank(1);
+                }
+            }
+            KeyCode::Char('f') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.pending_find_char = true;
+                }
+            }
+            KeyCode::Char(';') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if let Some(ch) = doc.last_find {
+                        doc.find_char(ch, true);
+                    }
+                }
+            }
+            KeyCode::Char(',') if !in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if let Some(ch) = doc.last_find {
+                        doc.find_char(ch, false);
+                    }
+                }
+            }
+            // H / L: horizontal pan ±8 cols in Doc, or jump top/bottom of selected thread in Comments
+            KeyCode::Char('H') => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        doc.comments_sidebar
+                            .scroll_to_thread_edge(doc.comment_cursor, false);
+                    } else {
+                        doc.pan_horizontal(-8);
+                    }
+                }
+            }
+            KeyCode::Char('L') => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        doc.comments_sidebar
+                            .scroll_to_thread_edge(doc.comment_cursor, true);
+                    } else {
+                        doc.pan_horizontal(8);
+                    }
+                }
+            }
+            // Visual mode
             KeyCode::Char('v') if !in_comments => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     doc.visual = match doc.visual {
@@ -2356,35 +2757,131 @@ impl App {
                     };
                 }
             }
-            KeyCode::Char('t') if !in_comments => {
+            // Prose width adjustment (`[` / `]`) & Document sub-tabs (`<` / `>`)
+            KeyCode::Char('[') => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
-                    if !doc.toggle_fold_at_cursor(me.as_ref()) {
-                        self.toast_info("Move to a heading line to fold/unfold (`t`)");
+                    doc.adjust_prose_width(-8, me.as_ref());
+                    let w = doc.prose_width;
+                    self.toast_info(format!("Document width: {w} cols"));
+                }
+            }
+            KeyCode::Char(']') => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.adjust_prose_width(8, me.as_ref());
+                    let w = doc.prose_width;
+                    self.toast_info(format!("Document width: {w} cols"));
+                }
+            }
+            KeyCode::Char('<') => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if doc.doc.tabs.len() > 1 {
+                        let prev = (doc.active_tab + doc.doc.tabs.len() - 1) % doc.doc.tabs.len();
+                        doc.switch_tab(prev, me.as_ref());
                     }
                 }
             }
+            KeyCode::Char('>') => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if doc.doc.tabs.len() > 1 {
+                        let next = (doc.active_tab + 1) % doc.doc.tabs.len();
+                        doc.switch_tab(next, me.as_ref());
+                    }
+                }
+            }
+            // Refresh open doc + comments (`R`)
+            KeyCode::Char('R') => {
+                if self.offline {
+                    self.toast_warning("Offline mode — cannot refresh");
+                } else if let ActiveView::Doc(doc) = &self.active_view {
+                    let file = doc.file.clone();
+                    self.toast_info("Refreshing document & comments...");
+                    self.spawn_fetch_doc(file);
+                }
+            }
+            // Enter: in Comments jump to anchor & focus Doc; in Doc on image row open Zoom Viewer!
+            KeyCode::Enter => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        doc.sync_cursor_to_comment(me.as_ref());
+                        doc.pane_mode = DocPaneMode::DocSplit;
+                    } else if let Some(obj_id) = doc
+                        .rendered
+                        .lines
+                        .get(doc.cursor_line)
+                        .and_then(|l| l.image_object_id.clone())
+                    {
+                        if let Some(tab) = doc.doc.tabs.get(doc.active_tab) {
+                            self.image_zoom_modal
+                                .open_with(tab.images.clone(), Some(&obj_id));
+                        }
+                    }
+                }
+            }
+            // `t`: fold heading (fall through to selected comment thread fold) / `T` toggle all comments
+            KeyCode::Char('t') => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        if let Some(item) = doc.displayed_comments.get(doc.comment_cursor).cloned()
+                        {
+                            doc.comments_sidebar.toggle_thread_fold(&item, true);
+                        }
+                    } else if !doc.toggle_fold_at_cursor(me.as_ref()) {
+                        if let Some(item) = doc.displayed_comments.get(doc.comment_cursor).cloned()
+                        {
+                            doc.comments_sidebar.toggle_thread_fold(&item, false);
+                        } else {
+                            self.toast_info("Move to a heading line to fold/unfold (`t`)");
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('T') if in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    let items = doc.displayed_comments.clone();
+                    doc.comments_sidebar.toggle_all_folds(&items);
+                }
+            }
+            // `o`: Visual swap ends, OR open upgraded Tabs & Outline modal!
             KeyCode::Char('o') => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
-                    let parsed = doc.doc.clone();
-                    let active_tab = doc.active_tab;
-                    doc.outline_modal.open_for(&parsed, active_tab);
-                }
-            }
-            KeyCode::Char('O') => {
-                if let ActiveView::Doc(doc) = &self.active_view {
-                    let text = doc.full_plain_text();
-                    let links = doc.all_links();
-                    self.link_picker.open_from_sources(&text, &links);
-                    if self.link_picker.links.is_empty() {
-                        self.link_picker.close();
-                        self.toast_info("No links found in this document");
+                    if !in_comments && doc.visual != DocVisualMode::None {
+                        doc.swap_visual_ends();
+                    } else {
+                        let parsed = doc.doc.clone();
+                        let active_tab = doc.active_tab;
+                        let cur_block = doc
+                            .rendered
+                            .lines
+                            .get(doc.cursor_line)
+                            .map(|l| l.block_idx)
+                            .unwrap_or(0);
+                        doc.outline_modal.open_for(&parsed, active_tab, cur_block);
                     }
                 }
             }
+            // `O`: Link Picker (includes comment URLs, prioritizes cursor line / selected comment)
+            KeyCode::Char('O') => {
+                if let ActiveView::Doc(doc) = &self.active_view {
+                    let links = doc.all_links_prioritized();
+                    if links.is_empty() {
+                        self.toast_info("No links found in this document or comments");
+                    } else {
+                        self.link_picker.open_with_links(links);
+                    }
+                }
+            }
+            // `y` / `Y`
             KeyCode::Char('y') => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
-                    let txt = doc.selected_or_line_text();
-                    doc.visual = DocVisualMode::None;
+                    let txt = if in_comments {
+                        doc.selected_comment()
+                            .map(|c| c.content.clone())
+                            .unwrap_or_default()
+                    } else {
+                        let t = doc.selected_or_line_text();
+                        doc.visual = DocVisualMode::None;
+                        t
+                    };
                     if !txt.is_empty() {
                         let _ = copy_to_clipboard(&txt);
                         self.toast_success("Yanked text to clipboard (OSC 52)");
@@ -2398,64 +2895,95 @@ impl App {
                     self.toast_success("Copied Markdown link to clipboard (OSC 52)");
                 }
             }
+            // `/` live incremental search (Doc or Comments)
             KeyCode::Char('/') => {
                 self.page_search_active = true;
                 self.page_search_input.clear();
                 self.page_search_input.set_mode(ViMode::Insert);
             }
+            // `n` / `N` in Doc = search match jump; `n` / `p` in Comments = step root/reply messages
             KeyCode::Char('n') => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
-                    doc.next_search_match(true);
+                    if in_comments {
+                        if let Some(c) = doc.selected_comment().cloned() {
+                            doc.comments_sidebar.step_message(&c, true);
+                        }
+                    } else {
+                        doc.next_search_match(true);
+                    }
                 }
             }
-            KeyCode::Char('N') => {
+            KeyCode::Char('N') if !in_comments => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     doc.next_search_match(false);
                 }
             }
-            KeyCode::Char('*') => {
+            KeyCode::Char('*') if !in_comments => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if let Some(word) = doc.word_under_cursor() {
-                        let count = doc.run_search(&word, true);
+                        let count = doc.run_search(&word, true, true);
                         self.toast_info(format!("*{word}* — {count} matches"));
                     }
                 }
             }
-            KeyCode::Char('#') => {
+            KeyCode::Char('#') if !in_comments => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if let Some(word) = doc.word_under_cursor() {
-                        let count = doc.run_search(&word, false);
+                        let count = doc.run_search(&word, false, true);
                         self.toast_info(format!("#{word}# — {count} matches"));
                     }
                 }
             }
-            KeyCode::Char('c') => {
+            // `e` / `E` in Comments: expand/collapse long messages (> 12 lines)
+            KeyCode::Char('e') if in_comments => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
-                    let quote = doc.selected_or_line_text();
-                    doc.visual = DocVisualMode::None;
-                    let q = if quote.is_empty() { None } else { Some(quote) };
-                    self.comment_modal.open_new(q);
+                    if let Some(c) = doc.selected_comment().cloned() {
+                        doc.comments_sidebar.toggle_expand_focused_msg(&c);
+                    }
                 }
             }
-            KeyCode::Char('C') => {
-                self.comment_modal.open_new(None);
+            KeyCode::Char('E') if in_comments => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if let Some(c) = doc.selected_comment().cloned() {
+                        doc.comments_sidebar.toggle_expand_all_msgs(&c);
+                    }
+                }
             }
-            KeyCode::Char('r') if in_comments => {
+            // `C`: Comment Filter & Sort Modal!
+            KeyCode::Char('C') => {
+                let multi = matches!(&self.active_view, ActiveView::Doc(d) if d.doc.tabs.len() > 1);
+                self.comment_filter_modal.open_for(multi);
+            }
+            // `c`: Create comment (Visual = selection quote, Doc Normal = paragraph quote, Comments = doc-level)
+            KeyCode::Char('c') => {
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    if in_comments {
+                        self.comment_modal.open_new(None);
+                    } else if doc.visual != DocVisualMode::None {
+                        let quote = doc.selected_or_line_text();
+                        doc.visual = DocVisualMode::None;
+                        let q = if quote.is_empty() { None } else { Some(quote) };
+                        self.comment_modal.open_new(q);
+                    } else {
+                        let quote = doc.cursor_paragraph_text();
+                        let q = if quote.is_empty() { None } else { Some(quote) };
+                        self.comment_modal.open_new(q);
+                    }
+                }
+            }
+            // `r`: Reply to selected comment thread from EITHER column!
+            KeyCode::Char('r') => {
                 if let ActiveView::Doc(doc) = &self.active_view {
                     if let Some(c) = doc.selected_comment() {
                         self.comment_modal
                             .open_reply(c.id.clone(), c.author.display().to_string());
+                    } else {
+                        self.toast_info("No comment thread selected (`J`/`K` to select)");
                     }
                 }
             }
-            KeyCode::Char('e') if in_comments => {
-                if let ActiveView::Doc(doc) = &self.active_view {
-                    if let Some(c) = doc.selected_comment() {
-                        self.comment_modal.open_edit(c.id.clone(), &c.content);
-                    }
-                }
-            }
-            KeyCode::Char('x') if in_comments => {
+            // `D`: Resolve / Reopen selected comment thread with confirmation modal (from EITHER column!)
+            KeyCode::Char('D') => {
                 let target = if let ActiveView::Doc(doc) = &self.active_view {
                     doc.selected_comment()
                         .cloned()
@@ -2463,62 +2991,28 @@ impl App {
                 } else {
                     None
                 };
-                if let Some((fid, comment)) = target {
-                    self.toggle_resolve_selected_comment(fid, comment);
-                }
-            }
-            KeyCode::Char('f') => {
-                if let ActiveView::Doc(doc) = &mut self.active_view {
-                    doc.comment_filter = doc.comment_filter.cycle();
-                    doc.recompute_comment_views(me.as_ref());
-                    let label = doc.comment_filter.label();
-                    self.toast_info(format!("Comments filter: {label}"));
-                }
-            }
-            KeyCode::Char('S') => {
-                if let ActiveView::Doc(doc) = &mut self.active_view {
-                    doc.comment_sort = doc.comment_sort.toggle();
-                    doc.recompute_comment_views(me.as_ref());
-                    let label = doc.comment_sort.label();
-                    self.toast_info(format!("Comments sort: {label}"));
-                }
-            }
-            KeyCode::Char('H') => {
-                if let ActiveView::Doc(doc) = &mut self.active_view {
-                    doc.show_suggestions = !doc.show_suggestions;
-                    let shown = doc.show_suggestions;
-                    let mut dummy = HyperlinkRegistry::new();
-                    doc.re_render(doc.last_render_width, me.as_ref(), &mut dummy);
-                    self.toast_info(if shown {
-                        "Showing inline suggested edits"
+                if let Some((file_id, comment)) = target {
+                    let (title, msg) = if comment.resolved {
+                        ("Reopen Comment", "Reopen this resolved comment thread?")
                     } else {
-                        "Hiding inline suggested edits"
-                    });
+                        ("Resolve Comment", "Mark this comment thread as resolved?")
+                    };
+                    self.confirm_modal.open_for(
+                        title,
+                        msg,
+                        false,
+                        PendingConfirmAction::ResolveToggle { file_id, comment },
+                    );
+                } else {
+                    self.toast_info("No comment thread selected");
                 }
             }
-            KeyCode::Char('[') => {
-                if let ActiveView::Doc(doc) = &mut self.active_view {
-                    if doc.doc.tabs.len() > 1 {
-                        let prev = (doc.active_tab + doc.doc.tabs.len() - 1) % doc.doc.tabs.len();
-                        doc.switch_tab(prev, me.as_ref());
-                    }
-                }
+            // `X`: Delete your own focused/latest reply or own comment thread with confirmation modal!
+            KeyCode::Char('X') => {
+                self.trigger_delete_own_comment_or_reply();
             }
-            KeyCode::Char(']') => {
-                if let ActiveView::Doc(doc) = &mut self.active_view {
-                    if doc.doc.tabs.len() > 1 {
-                        let next = (doc.active_tab + 1) % doc.doc.tabs.len();
-                        doc.switch_tab(next, me.as_ref());
-                    }
-                }
-            }
-            KeyCode::Char('z') if !in_comments => {
-                if let ActiveView::Doc(doc) = &self.active_view {
-                    let file = doc.file.clone();
-                    self.trigger_snooze_for_files(vec![file]);
-                }
-            }
-            KeyCode::Char('Z') if !in_comments => {
+            // `P`: Open Zoomable Image Viewer!
+            KeyCode::Char('P') => {
                 if let ActiveView::Doc(doc) = &self.active_view {
                     if let Some(tab) = doc.doc.tabs.get(doc.active_tab) {
                         if tab.images.is_empty() {
@@ -2534,11 +3028,29 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('p') if !in_comments => {
+            // `z`: Snooze / Quick-unsnooze on DocPage
+            KeyCode::Char('z') => {
                 if let ActiveView::Doc(doc) = &self.active_view {
+                    let file = doc.file.clone();
+                    self.trigger_snooze_for_files(vec![file]);
+                }
+            }
+            // `p`: in Comments = prev message; in Doc = Sharing & Permissions modal
+            KeyCode::Char('p') => {
+                if in_comments {
+                    if let ActiveView::Doc(doc) = &mut self.active_view {
+                        if let Some(c) = doc.selected_comment().cloned() {
+                            doc.comments_sidebar.step_message(&c, false);
+                        }
+                    }
+                } else if let ActiveView::Doc(doc) = &self.active_view {
                     let file = doc.file.clone();
                     self.open_sharing_modal(file);
                 }
+            }
+            // `i`: in Comments = edit your own comment/reply (with picker if multiple); in Doc = Edit Mode (Insert)
+            KeyCode::Char('i') if in_comments => {
+                self.trigger_edit_own_comment_or_reply();
             }
             KeyCode::Char('M') | KeyCode::Char('i') if !in_comments => {
                 if self.offline {
@@ -2554,9 +3066,9 @@ impl App {
                             .unwrap_or(0);
                         doc.editor = Some(DocEditorState::from_tab(tab, para_idx, start_insert));
                         self.toast_info(if start_insert {
-                            "Edit Mode (INSERT) · Ctrl+S save · M/q exit"
+                            "Edit Mode (INSERT) · Ctrl+S save · M/Esc exit"
                         } else {
-                            "Edit Mode (NORMAL) · i insert · Ctrl+S save · M/q exit"
+                            "Edit Mode (NORMAL) · i insert · Ctrl+S save · M/Esc exit"
                         });
                     }
                 }
@@ -2567,6 +3079,172 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn toggle_star_active_doc(&mut self) {
+        if self.offline {
+            self.toast_warning("Cannot update star in offline mode");
+            return;
+        }
+        let Some(clients) = self.clients.clone() else {
+            return;
+        };
+        let (file_id, prev_starred, new_starred) = match &mut self.active_view {
+            ActiveView::Doc(doc) => {
+                let prev = doc.file.starred;
+                doc.file.starred = !prev;
+                let mut f = doc.file.clone();
+                f.starred = !prev;
+                self.cache.upsert_file(f);
+                (doc.file.id.clone(), prev, !prev)
+            }
+            _ => return,
+        };
+        let tx = self.bg_tx.clone();
+        self.in_flight += 1;
+        tokio::spawn(async move {
+            match clients.drive.set_starred(&file_id, new_starred).await {
+                Ok(updated) => {
+                    let _ = tx.send(BgEvent::FileUpdated(updated));
+                }
+                Err(err) => {
+                    let _ = tx.send(BgEvent::StarUpdateFailed {
+                        file_id,
+                        revert_starred: prev_starred,
+                        error: format!("{err:#}"),
+                    });
+                }
+            }
+        });
+        self.toast_info(if new_starred {
+            "Starred document"
+        } else {
+            "Removed star"
+        });
+    }
+
+    fn trigger_edit_own_comment_or_reply(&mut self) {
+        let ActiveView::Doc(doc) = &self.active_view else {
+            return;
+        };
+        let Some(c) = doc.selected_comment().cloned() else {
+            self.toast_info("No comment thread selected");
+            return;
+        };
+        let active_replies: Vec<_> = c.replies.iter().filter(|r| !r.deleted).collect();
+        let focused_idx = doc.comments_sidebar.selected_msg_idx;
+
+        // If `n`/`p` focused message is authored by you, edit it directly!
+        if focused_idx == 0 && c.author.me {
+            self.comment_modal.open_edit(c.id.clone(), &c.content);
+            return;
+        }
+        if focused_idx > 0 {
+            if let Some(reply) = active_replies.get(focused_idx - 1) {
+                if reply.author.me && !reply.content.trim().is_empty() {
+                    self.comment_modal.open_edit_reply(
+                        c.id.clone(),
+                        reply.id.clone(),
+                        &reply.content,
+                    );
+                    return;
+                }
+            }
+        }
+
+        // Otherwise gather all editable posts authored by you in this thread
+        let mut editable = Vec::new();
+        if c.author.me {
+            editable.push(EditablePost {
+                comment_id: c.id.clone(),
+                reply_id: None,
+                preview: crate::ui::dashboard::truncate_str(c.content.trim(), 42),
+                full_content: c.content.clone(),
+            });
+        }
+        for r in &active_replies {
+            if r.author.me && !r.content.trim().is_empty() {
+                editable.push(EditablePost {
+                    comment_id: c.id.clone(),
+                    reply_id: Some(r.id.clone()),
+                    preview: crate::ui::dashboard::truncate_str(r.content.trim(), 42),
+                    full_content: r.content.clone(),
+                });
+            }
+        }
+        match editable.len() {
+            0 => self.toast_warning("You can only edit your own comments or replies"),
+            1 => {
+                let p = editable.into_iter().next().unwrap();
+                if let Some(rid) = p.reply_id {
+                    self.comment_modal
+                        .open_edit_reply(p.comment_id, rid, &p.full_content);
+                } else {
+                    self.comment_modal.open_edit(p.comment_id, &p.full_content);
+                }
+            }
+            _ => self.post_picker_modal.open_with(editable),
+        }
+    }
+
+    fn trigger_delete_own_comment_or_reply(&mut self) {
+        let ActiveView::Doc(doc) = &self.active_view else {
+            return;
+        };
+        let Some(c) = doc.selected_comment().cloned() else {
+            self.toast_info("No comment thread selected");
+            return;
+        };
+        let file_id = doc.file.id.clone();
+        let active_replies: Vec<_> = c.replies.iter().filter(|r| !r.deleted).collect();
+        let focused_idx = doc.comments_sidebar.selected_msg_idx;
+
+        // 1. Focused reply authored by you
+        if focused_idx > 0 {
+            if let Some(r) = active_replies.get(focused_idx - 1) {
+                if r.author.me {
+                    self.confirm_modal.open_for(
+                        "Delete Reply",
+                        "Permanently delete your selected reply?",
+                        true,
+                        PendingConfirmAction::DeleteReply {
+                            file_id,
+                            comment_id: c.id.clone(),
+                            reply_id: r.id.clone(),
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+        // 2. Latest reply authored by you (if any)
+        if let Some(r) = active_replies.iter().rev().find(|r| r.author.me) {
+            self.confirm_modal.open_for(
+                "Delete Reply",
+                "Permanently delete your latest reply in this thread?",
+                true,
+                PendingConfirmAction::DeleteReply {
+                    file_id,
+                    comment_id: c.id.clone(),
+                    reply_id: r.id.clone(),
+                },
+            );
+            return;
+        }
+        // 3. Root comment authored by you
+        if c.author.me {
+            self.confirm_modal.open_for(
+                "Delete Comment Thread",
+                "Permanently delete your comment thread?",
+                true,
+                PendingConfirmAction::DeleteComment {
+                    file_id,
+                    comment_id: c.id.clone(),
+                },
+            );
+            return;
+        }
+        self.toast_warning("You can only delete your own comments or replies");
     }
 
     fn handle_sheet_key(&mut self, key: KeyEvent) {
@@ -3729,10 +4407,11 @@ impl App {
         let me = self.current_user().cloned();
         let cell_px = query_terminal_cell_size();
         let mut desired_cursor: Option<(u16, u16)> = None;
-        let mut visible_doc_images: Vec<(String, ratatui::layout::Rect)> = Vec::new();
-        let mut zoom_placement: Option<KittyPlacement> = None;
+        let mut visible_doc_images: Vec<VisibleInlineImage> = Vec::new();
+        let mut zoom_payload: Option<ZoomRenderPayload> = None;
 
         let term_size = terminal.size()?;
+        self.last_term_width = term_size.width;
         let list_height = term_size.height.saturating_sub(5) as usize;
         if list_height > 0 {
             if self.cursor < self.scroll {
@@ -3747,6 +4426,13 @@ impl App {
         let highlight_query = self.active_live_filter();
         let syncing = self.in_flight > 0;
         let spinner_tick = self.footer.spinner_tick;
+        // Solid cursor for 700ms after any cursor movement, then gentle 560ms blink
+        let blink_on = self.last_cursor_move.elapsed() < Duration::from_millis(700)
+            || (self.blink_ticks / 7).is_multiple_of(2);
+        let filter_counts_and_cfg = match &self.active_view {
+            ActiveView::Doc(doc) => Some((doc.comment_cfg, doc.compute_filter_counts(me.as_ref()))),
+            _ => None,
+        };
 
         let completed = terminal.draw(|frame| {
             let full = frame.area();
@@ -3816,6 +4502,9 @@ impl App {
                             buf,
                             doc,
                             me.as_ref(),
+                            &self.loaded_images,
+                            cell_px,
+                            blink_on,
                             now,
                             &mut self.hyperlinks,
                         );
@@ -3831,7 +4520,7 @@ impl App {
 
             if self.page_search_active && layout[1].height >= 3 {
                 let block = Block::default()
-                    .title(" Search (Enter: jump · Esc: close) ")
+                    .title(" Search (live filter · Enter: jump · Esc: cancel) ")
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(theme::focused_border_style())
@@ -3850,6 +4539,17 @@ impl App {
             }
             if self.snooze_modal.open {
                 self.snooze_modal.render(full, buf);
+            }
+            if self.comment_filter_modal.open {
+                if let Some((cfg, counts)) = filter_counts_and_cfg {
+                    self.comment_filter_modal.render(full, buf, cfg, counts);
+                }
+            }
+            if self.post_picker_modal.open {
+                self.post_picker_modal.render(full, buf);
+            }
+            if self.confirm_modal.open {
+                self.confirm_modal.render(full, buf);
             }
             if self.comment_modal.open {
                 desired_cursor = self.comment_modal.render(full, buf);
@@ -3871,7 +4571,7 @@ impl App {
                     .image_zoom_modal
                     .current_image()
                     .and_then(|img| self.loaded_images.get(&img.object_id));
-                zoom_placement = self.image_zoom_modal.render(full, buf, loaded, cell_px);
+                zoom_payload = self.image_zoom_modal.render(full, buf, loaded, cell_px);
             }
             if self.link_picker.open {
                 self.link_picker
@@ -3926,63 +4626,58 @@ impl App {
             desired_cursor,
         );
 
-        // Emit Kitty graphics inline placements when supported (gracefully skipped on non-Kitty)
-        if is_kitty() {
-            let mut desired_placements: Vec<KittyPlacement> = Vec::new();
-            let modal_blocking_inline = self.login_modal.open
-                || self.help_modal.open
-                || self.exit_modal.open
-                || self.sharing_modal.open
-                || self.comment_modal.open
-                || self.link_picker.open
-                || self.conflict_modal.open
-                || self.api_error_modal.open
-                || self.text_prompt.open;
-
-            if let Some(zp) = zoom_placement {
-                if let Some(img) = self
-                    .image_zoom_modal
-                    .current_image()
-                    .and_then(|i| self.loaded_images.get_mut(&i.object_id))
-                {
+        // Emit Kitty graphics: virtual placements (U=1) for inline Unicode placeholders,
+        // and dedicated ZOOM_KITTY_IMAGE_ID for pixel-cropped full-screen Zoom Viewer!
+        if kitty_images_enabled() {
+            for vis in &visible_doc_images {
+                if let Some(img) = self.loaded_images.get_mut(&vis.object_id) {
                     if !img.transmitted {
-                        let seq = encode_kitty_transmit_png(img.kitty_id, &img.png_bytes);
+                        let raw_seq = encode_kitty_transmit_png(img.kitty_id, &img.png_bytes);
+                        let seq = wrap_tmux_passthrough(&raw_seq);
                         let _ = stdout.write_all(seq.as_bytes());
                         img.transmitted = true;
                     }
-                }
-                desired_placements.push(zp);
-            } else if !modal_blocking_inline && !visible_doc_images.is_empty() {
-                for (obj_id, rect) in visible_doc_images {
-                    if let Some(img) = self.loaded_images.get_mut(&obj_id) {
-                        if !img.transmitted {
-                            let seq = encode_kitty_transmit_png(img.kitty_id, &img.png_bytes);
-                            let _ = stdout.write_all(seq.as_bytes());
-                            img.transmitted = true;
-                        }
-                        let (cols, rows) = compute_image_cell_size(
-                            img.width_px,
-                            img.height_px,
-                            rect.width,
-                            rect.height,
-                            cell_px,
-                        );
-                        desired_placements.push(KittyPlacement {
-                            image_id: img.kitty_id,
-                            col: rect.x,
-                            row: rect.y,
-                            cols,
-                            rows,
-                            src_y: 0,
-                            src_h: 0,
-                        });
+                    if img.virtual_placement != Some((vis.cols, vis.rows)) {
+                        let vp = encode_kitty_virtual_placement(img.kitty_id, vis.cols, vis.rows);
+                        let _ = stdout.write_all(vp.as_bytes());
+                        img.virtual_placement = Some((vis.cols, vis.rows));
                     }
                 }
             }
 
-            if desired_placements != self.last_kitty_placements {
-                let _ = emit_kitty_placements(&mut stdout, &desired_placements, desired_cursor);
-                self.last_kitty_placements = desired_placements;
+            if zoom_payload != self.last_zoom_payload {
+                let del_zoom = encode_kitty_delete_id(ZOOM_KITTY_IMAGE_ID);
+                let _ = stdout.write_all(del_zoom.as_bytes());
+                if let Some(ref zp) = zoom_payload {
+                    if let Some(img) = self.loaded_images.get(&zp.object_id) {
+                        let png_to_send = if zp.crop_w < img.width_px || zp.crop_h < img.height_px {
+                            cropped_png_b64(
+                                &img.png_bytes,
+                                zp.crop_x,
+                                zp.crop_y,
+                                zp.crop_w,
+                                zp.crop_h,
+                            )
+                            .map(|(b, _)| b)
+                            .unwrap_or_else(|_| img.png_bytes.clone())
+                        } else {
+                            img.png_bytes.clone()
+                        };
+                        let _ = crossterm::execute!(
+                            stdout,
+                            crossterm::cursor::Hide,
+                            crossterm::cursor::MoveTo(zp.col, zp.row)
+                        );
+                        let seq = encode_kitty_zoom_transmit_and_place(
+                            ZOOM_KITTY_IMAGE_ID,
+                            &png_to_send,
+                            zp.cols,
+                            zp.rows,
+                        );
+                        let _ = stdout.write_all(seq.as_bytes());
+                    }
+                }
+                self.last_zoom_payload = zoom_payload;
             }
         }
 
@@ -4059,24 +4754,26 @@ impl App {
                     self.footer.hints = if doc.pane_mode == DocPaneMode::CommentsSplit {
                         vec![
                             KeyHint::enabled("Tab", "Layout"),
-                            KeyHint::enabled("r", "Reply"),
-                            KeyHint::enabled("e", "Edit"),
-                            KeyHint::enabled("x", "Resolve"),
-                            KeyHint::enabled("f", "Filter"),
-                            KeyHint::enabled("S", "Sort"),
-                            KeyHint::enabled("c/C", "New"),
+                            KeyHint::enabled("J/K", "Thread"),
+                            KeyHint::enabled("n/p", "Msg"),
+                            KeyHint::enabled("r/i", "Reply/Edit"),
+                            KeyHint::enabled("D/X", "Resolve/Del"),
+                            KeyHint::enabled("C", "Filter"),
+                            KeyHint::enabled("t/T", "Fold"),
+                            KeyHint::enabled("Enter", "Jump"),
                             KeyHint::enabled("Esc", esc_label),
                         ]
                     } else {
                         vec![
                             KeyHint::enabled("M/i", "Edit"),
                             KeyHint::enabled("Tab", "Comments"),
+                            KeyHint::enabled("J/K", "Thread"),
                             KeyHint::enabled("o", "Outline"),
                             KeyHint::enabled("t", "Fold"),
                             KeyHint::enabled("v/V", "Visual"),
-                            KeyHint::enabled("c/C", "Comment"),
-                            KeyHint::enabled("z", "Snooze"),
-                            KeyHint::enabled("/", "Search"),
+                            KeyHint::enabled("c/C", "Comment/Filter"),
+                            KeyHint::enabled("[/]", "Width"),
+                            KeyHint::enabled("P", "Images"),
                             KeyHint::enabled("O", "Links"),
                             KeyHint::enabled("Esc", esc_label),
                         ]
@@ -4723,30 +5420,100 @@ fn dashboard_help_sections() -> Vec<HelpSection> {
 fn doc_help_sections() -> Vec<HelpSection> {
     vec![
         HelpSection::new(
-            "Google Docs Navigation",
+            "Google Docs Vim Navigation",
             vec![
-                HelpEntry::new("j / k / h / l", "Vim cursor movement"),
-                HelpEntry::new("0 / $ / gg / G", "Line start/end, doc top/bottom"),
-                HelpEntry::new("Ctrl+d / Ctrl+u", "Half-page scroll"),
-                HelpEntry::new("v / V", "Visual character / line selection"),
-                HelpEntry::new("t", "Toggle heading fold"),
-                HelpEntry::new("o", "Open Tabs & Document Outline modal"),
-                HelpEntry::new("[ / ] / gt / gT", "Switch document tabs"),
-                HelpEntry::new("/ / n / N / * / #", "Search & word-under-cursor search"),
                 HelpEntry::new(
-                    "O / y / Y",
-                    "Link picker / Yank text / Copy Markdown [Title](url)",
+                    "h / j / k / l",
+                    "Character block cursor movement (skips chrome)",
+                ),
+                HelpEntry::new("w / b / e, W / B / E", "Cross-line word / WORD motions"),
+                HelpEntry::new(
+                    "0 / ^ / $ / %",
+                    "Line start, non-blank, end, matching bracket",
+                ),
+                HelpEntry::new("{ / } / - / +", "Paragraph jumps & line non-blank moves"),
+                HelpEntry::new("f<ch> / ; / ,", "Find character on line & repeat"),
+                HelpEntry::new(
+                    "H / L",
+                    "Horizontal pan ±8 cols (in Comments: thread top/bot)",
                 ),
                 HelpEntry::new(
-                    "Ctrl+o",
-                    "Pop document into new kmux tab & return to Dashboard",
+                    "u / d / Ctrl+u / Ctrl+d",
+                    "Half-page scroll (0.5× viewport)",
+                ),
+                HelpEntry::new(
+                    "Ctrl+b/f / PgUp/Dn / Space",
+                    "Full-page scroll (0.8× viewport)",
+                ),
+                HelpEntry::new("gg / Home / G / End", "Jump to top / bottom"),
+                HelpEntry::new(
+                    "v / V / o / y",
+                    "Char/Line Visual, swap ends, clean paragraph yank",
+                ),
+                HelpEntry::new(
+                    "/ / n / N / * / #",
+                    "Live incremental search & whole-word under cursor",
+                ),
+                HelpEntry::new(
+                    "[ / ] / < / >",
+                    "Adjust prose width (±8 cols) / switch doc sub-tabs",
+                ),
+                HelpEntry::new("o / t", "Tabs & Outline modal / Fold heading (or comment)"),
+                HelpEntry::new(
+                    "O / Y / Ctrl+S / R",
+                    "Links / Copy Markdown / Star / Refresh",
+                ),
+                HelpEntry::new(
+                    "P / Enter (on image)",
+                    "Full-screen pixel-cropped Zoom Image Viewer",
+                ),
+                HelpEntry::new(
+                    "z / p / Ctrl+o",
+                    "Snooze / Sharing modal / Pop out to new kmux tab",
+                ),
+            ],
+        ),
+        HelpSection::new(
+            "Comments & Review",
+            vec![
+                HelpEntry::new(
+                    "Tab / Shift+Tab",
+                    "Cycle Doc (split) → Comments → Doc (full)",
+                ),
+                HelpEntry::new(
+                    "J / K",
+                    "Select next / prev comment thread from either column",
+                ),
+                HelpEntry::new(
+                    "C",
+                    "Comment Filter & Sort modal (Open/Resolved/For you/Tabs/Sugg)",
+                ),
+                HelpEntry::new(
+                    "c",
+                    "New comment (Visual quote / paragraph quote / doc-level)",
+                ),
+                HelpEntry::new(
+                    "r / i / D / X",
+                    "Reply / Edit own / Resolve-Reopen / Delete own",
+                ),
+                HelpEntry::new(
+                    "n / p / e / E",
+                    "Step messages & expand/collapse long messages (Comments)",
+                ),
+                HelpEntry::new(
+                    "t / T / Enter",
+                    "Fold thread / fold all / jump to anchor & focus Doc",
+                ),
+                HelpEntry::new(
+                    "Esc",
+                    "Back to Dashboard (or Exit / Restart in single-file mode)",
                 ),
             ],
         ),
         HelpSection::new(
             "In-TUI WYSIWYG Vim Editor",
             vec![
-                HelpEntry::new("M / i", "Enter Edit Mode (Normal / Insert)"),
+                HelpEntry::new("M / i (in Doc)", "Enter Edit Mode (Normal / Insert)"),
                 HelpEntry::new(
                     "d/c/y + motion/obj",
                     "Operators with w/b/e/$/0 and iw/aw/i\"/i)/ip",
@@ -4767,28 +5534,6 @@ fn doc_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new(
                     "u / Ctrl+R / Ctrl+S",
                     "Undo / Redo / Save now (idle auto-save on)",
-                ),
-            ],
-        ),
-        HelpSection::new(
-            "Comments & Review",
-            vec![
-                HelpEntry::new(
-                    "Tab / Shift+Tab",
-                    "Cycle Doc (split) → Comments → Doc (full)",
-                ),
-                HelpEntry::new("c / C", "New quoted comment / doc-level comment"),
-                HelpEntry::new("r / e / x", "Reply / Edit / Resolve-Reopen (in Comments)"),
-                HelpEntry::new("f / S", "Cycle comment filter / Toggle sort"),
-                HelpEntry::new("H", "Toggle inline suggested edits visibility"),
-                HelpEntry::new(
-                    "z / Z",
-                    "Snooze / Quick-unsnooze · Zoom embedded image viewer",
-                ),
-                HelpEntry::new("p", "Sharing & Permissions modal"),
-                HelpEntry::new(
-                    "Esc",
-                    "Back to Dashboard (or Exit / Restart in single-file mode)",
                 ),
             ],
         ),

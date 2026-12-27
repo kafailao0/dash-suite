@@ -21,6 +21,8 @@ pub struct GoogleDocument {
     pub lists: HashMap<String, DocListDef>,
     #[serde(default)]
     pub inline_objects: HashMap<String, InlineObject>,
+    #[serde(default)]
+    pub footnotes: HashMap<String, DocFootnote>,
     /// Multi-tab payload returned when `includeTabsContent=true`.
     #[serde(default)]
     pub tabs: Vec<DocTab>,
@@ -59,6 +61,17 @@ pub struct DocumentTab {
     pub lists: HashMap<String, DocListDef>,
     #[serde(default)]
     pub inline_objects: HashMap<String, InlineObject>,
+    #[serde(default)]
+    pub footnotes: HashMap<String, DocFootnote>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocFootnote {
+    #[serde(default)]
+    pub footnote_id: String,
+    #[serde(default)]
+    pub content: Vec<StructuralElement>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -127,6 +140,8 @@ pub struct Bullet {
     pub list_id: String,
     #[serde(default)]
     pub nesting_level: usize,
+    #[serde(default)]
+    pub text_style: Option<TextStyle>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -147,11 +162,35 @@ pub struct ParagraphElement {
     #[serde(default)]
     pub date_element: Option<DateElement>,
     #[serde(default)]
+    pub dropdown_chip: Option<DropdownChipElement>,
+    #[serde(default)]
     pub horizontal_rule: Option<serde_json::Value>,
     #[serde(default)]
     pub footnote_reference: Option<FootnoteReference>,
     #[serde(default)]
     pub page_break: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DropdownChipElement {
+    #[serde(default)]
+    pub dropdown_chip_properties: DropdownChipProperties,
+    #[serde(default)]
+    pub selected_option: Option<String>,
+    #[serde(default)]
+    pub display_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DropdownChipProperties {
+    #[serde(default)]
+    pub display_text: String,
+    #[serde(default)]
+    pub selected_option: String,
+    #[serde(default)]
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -165,6 +204,8 @@ pub struct TextRun {
     pub suggested_insertion_ids: Vec<String>,
     #[serde(default)]
     pub suggested_deletion_ids: Vec<String>,
+    #[serde(default)]
+    pub suggested_text_style_changes: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

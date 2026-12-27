@@ -156,7 +156,61 @@ impl DriveComment {
     }
 }
 
-/// Filter modes for the Comments sidebar.
+/// Base visibility mode for the `C` Comment Filter & Sort Modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommentBaseFilter {
+    #[default]
+    OpenOnly,
+    OpenAndResolved,
+    Hidden,
+}
+
+impl CommentBaseFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenOnly => "Open",
+            Self::OpenAndResolved => "Open+Resolved",
+            Self::Hidden => "Hidden",
+        }
+    }
+}
+
+/// Orthogonal comment filter & sort state for `DocPage` (`C` modal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommentFilterConfig {
+    pub base: CommentBaseFilter,
+    pub for_you_only: bool,
+    pub all_tabs: bool,
+    pub hide_suggested_edits: bool,
+    pub sort: CommentSort,
+}
+
+impl Default for CommentFilterConfig {
+    fn default() -> Self {
+        Self {
+            base: CommentBaseFilter::OpenOnly,
+            for_you_only: false,
+            all_tabs: false,
+            hide_suggested_edits: false,
+            sort: CommentSort::Newest,
+        }
+    }
+}
+
+impl CommentFilterConfig {
+    pub fn summary_label(self) -> String {
+        let mut parts = vec![self.base.label().to_string()];
+        if self.for_you_only {
+            parts.push("For you".to_string());
+        }
+        if self.all_tabs {
+            parts.push("All tabs".to_string());
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Filter modes for the Comments sidebar (legacy simple cycle used by `SheetPage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CommentFilter {
     #[default]
