@@ -801,7 +801,7 @@ impl App {
         let mut cursor_pos: Option<(u16, u16)> = None;
         let mut new_metrics = LayoutMetrics::default();
 
-        terminal.draw(|frame| {
+        let completed = terminal.draw(|frame| {
             let area = frame.area();
             let buf = frame.buffer_mut();
 
@@ -907,11 +907,16 @@ impl App {
 
         self.layout = new_metrics;
 
-        // Post-draw overlays: OSC 8 hyperlinks + Kitty inline image preview
+        // Post-draw overlays: OSC 8 hyperlinks (using the just-rendered `completed.buffer`,
+        // not `current_buffer_mut()` which was already swapped/reset) + Kitty inline preview.
         {
-            let buf = terminal.current_buffer_mut();
             let mut stdout = io::stdout();
-            let _ = emit_osc8_overlay_with_cursor(&mut stdout, buf, &self.hyperlinks, cursor_pos);
+            let _ = emit_osc8_overlay_with_cursor(
+                &mut stdout,
+                completed.buffer,
+                &self.hyperlinks,
+                cursor_pos,
+            );
 
             if self.kitty_supported && self.config.inline_images {
                 if !any_modal {
