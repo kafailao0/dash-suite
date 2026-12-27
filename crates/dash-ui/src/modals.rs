@@ -792,22 +792,49 @@ fn trim_trailing_url_punct(url: &str) -> &str {
     url.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '>'])
 }
 
-/// Open `url` using a user-configured command or the platform default (`xdg-open` / `open`).
+/// Open `url` using a user-configured command, Kitty/`kitty-mux` `OSC 1337 SetUserVar=open_url`
+/// (when running under `kmux` or headless Kitty SSH so the URL opens in the user's local browser),
+/// or the platform default (`xdg-open` / `open`).
 ///
 /// If `open_command` contains `{url}`, it is substituted; otherwise `url` is appended as an
-/// argument. Returns [`OpenUrlStatus::Fallback`] cleanly if the opener binary is not found
-/// (for example in a headless SSH session).
+/// argument. Returns [`OpenUrlStatus::Fallback`] cleanly if no opener is available (for example
+/// in a headless non-Kitty SSH session).
 pub fn open_url(url: &str, open_command: Option<&str>) -> OpenUrlStatus {
+    let explicit_cmd = open_command.map(str::trim).filter(|s| !s.is_empty());
+
+    // When no explicit open_command is configured and we are inside kitty-mux (or remote Kitty SSH),
+    // emit a one-shot OSC 1337 `SetUserVar=open_url` so Kitty opens the URL in the local browser.
+    if explicit_cmd.is_none() && terminal::should_use_kitty_open_url(url) {
+        return match terminal::open_url_via_kitty_stdout(url) {
+            Ok(()) => OpenUrlStatus::Opened {
+                command: "kitty-osc1337".to_string(),
+            },
+            Err(err) => OpenUrlStatus::Fallback {
+                url: url.to_string(),
+                reason: format!("kitty-osc1337: {err}"),
+            },
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    if explicit_cmd.is_none() {
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_display {
+            return OpenUrlStatus::Fallback {
+                url: url.to_string(),
+                reason: "no DISPLAY or WAYLAND_DISPLAY available".to_string(),
+            };
+        }
+    }
+
     let default_cmd = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
 
-    let cmd_str = open_command
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_cmd);
+    let cmd_str = explicit_cmd.unwrap_or(default_cmd);
 
     let parts: Vec<String> = cmd_str.split_whitespace().map(ToOwned::to_owned).collect();
     let Some((program, rest)) = parts.split_first() else {

@@ -415,6 +415,55 @@ pub fn set_notify_priority<W: Write>(writer: &mut W, value: &str) -> io::Result<
     set_user_var(writer, "notify_priority", value)
 }
 
+/// Emit a one-shot ST-terminated OSC 1337 `SetUserVar=open_url=<base64(url)>` sequence
+/// directly to `writer` (without persisting via `kmux set-var`) so `kitty-mux` opens the
+/// HTTP(S) URL in the user's local browser over SSH.
+pub fn open_url_via_osc1337<W: Write>(writer: &mut W, url: &str) -> io::Result<()> {
+    let seq = encode_osc1337_user_var("open_url", url);
+    writer.write_all(seq.as_bytes())?;
+    writer.flush()
+}
+
+/// Emit a one-shot `open_url` user var directly to stdout.
+pub fn open_url_via_kitty_stdout(url: &str) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    open_url_via_osc1337(&mut stdout, url)
+}
+
+/// Pure helper determining whether `open_url` should route through Kitty/kitty-mux's
+/// `OSC 1337 SetUserVar=open_url` handler instead of spawning a local `xdg-open`/`open` process.
+pub fn should_use_kitty_open_url_from_env(
+    url: &str,
+    is_kmux: bool,
+    is_kitty_term: bool,
+    has_ssh: bool,
+    has_display: bool,
+) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    if is_kmux {
+        return true;
+    }
+    if is_kitty_term && (has_ssh || (!cfg!(target_os = "macos") && !has_display)) {
+        return true;
+    }
+    false
+}
+
+/// Check the current process environment to decide whether to open HTTP(S) URLs via
+/// Kitty / `kitty-mux` (`OSC 1337 SetUserVar=open_url`).
+pub fn should_use_kitty_open_url(url: &str) -> bool {
+    let has_ssh = std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("SSH_CLIENT").is_some_and(|v| !v.is_empty());
+    let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    should_use_kitty_open_url_from_env(url, is_kmux_managed(), is_kitty(), has_ssh, has_display)
+}
+
 /// Encode an ST-terminated OSC 2 window title sequence.
 pub fn encode_osc2_title(title: &str) -> String {
     format!("\x1b]2;{title}\x1b\\")
@@ -844,6 +893,50 @@ mod tests {
         ));
         // Empty TMUX does not suppress kmux management
         assert!(is_kmux_managed_from_env(Some(""), Some("1"), None, None));
+    }
+
+    #[test]
+    fn open_url_via_osc1337_and_detection_handle_kmux_and_ssh() {
+        let mut out = Vec::new();
+        open_url_via_osc1337(&mut out, "https://drive.google.com/file/d/abc/view").unwrap();
+        let emitted = String::from_utf8(out).unwrap();
+        assert_eq!(
+            emitted,
+            encode_osc1337_user_var("open_url", "https://drive.google.com/file/d/abc/view")
+        );
+
+        // HTTP(S) inside kmux -> true
+        assert!(should_use_kitty_open_url_from_env(
+            "https://example.com",
+            true,
+            false,
+            false,
+            true
+        ));
+        // HTTP(S) inside Kitty over SSH -> true
+        assert!(should_use_kitty_open_url_from_env(
+            "http://127.0.0.1:8765",
+            false,
+            true,
+            true,
+            false
+        ));
+        // Non-HTTP URLs (e.g. local file or mailto) -> false
+        assert!(!should_use_kitty_open_url_from_env(
+            "mailto:user@example.com",
+            true,
+            true,
+            true,
+            false
+        ));
+        // Plain local Linux desktop (no kmux, no SSH, has DISPLAY) -> false (use xdg-open)
+        assert!(!should_use_kitty_open_url_from_env(
+            "https://example.com",
+            false,
+            true,
+            false,
+            true
+        ));
     }
 
     #[test]
