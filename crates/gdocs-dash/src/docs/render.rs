@@ -41,6 +41,10 @@ pub struct RenderedLine {
     pub image_row_idx: Option<usize>,
     pub image_slot_cols: Option<usize>,
     pub image_slot_rows: Option<usize>,
+    /// Per-char mapping back to `(editor_para_idx, editor_char_idx)` during In-Place WYSIWYG editing.
+    pub editor_pos_map: Vec<Option<(usize, usize)>>,
+    /// Screen char column slots for empty editable paragraphs / table cells: `(screen_char_col, editor_para_idx)`.
+    pub empty_editor_slots: Vec<(usize, usize)>,
 }
 
 impl RenderedLine {
@@ -73,9 +77,11 @@ pub struct RenderedDoc {
     pub block_to_line: HashMap<usize, usize>,
     /// Line ranges occupied by embedded images (`object_id -> (start_line, height_lines)`).
     pub image_slots: HashMap<String, (usize, usize)>,
+    /// Computed column widths per table `block_idx` (captured when entering Edit Mode to lock widths).
+    pub computed_table_col_widths: HashMap<usize, Vec<usize>>,
 }
 
-/// Optional rendering parameters for images & inline comment badges.
+/// Optional rendering parameters for images, inline comment badges, locked table widths & WYSIWYG edit mapping.
 #[derive(Debug, Clone, Default)]
 pub struct RenderDocOptions {
     pub kitty_images_enabled: bool,
@@ -86,14 +92,20 @@ pub struct RenderDocOptions {
     pub folded_hidden_comments: HashMap<usize, usize>,
     /// Actual decoded image dimensions `(width_px, height_px)` when available.
     pub loaded_image_dims: HashMap<String, (u32, u32)>,
+    /// Locked column widths per table `block_idx` so columns never jitter while typing in Edit Mode.
+    pub locked_table_col_widths: HashMap<usize, Vec<usize>>,
+    /// Mapping from materialized block/cell key (`"b:{idx}"` / `"t:{b}:{r}:{c}:{p}"`) -> `editor_para_idx`.
+    pub editor_para_map: HashMap<String, usize>,
 }
 
-/// Styled segment tagged with whether its characters are selectable document text.
+/// Styled segment tagged with whether its characters are selectable document text and optional
+/// `(editor_para_idx, editor_char_idx)` positions for In-Place WYSIWYG editing.
 #[derive(Debug, Clone)]
 struct MaskedRun {
     text: String,
     style: Style,
     selectable: bool,
+    editor_positions: Vec<Option<(usize, usize)>>,
 }
 
 impl MaskedRun {
@@ -102,6 +114,46 @@ impl MaskedRun {
             text: text.into(),
             style,
             selectable: true,
+            editor_positions: Vec::new(),
+        }
+    }
+
+    fn text_mapped(
+        text: impl Into<String>,
+        style: Style,
+        editor_pos: Option<(usize, usize)>,
+    ) -> Self {
+        let s = text.into();
+        let editor_positions = match editor_pos {
+            Some((pi, start_c)) => (0..s.chars().count())
+                .map(|off| Some((pi, start_c + off)))
+                .collect(),
+            None => Vec::new(),
+        };
+        Self {
+            text: s,
+            style,
+            selectable: true,
+            editor_positions,
+        }
+    }
+
+    fn atomic_mapped(
+        text: impl Into<String>,
+        style: Style,
+        selectable: bool,
+        editor_pos: Option<(usize, usize)>,
+    ) -> Self {
+        let s = text.into();
+        let editor_positions = match editor_pos {
+            Some(pos) => vec![Some(pos); s.chars().count()],
+            None => Vec::new(),
+        };
+        Self {
+            text: s,
+            style,
+            selectable,
+            editor_positions,
         }
     }
 
@@ -110,9 +162,17 @@ impl MaskedRun {
             text: text.into(),
             style,
             selectable: false,
+            editor_positions: Vec::new(),
         }
     }
 }
+
+type WrappedLineTuple = (
+    Vec<Span<'static>>,
+    String,
+    Vec<bool>,
+    Vec<Option<(usize, usize)>>,
+);
 
 /// Render a [`ParsedDocTab`] to terminal [`RenderedDoc`] lines for the given `width`.
 pub fn render_doc_tab(
@@ -149,6 +209,7 @@ pub fn render_doc_tab_with_options(
     let mut lines = Vec::new();
     let mut block_to_line = HashMap::new();
     let mut image_slots = HashMap::new();
+    let mut computed_table_col_widths = HashMap::new();
 
     let mut heading_stack: Vec<(u8, String)> = Vec::new();
     let mut skip_below_level: Option<u8> = None;
@@ -199,10 +260,12 @@ pub fn render_doc_tab_with_options(
                     .get(&block_idx)
                     .copied()
                     .unwrap_or(0);
+                let editor_para_idx = opts.editor_para_map.get(&format!("b:{block_idx}")).copied();
                 render_paragraph(
                     p,
                     block_idx,
                     para_id,
+                    editor_para_idx,
                     &crumb,
                     &stack_titles,
                     wrap_width,
@@ -217,7 +280,7 @@ pub fn render_doc_tab_with_options(
             DocBlock::Table {
                 rows, col_count, ..
             } => {
-                render_table(
+                let widths = render_table(
                     rows,
                     *col_count,
                     block_idx,
@@ -227,9 +290,13 @@ pub fn render_doc_tab_with_options(
                     wrap_width,
                     badges.map(Vec::as_slice).unwrap_or(&[]),
                     show_suggestions,
+                    opts,
                     hyperlinks,
                     &mut lines,
                 );
+                if !widths.is_empty() {
+                    computed_table_col_widths.insert(block_idx, widths);
+                }
             }
             DocBlock::HorizontalRule { .. } => {
                 let hr = "─".repeat(wrap_width.saturating_sub(2).max(10));
@@ -251,6 +318,8 @@ pub fn render_doc_tab_with_options(
                     image_row_idx: None,
                     image_slot_cols: None,
                     image_slot_rows: None,
+                    editor_pos_map: Vec::new(),
+                    empty_editor_slots: Vec::new(),
                 });
                 push_blank(&mut lines, block_idx, &crumb, &stack_titles);
             }
@@ -292,6 +361,8 @@ pub fn render_doc_tab_with_options(
             image_row_idx: None,
             image_slot_cols: None,
             image_slot_rows: None,
+            editor_pos_map: Vec::new(),
+            empty_editor_slots: Vec::new(),
         });
         for fn_item in &tab.footnotes {
             let para_id = next_para_id;
@@ -308,7 +379,7 @@ pub fn render_doc_tab_with_options(
                 prefix.width(),
                 wrap_width,
             );
-            for (spans, plain, mask) in wrapped {
+            for (spans, plain, mask, epos) in wrapped {
                 lines.push(RenderedLine {
                     line: Line::from(spans),
                     plain_text: plain,
@@ -323,6 +394,8 @@ pub fn render_doc_tab_with_options(
                     image_row_idx: None,
                     image_slot_cols: None,
                     image_slot_rows: None,
+                    editor_pos_map: epos,
+                    empty_editor_slots: Vec::new(),
                 });
             }
         }
@@ -344,6 +417,8 @@ pub fn render_doc_tab_with_options(
             image_row_idx: None,
             image_slot_cols: None,
             image_slot_rows: None,
+            editor_pos_map: Vec::new(),
+            empty_editor_slots: Vec::new(),
         });
     }
 
@@ -351,6 +426,7 @@ pub fn render_doc_tab_with_options(
         lines,
         block_to_line,
         image_slots,
+        computed_table_col_widths,
     }
 }
 
@@ -359,6 +435,7 @@ fn paragraph_inline_runs(
     p: &ParagraphBlock,
     base_style: Style,
     show_suggestions: bool,
+    editor_para_idx: Option<usize>,
     hyperlinks: &mut HyperlinkRegistry,
 ) -> Vec<MaskedRun> {
     let checked_item = p
@@ -366,6 +443,7 @@ fn paragraph_inline_runs(
         .as_ref()
         .is_some_and(|b| b.is_checkbox && b.checked);
     let mut runs = Vec::new();
+    let mut char_cursor = 0usize;
     for span in &p.spans {
         match span {
             InlineSpan::Text {
@@ -381,6 +459,11 @@ fn paragraph_inline_runs(
             } => {
                 if !show_suggestions && *suggestion == SuggestionKind::Insertion {
                     continue;
+                }
+                let start_c = char_cursor;
+                let char_len = text.chars().count();
+                if *suggestion != SuggestionKind::Insertion {
+                    char_cursor += char_len;
                 }
                 let mut st = base_style;
                 if *bold {
@@ -412,7 +495,6 @@ fn paragraph_inline_runs(
                 }
                 match suggestion {
                     SuggestionKind::Insertion if show_suggestions => {
-                        // Bold green, NO conflicting selection bg tint
                         st = st.fg(theme::MOCHA_GREEN).add_modifier(Modifier::BOLD);
                     }
                     SuggestionKind::Deletion if show_suggestions => {
@@ -424,83 +506,159 @@ fn paragraph_inline_runs(
                     _ => {}
                 }
 
-                // Lightweight syntax highlighting inside code blocks while preserving links/diffs
+                let ep_pos = if *suggestion != SuggestionKind::Insertion {
+                    editor_para_idx.map(|pi| (pi, start_c))
+                } else {
+                    None
+                };
+
                 if p.is_code_block
                     && link_url.is_none()
                     && (*suggestion == SuggestionKind::None || !show_suggestions)
                 {
-                    runs.extend(highlight_code_runs(text, st));
+                    let mut sub_off = start_c;
+                    for mut hr in highlight_code_runs(text, st) {
+                        let hlen = hr.text.chars().count();
+                        if let Some(pi) = editor_para_idx {
+                            hr.editor_positions =
+                                (0..hlen).map(|o| Some((pi, sub_off + o))).collect();
+                        }
+                        sub_off += hlen;
+                        runs.push(hr);
+                    }
                 } else {
-                    runs.push(MaskedRun::text(text.clone(), st));
+                    runs.push(MaskedRun::text_mapped(text.clone(), st, ep_pos));
                 }
             }
             InlineSpan::SmartChip(chip) => {
+                let atom_pos = editor_para_idx.map(|pi| (pi, char_cursor));
+                char_cursor += 1;
                 let chip_bg = theme::MOCHA_SURFACE1;
                 let cap_style = Style::default().fg(chip_bg).bg(Color::Reset);
                 match chip {
                     SmartChipKind::Person { name, email } => {
                         let handle = if !name.is_empty() { name } else { email };
-                        runs.push(MaskedRun::chrome(PILL_LEFT, cap_style));
-                        runs.push(MaskedRun::text(
+                        runs.push(MaskedRun::atomic_mapped(
+                            PILL_LEFT, cap_style, false, atom_pos,
+                        ));
+                        runs.push(MaskedRun::atomic_mapped(
                             format!("@{handle}"),
                             Style::default()
                                 .fg(theme::MOCHA_SKY)
                                 .bg(chip_bg)
                                 .add_modifier(Modifier::BOLD),
+                            true,
+                            atom_pos,
                         ));
-                        runs.push(MaskedRun::chrome(PILL_RIGHT, cap_style));
+                        runs.push(MaskedRun::atomic_mapped(
+                            PILL_RIGHT, cap_style, false, atom_pos,
+                        ));
                     }
                     SmartChipKind::RichLink { title, uri } => {
                         let tag = hyperlinks.register(uri.clone());
                         let label = if !title.is_empty() { title } else { uri };
-                        runs.push(MaskedRun::chrome(PILL_LEFT, cap_style));
-                        runs.push(MaskedRun::chrome(
+                        runs.push(MaskedRun::atomic_mapped(
+                            PILL_LEFT, cap_style, false, atom_pos,
+                        ));
+                        runs.push(MaskedRun::atomic_mapped(
                             "\u{f0339} ",
                             Style::default().fg(theme::MOCHA_SAPPHIRE).bg(chip_bg),
+                            false,
+                            atom_pos,
                         ));
-                        runs.push(MaskedRun::text(
+                        runs.push(MaskedRun::atomic_mapped(
                             label.clone(),
                             Style::default()
                                 .fg(theme::MOCHA_SAPPHIRE)
                                 .bg(chip_bg)
                                 .add_modifier(Modifier::UNDERLINED)
                                 .underline_color(tag),
+                            true,
+                            atom_pos,
                         ));
-                        runs.push(MaskedRun::chrome(PILL_RIGHT, cap_style));
+                        runs.push(MaskedRun::atomic_mapped(
+                            PILL_RIGHT, cap_style, false, atom_pos,
+                        ));
                     }
                     SmartChipKind::Date { display } => {
-                        runs.push(MaskedRun::chrome(PILL_LEFT, cap_style));
-                        runs.push(MaskedRun::chrome(
+                        runs.push(MaskedRun::atomic_mapped(
+                            PILL_LEFT, cap_style, false, atom_pos,
+                        ));
+                        runs.push(MaskedRun::atomic_mapped(
                             "\u{f00ed} ",
                             Style::default().fg(theme::MOCHA_PEACH).bg(chip_bg),
+                            false,
+                            atom_pos,
                         ));
-                        runs.push(MaskedRun::text(
+                        runs.push(MaskedRun::atomic_mapped(
                             display.clone(),
                             Style::default().fg(theme::MOCHA_PEACH).bg(chip_bg),
+                            true,
+                            atom_pos,
                         ));
-                        runs.push(MaskedRun::chrome(PILL_RIGHT, cap_style));
+                        runs.push(MaskedRun::atomic_mapped(
+                            PILL_RIGHT, cap_style, false, atom_pos,
+                        ));
                     }
                     SmartChipKind::Dropdown { value } => {
-                        runs.push(MaskedRun::chrome(PILL_LEFT, cap_style));
-                        runs.push(MaskedRun::chrome(
+                        runs.push(MaskedRun::atomic_mapped(
+                            PILL_LEFT, cap_style, false, atom_pos,
+                        ));
+                        runs.push(MaskedRun::atomic_mapped(
                             "▾ ",
                             Style::default().fg(theme::MOCHA_MAUVE).bg(chip_bg),
+                            false,
+                            atom_pos,
                         ));
-                        runs.push(MaskedRun::text(
+                        runs.push(MaskedRun::atomic_mapped(
                             value.clone(),
                             Style::default()
                                 .fg(theme::MOCHA_MAUVE)
                                 .bg(chip_bg)
                                 .add_modifier(Modifier::BOLD),
+                            true,
+                            atom_pos,
                         ));
-                        runs.push(MaskedRun::chrome(PILL_RIGHT, cap_style));
+                        runs.push(MaskedRun::atomic_mapped(
+                            PILL_RIGHT, cap_style, false, atom_pos,
+                        ));
                     }
                 }
             }
             InlineSpan::FootnoteRef(num) => {
-                runs.push(MaskedRun::chrome(
+                let atom_pos = editor_para_idx.map(|pi| (pi, char_cursor));
+                char_cursor += 1;
+                runs.push(MaskedRun::atomic_mapped(
                     format!("[^{num}]"),
                     Style::default().fg(theme::MOCHA_MAUVE),
+                    false,
+                    atom_pos,
+                ));
+            }
+            InlineSpan::InlineImage(img) => {
+                let atom_pos = editor_para_idx.map(|pi| (pi, char_cursor));
+                char_cursor += 1;
+                let chip_bg = theme::MOCHA_SURFACE1;
+                let cap_style = Style::default().fg(chip_bg).bg(Color::Reset);
+                let label = if !img.title.is_empty() {
+                    img.title.clone()
+                } else {
+                    "image".to_string()
+                };
+                runs.push(MaskedRun::atomic_mapped(
+                    PILL_LEFT, cap_style, false, atom_pos,
+                ));
+                runs.push(MaskedRun::atomic_mapped(
+                    format!("\u{f02e9} {label}"),
+                    Style::default()
+                        .fg(theme::MOCHA_MAUVE)
+                        .bg(chip_bg)
+                        .add_modifier(Modifier::ITALIC),
+                    true,
+                    atom_pos,
+                ));
+                runs.push(MaskedRun::atomic_mapped(
+                    PILL_RIGHT, cap_style, false, atom_pos,
                 ));
             }
         }
@@ -615,6 +773,7 @@ fn render_paragraph(
     p: &ParagraphBlock,
     block_idx: usize,
     para_id: usize,
+    editor_para_idx: Option<usize>,
     crumb: &str,
     stack_titles: &[String],
     wrap_width: usize,
@@ -625,7 +784,7 @@ fn render_paragraph(
     hyperlinks: &mut HyperlinkRegistry,
     out: &mut Vec<RenderedLine>,
 ) {
-    if p.is_empty() {
+    if p.is_empty() && editor_para_idx.is_none() {
         push_blank(out, block_idx, crumb, stack_titles);
         return;
     }
@@ -638,7 +797,6 @@ fn render_paragraph(
             4 => theme::MOCHA_TEAL,
             _ => theme::MOCHA_SUBTEXT1,
         };
-        // Folded headings show `  ▸ `; unfolded headings have NO redundant `▾ ` prefix
         let prefix = if is_folded {
             "  ▸ ".to_string()
         } else {
@@ -700,7 +858,37 @@ fn render_paragraph(
         (String::new(), Style::default(), theme::text_style(), 0usize)
     };
 
-    let mut runs = paragraph_inline_runs(p, base_style, show_suggestions, hyperlinks);
+    if p.is_empty() {
+        if let Some(ep_idx) = editor_para_idx {
+            let p_chars = prefix_str.chars().count();
+            let spans = if prefix_str.is_empty() {
+                Vec::new()
+            } else {
+                vec![Span::styled(prefix_str.clone(), prefix_style)]
+            };
+            out.push(RenderedLine {
+                line: Line::from(spans),
+                plain_text: prefix_str,
+                selectable_char_mask: vec![false; p_chars],
+                block_idx,
+                source_para_id: para_id,
+                heading_crumb: crumb.to_string(),
+                heading_stack: stack_titles.to_vec(),
+                is_heading: p.heading_level.is_some(),
+                heading_level: p.heading_level,
+                image_object_id: None,
+                image_row_idx: None,
+                image_slot_cols: None,
+                image_slot_rows: None,
+                editor_pos_map: vec![None; p_chars],
+                empty_editor_slots: vec![(p_chars, ep_idx)],
+            });
+            return;
+        }
+    }
+
+    let mut runs =
+        paragraph_inline_runs(p, base_style, show_suggestions, editor_para_idx, hyperlinks);
 
     if p.heading_level.is_some() && is_folded {
         runs.push(MaskedRun::chrome(
@@ -717,7 +905,6 @@ fn render_paragraph(
         }
     }
 
-    // Inline `[ #N]` comment badges at paragraph end (non-selectable chrome)
     for &num in comment_badges {
         runs.push(MaskedRun::chrome(
             format!(" [\u{f0e5} #{num}]"),
@@ -730,10 +917,10 @@ fn render_paragraph(
     let wrapped = wrap_masked_runs(&runs, &prefix_str, prefix_style, extra_indent, wrap_width);
     let first_line_w = wrapped
         .first()
-        .map(|(_, plain, _)| plain.width())
+        .map(|(_, plain, _, _)| plain.width())
         .unwrap_or(0);
 
-    for (idx, (spans, plain, mask)) in wrapped.into_iter().enumerate() {
+    for (idx, (spans, plain, mask, epos)) in wrapped.into_iter().enumerate() {
         out.push(RenderedLine {
             line: Line::from(spans),
             plain_text: plain,
@@ -748,10 +935,11 @@ fn render_paragraph(
             image_row_idx: None,
             image_slot_cols: None,
             image_slot_rows: None,
+            editor_pos_map: epos,
+            empty_editor_slots: Vec::new(),
         });
     }
 
-    // Width-matched H1 (`═` MAUVE) and H2 (`─` SURFACE2) underlines
     if p.heading_level == Some(1) && !is_folded {
         let uw = first_line_w.clamp(8, wrap_width);
         let rule = "═".repeat(uw);
@@ -772,6 +960,8 @@ fn render_paragraph(
             image_row_idx: None,
             image_slot_cols: None,
             image_slot_rows: None,
+            editor_pos_map: Vec::new(),
+            empty_editor_slots: Vec::new(),
         });
     } else if p.heading_level == Some(2) && !is_folded {
         let uw = first_line_w.clamp(8, wrap_width);
@@ -793,6 +983,8 @@ fn render_paragraph(
             image_row_idx: None,
             image_slot_cols: None,
             image_slot_rows: None,
+            editor_pos_map: Vec::new(),
+            empty_editor_slots: Vec::new(),
         });
     }
 
@@ -832,9 +1024,17 @@ struct CellOrigin {
     col_span: usize,
 }
 
+type CellLineTuple = (
+    Vec<Span<'static>>,
+    String,
+    Vec<bool>,
+    Vec<Option<(usize, usize)>>,
+    Option<usize>,
+);
+
 #[derive(Debug, Clone)]
 struct RenderedCellLines {
-    lines: Vec<(Vec<Span<'static>>, String, Vec<bool>)>,
+    lines: Vec<CellLineTuple>,
     span_w: usize,
     para_id: usize,
 }
@@ -850,12 +1050,13 @@ fn render_table(
     wrap_width: usize,
     comment_badges: &[usize],
     show_suggestions: bool,
+    opts: &RenderDocOptions,
     hyperlinks: &mut HyperlinkRegistry,
     out: &mut Vec<RenderedLine>,
-) {
+) -> Vec<usize> {
     let row_count = rows.len();
     if row_count == 0 || col_count == 0 {
-        return;
+        return Vec::new();
     }
 
     // 1. Build full (row_span, col_span) occupancy grid!
@@ -893,23 +1094,32 @@ fn render_table(
         }
     }
 
-    // 2. Compute balanced column widths inside `wrap_width`
+    // 2. Compute balanced column widths inside `wrap_width` (respecting locked widths in Edit Mode!)
     let border_overhead = col_count + 1 + col_count * 2;
     let avail = wrap_width
         .saturating_sub(border_overhead)
         .max(col_count * 4);
-    let mut col_widths = vec![4usize; col_count];
-    for (idx, origin) in cell_origins.iter().enumerate() {
-        if origin.col_span == 1 {
-            let max_line_w = cell_asts[idx]
-                .plain_text(show_suggestions)
-                .lines()
-                .map(UnicodeWidthStr::width)
-                .max()
-                .unwrap_or(0);
-            col_widths[origin.orig_c] = col_widths[origin.orig_c].max(max_line_w.clamp(4, 38));
+    let mut col_widths = if let Some(locked) = opts
+        .locked_table_col_widths
+        .get(&block_idx)
+        .filter(|w| w.len() == col_count)
+    {
+        locked.clone()
+    } else {
+        let mut cw = vec![4usize; col_count];
+        for (idx, origin) in cell_origins.iter().enumerate() {
+            if origin.col_span == 1 {
+                let max_line_w = cell_asts[idx]
+                    .plain_text(show_suggestions)
+                    .lines()
+                    .map(UnicodeWidthStr::width)
+                    .max()
+                    .unwrap_or(0);
+                cw[origin.orig_c] = cw[origin.orig_c].max(max_line_w.clamp(4, 38));
+            }
         }
-    }
+        cw
+    };
     let total_w: usize = col_widths.iter().sum();
     if total_w > avail {
         for w in &mut col_widths {
@@ -935,8 +1145,15 @@ fn render_table(
         let para_id = *next_para_id;
         *next_para_id += 1;
 
-        let mut cell_lines: Vec<(Vec<Span<'static>>, String, Vec<bool>)> = Vec::new();
-        for p in &cell.paragraphs {
+        let mut cell_lines = Vec::new();
+        for (cp_i, p) in cell.paragraphs.iter().enumerate() {
+            let ep_idx = opts
+                .editor_para_map
+                .get(&format!(
+                    "t:{block_idx}:{}:{}:{cp_i}",
+                    origin.orig_r, origin.orig_c
+                ))
+                .copied();
             let (prefix, prefix_style, cont_indent) = if let Some(b) = &p.bullet {
                 let ind = "  ".repeat(b.nesting_level.min(3));
                 let pref = format!("{ind}{} ", b.marker);
@@ -954,16 +1171,34 @@ fn render_table(
             } else {
                 (String::new(), Style::default(), 0)
             };
-            let runs = paragraph_inline_runs(p, base_style, show_suggestions, hyperlinks);
+            let runs = paragraph_inline_runs(p, base_style, show_suggestions, ep_idx, hyperlinks);
             if runs.is_empty() && prefix.is_empty() {
+                if let Some(pi) = ep_idx {
+                    cell_lines.push((Vec::new(), String::new(), Vec::new(), Vec::new(), Some(pi)));
+                }
                 continue;
             }
             let wrapped =
                 wrap_masked_runs(&runs, &prefix, prefix_style, cont_indent, span_w.max(2));
-            cell_lines.extend(wrapped);
+            for (sp, pl, mk, ep) in wrapped {
+                cell_lines.push((sp, pl, mk, ep, None));
+            }
         }
         if cell_lines.is_empty() {
-            cell_lines.push((Vec::new(), String::new(), Vec::new()));
+            let fallback_ep = opts
+                .editor_para_map
+                .get(&format!(
+                    "t:{block_idx}:{}:{}:0",
+                    origin.orig_r, origin.orig_c
+                ))
+                .copied();
+            cell_lines.push((
+                Vec::new(),
+                String::new(),
+                Vec::new(),
+                Vec::new(),
+                fallback_ep,
+            ));
         }
         rendered_cells.push(RenderedCellLines {
             lines: cell_lines,
@@ -1023,6 +1258,8 @@ fn render_table(
             let mut spans: Vec<Span<'static>> = Vec::new();
             let mut plain = String::new();
             let mut mask: Vec<bool> = Vec::new();
+            let mut epos: Vec<Option<(usize, usize)>> = Vec::new();
+            let mut empty_slots: Vec<(usize, usize)> = Vec::new();
 
             let mut c = 0usize;
             while c <= col_count {
@@ -1034,6 +1271,7 @@ fn render_table(
                 spans.push(Span::styled(jch.to_string(), theme::border_style()));
                 plain.push(jch);
                 mask.push(false);
+                epos.push(None);
 
                 if c == col_count {
                     break;
@@ -1041,22 +1279,33 @@ fn render_table(
 
                 if has_h_edge(hr, c) {
                     let seg = "─".repeat(col_widths[c] + 2);
+                    let cnt = seg.chars().count();
                     spans.push(Span::styled(seg.clone(), theme::border_style()));
                     plain.push_str(&seg);
-                    mask.extend(std::iter::repeat_n(false, seg.chars().count()));
+                    mask.extend(std::iter::repeat_n(false, cnt));
+                    epos.extend(std::iter::repeat_n(None, cnt));
                     c += 1;
                 } else if let Some(origin) = occ[hr][c] {
-                    // Interior of a vertically merged cell! Flow its next line right through the suppressed divider!
                     let rc = &rendered_cells[origin.id];
                     let li = cell_line_cursor[origin.id];
                     cell_line_cursor[origin.id] += 1;
-                    push_cell_slice(&mut spans, &mut plain, &mut mask, rc, li);
+                    push_cell_slice(
+                        &mut spans,
+                        &mut plain,
+                        &mut mask,
+                        &mut epos,
+                        &mut empty_slots,
+                        rc,
+                        li,
+                    );
                     c = origin.orig_c + origin.col_span;
                 } else {
                     let seg = " ".repeat(col_widths[c] + 2);
+                    let cnt = seg.chars().count();
                     spans.push(Span::raw(seg.clone()));
                     plain.push_str(&seg);
-                    mask.extend(std::iter::repeat_n(false, seg.chars().count()));
+                    mask.extend(std::iter::repeat_n(false, cnt));
+                    epos.extend(std::iter::repeat_n(None, cnt));
                     c += 1;
                 }
             }
@@ -1075,6 +1324,8 @@ fn render_table(
                 image_row_idx: None,
                 image_slot_cols: None,
                 image_slot_rows: None,
+                editor_pos_map: epos,
+                empty_editor_slots: empty_slots,
             });
         };
 
@@ -1086,6 +1337,8 @@ fn render_table(
             let mut spans: Vec<Span<'static>> = Vec::new();
             let mut plain = String::new();
             let mut mask: Vec<bool> = Vec::new();
+            let mut epos: Vec<Option<(usize, usize)>> = Vec::new();
+            let mut empty_slots: Vec<(usize, usize)> = Vec::new();
             let mut row_para_id = 0usize;
 
             let mut c = 0usize;
@@ -1093,6 +1346,7 @@ fn render_table(
                 spans.push(Span::styled("│", theme::border_style()));
                 plain.push('│');
                 mask.push(false);
+                epos.push(None);
 
                 if let Some(origin) = occ[r][c] {
                     let rc = &rendered_cells[origin.id];
@@ -1101,24 +1355,35 @@ fn render_table(
                     }
                     let li = cell_line_cursor[origin.id];
                     cell_line_cursor[origin.id] += 1;
-                    push_cell_slice(&mut spans, &mut plain, &mut mask, rc, li);
+                    push_cell_slice(
+                        &mut spans,
+                        &mut plain,
+                        &mut mask,
+                        &mut epos,
+                        &mut empty_slots,
+                        rc,
+                        li,
+                    );
                     c = origin.orig_c + origin.col_span;
                 } else {
                     let pad = " ".repeat(col_widths[c] + 2);
+                    let cnt = pad.chars().count();
                     spans.push(Span::raw(pad.clone()));
                     plain.push_str(&pad);
-                    mask.extend(std::iter::repeat_n(false, pad.chars().count()));
+                    mask.extend(std::iter::repeat_n(false, cnt));
+                    epos.extend(std::iter::repeat_n(None, cnt));
                     c += 1;
                 }
             }
             spans.push(Span::styled("│", theme::border_style()));
             plain.push('│');
             mask.push(false);
+            epos.push(None);
 
-            // Attach table-level inline comment badges at the end of the first content row
             if r == 0 && line_i == 0 {
                 for &num in comment_badges {
                     let btxt = format!(" [\u{f0e5} #{num}]");
+                    let cnt = btxt.chars().count();
                     spans.push(Span::styled(
                         btxt.clone(),
                         Style::default()
@@ -1126,7 +1391,8 @@ fn render_table(
                             .add_modifier(Modifier::BOLD),
                     ));
                     plain.push_str(&btxt);
-                    mask.extend(std::iter::repeat_n(false, btxt.chars().count()));
+                    mask.extend(std::iter::repeat_n(false, cnt));
+                    epos.extend(std::iter::repeat_n(None, cnt));
                 }
             }
 
@@ -1144,6 +1410,8 @@ fn render_table(
                 image_row_idx: None,
                 image_slot_cols: None,
                 image_slot_rows: None,
+                editor_pos_map: epos,
+                empty_editor_slots: empty_slots,
             });
         }
 
@@ -1151,26 +1419,35 @@ fn render_table(
     }
 
     push_blank(out, block_idx, crumb, stack_titles);
+    col_widths
 }
 
 fn push_cell_slice(
     spans: &mut Vec<Span<'static>>,
     plain: &mut String,
     mask: &mut Vec<bool>,
+    epos: &mut Vec<Option<(usize, usize)>>,
+    empty_slots: &mut Vec<(usize, usize)>,
     rc: &RenderedCellLines,
     line_idx: usize,
 ) {
-    // Leading 1-space padding (non-selectable chrome)
     spans.push(Span::raw(" "));
     plain.push(' ');
     mask.push(false);
+    epos.push(None);
 
-    let used_w = if let Some((c_spans, c_plain, c_mask)) = rc.lines.get(line_idx) {
+    let cell_start_col = mask.len();
+    let used_w = if let Some((c_spans, c_plain, c_mask, c_epos, empty_ep)) = rc.lines.get(line_idx)
+    {
         for sp in c_spans {
             spans.push(sp.clone());
         }
         plain.push_str(c_plain);
         mask.extend(c_mask.iter().copied());
+        epos.extend(c_epos.iter().copied());
+        if let Some(pi) = empty_ep {
+            empty_slots.push((cell_start_col, *pi));
+        }
         c_plain.width()
     } else {
         0
@@ -1181,6 +1458,7 @@ fn push_cell_slice(
     spans.push(Span::raw(pad_str.clone()));
     plain.push_str(&pad_str);
     mask.extend(std::iter::repeat_n(false, pad));
+    epos.extend(std::iter::repeat_n(None, pad));
 }
 
 fn render_image_block(
@@ -1225,6 +1503,8 @@ fn render_image_block(
             image_row_idx: Some(0),
             image_slot_cols: None,
             image_slot_rows: Some(1),
+            editor_pos_map: Vec::new(),
+            empty_editor_slots: Vec::new(),
         });
         push_blank(out, block_idx, crumb, stack_titles);
         return 1;
@@ -1274,6 +1554,8 @@ fn render_image_block(
             image_row_idx: Some(r),
             image_slot_cols: Some(slot_cols),
             image_slot_rows: Some(slot_rows),
+            editor_pos_map: Vec::new(),
+            empty_editor_slots: Vec::new(),
         });
     }
     push_blank(out, block_idx, crumb, stack_titles);
@@ -1295,6 +1577,8 @@ fn push_blank(out: &mut Vec<RenderedLine>, block_idx: usize, crumb: &str, stack_
         image_row_idx: None,
         image_slot_cols: None,
         image_slot_rows: None,
+        editor_pos_map: Vec::new(),
+        empty_editor_slots: Vec::new(),
     });
 }
 
@@ -1304,17 +1588,20 @@ fn wrap_masked_runs(
     prefix_style: Style,
     cont_indent: usize,
     width: usize,
-) -> Vec<(Vec<Span<'static>>, String, Vec<bool>)> {
-    let mut result = Vec::new();
+) -> Vec<WrappedLineTuple> {
+    let mut result: Vec<WrappedLineTuple> = Vec::new();
     let mut cur_spans: Vec<Span<'static>> = Vec::new();
     let mut cur_plain = String::new();
     let mut cur_mask: Vec<bool> = Vec::new();
+    let mut cur_epos: Vec<Option<(usize, usize)>> = Vec::new();
     let mut cur_w = 0usize;
 
     if !first_prefix.is_empty() {
+        let p_chars = first_prefix.chars().count();
         cur_spans.push(Span::styled(first_prefix.to_string(), prefix_style));
         cur_plain.push_str(first_prefix);
-        cur_mask.extend(std::iter::repeat_n(false, first_prefix.chars().count()));
+        cur_mask.extend(std::iter::repeat_n(false, p_chars));
+        cur_epos.extend(std::iter::repeat_n(None, p_chars));
         cur_w = first_prefix.width();
     }
 
@@ -1324,49 +1611,78 @@ fn wrap_masked_runs(
     let push_cont_indent = |spans: &mut Vec<Span<'static>>,
                             plain: &mut String,
                             mask: &mut Vec<bool>,
+                            epos: &mut Vec<Option<(usize, usize)>>,
                             w: &mut usize| {
         *w = indent_str.len();
         if !indent_str.is_empty() {
             spans.push(Span::raw(indent_str.clone()));
             plain.push_str(&indent_str);
             mask.extend(std::iter::repeat_n(false, indent_str.len()));
+            epos.extend(std::iter::repeat_n(None, indent_str.len()));
         }
     };
 
     for run in runs {
+        let mut run_char_idx = 0usize;
         for raw_segment in run
             .text
             .split_inclusive(|c: char| c.is_whitespace() || c == '\n')
         {
+            let raw_chars = raw_segment.chars().count();
             if raw_segment == "\n" {
                 result.push((
                     std::mem::take(&mut cur_spans),
                     std::mem::take(&mut cur_plain),
                     std::mem::take(&mut cur_mask),
+                    std::mem::take(&mut cur_epos),
                 ));
-                push_cont_indent(&mut cur_spans, &mut cur_plain, &mut cur_mask, &mut cur_w);
+                push_cont_indent(
+                    &mut cur_spans,
+                    &mut cur_plain,
+                    &mut cur_mask,
+                    &mut cur_epos,
+                    &mut cur_w,
+                );
+                run_char_idx += raw_chars;
                 continue;
             }
             let seg = raw_segment.trim_end_matches('\n');
+            let seg_chars = seg.chars().count();
+            let seg_epos = slice_epos(&run.editor_positions, run_char_idx, seg_chars);
             let seg_w = seg.width();
             if cur_w > eff_indent && cur_w + seg_w > width {
                 result.push((
                     std::mem::take(&mut cur_spans),
                     std::mem::take(&mut cur_plain),
                     std::mem::take(&mut cur_mask),
+                    std::mem::take(&mut cur_epos),
                 ));
-                push_cont_indent(&mut cur_spans, &mut cur_plain, &mut cur_mask, &mut cur_w);
+                push_cont_indent(
+                    &mut cur_spans,
+                    &mut cur_plain,
+                    &mut cur_mask,
+                    &mut cur_epos,
+                    &mut cur_w,
+                );
                 let trimmed = seg.trim_start();
+                let trim_skip = seg.chars().count().saturating_sub(trimmed.chars().count());
                 if !trimmed.is_empty() {
+                    let trimmed_epos = slice_epos(
+                        &run.editor_positions,
+                        run_char_idx + trim_skip,
+                        trimmed.chars().count(),
+                    );
                     push_segment_with_hard_wrap(
                         trimmed,
                         run.style,
                         run.selectable,
+                        &trimmed_epos,
                         width,
                         &indent_str,
                         &mut cur_spans,
                         &mut cur_plain,
                         &mut cur_mask,
+                        &mut cur_epos,
                         &mut cur_w,
                         &mut result,
                     );
@@ -1376,11 +1692,13 @@ fn wrap_masked_runs(
                     seg,
                     run.style,
                     run.selectable,
+                    &seg_epos,
                     width,
                     &indent_str,
                     &mut cur_spans,
                     &mut cur_plain,
                     &mut cur_mask,
+                    &mut cur_epos,
                     &mut cur_w,
                     &mut result,
                 );
@@ -1390,16 +1708,38 @@ fn wrap_masked_runs(
                     std::mem::take(&mut cur_spans),
                     std::mem::take(&mut cur_plain),
                     std::mem::take(&mut cur_mask),
+                    std::mem::take(&mut cur_epos),
                 ));
-                push_cont_indent(&mut cur_spans, &mut cur_plain, &mut cur_mask, &mut cur_w);
+                push_cont_indent(
+                    &mut cur_spans,
+                    &mut cur_plain,
+                    &mut cur_mask,
+                    &mut cur_epos,
+                    &mut cur_w,
+                );
             }
+            run_char_idx += raw_chars;
         }
     }
 
     if !cur_spans.is_empty() || result.is_empty() {
-        result.push((cur_spans, cur_plain, cur_mask));
+        result.push((cur_spans, cur_plain, cur_mask, cur_epos));
     }
     result
+}
+
+fn slice_epos(
+    all: &[Option<(usize, usize)>],
+    start: usize,
+    len: usize,
+) -> Vec<Option<(usize, usize)>> {
+    if all.is_empty() {
+        vec![None; len]
+    } else {
+        (0..len)
+            .map(|i| all.get(start + i).copied().flatten())
+            .collect()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1407,53 +1747,96 @@ fn push_segment_with_hard_wrap(
     seg: &str,
     style: Style,
     selectable: bool,
+    seg_epos: &[Option<(usize, usize)>],
     width: usize,
     indent_str: &str,
     cur_spans: &mut Vec<Span<'static>>,
     cur_plain: &mut String,
     cur_mask: &mut Vec<bool>,
+    cur_epos: &mut Vec<Option<(usize, usize)>>,
     cur_w: &mut usize,
-    result: &mut Vec<(Vec<Span<'static>>, String, Vec<bool>)>,
+    result: &mut Vec<WrappedLineTuple>,
 ) {
     let seg_w = seg.width();
+    let seg_chars = seg.chars().count();
     if *cur_w + seg_w <= width || seg_w <= 1 {
         cur_spans.push(Span::styled(seg.to_string(), style));
         cur_plain.push_str(seg);
-        cur_mask.extend(std::iter::repeat_n(selectable, seg.chars().count()));
+        cur_mask.extend(std::iter::repeat_n(selectable, seg_chars));
+        if seg_epos.len() == seg_chars {
+            cur_epos.extend_from_slice(seg_epos);
+        } else {
+            cur_epos.extend(std::iter::repeat_n(None, seg_chars));
+        }
         *cur_w += seg_w;
         return;
     }
-    // Hard-break long tokens (e.g. long URLs or narrow table cells) cleanly at char boundaries
     let mut chunk = String::new();
-    for ch in seg.chars() {
+    let mut chunk_epos: Vec<Option<(usize, usize)>> = Vec::new();
+    for (ci, ch) in seg.chars().enumerate() {
         let cw = ch.width().unwrap_or(0);
         if *cur_w + cw > width && (!chunk.is_empty() || !cur_spans.is_empty()) {
             if !chunk.is_empty() {
+                let clen = chunk.chars().count();
                 cur_spans.push(Span::styled(chunk.clone(), style));
                 cur_plain.push_str(&chunk);
-                cur_mask.extend(std::iter::repeat_n(selectable, chunk.chars().count()));
+                cur_mask.extend(std::iter::repeat_n(selectable, clen));
+                cur_epos.append(&mut chunk_epos);
                 chunk.clear();
             }
             result.push((
                 std::mem::take(cur_spans),
                 std::mem::take(cur_plain),
                 std::mem::take(cur_mask),
+                std::mem::take(cur_epos),
             ));
             *cur_w = indent_str.len();
             if !indent_str.is_empty() {
                 cur_spans.push(Span::raw(indent_str.to_string()));
                 cur_plain.push_str(indent_str);
                 cur_mask.extend(std::iter::repeat_n(false, indent_str.len()));
+                cur_epos.extend(std::iter::repeat_n(None, indent_str.len()));
             }
         }
         chunk.push(ch);
+        chunk_epos.push(seg_epos.get(ci).copied().flatten());
         *cur_w += cw;
     }
     if !chunk.is_empty() {
+        let clen = chunk.chars().count();
         cur_spans.push(Span::styled(chunk.clone(), style));
         cur_plain.push_str(&chunk);
-        cur_mask.extend(std::iter::repeat_n(selectable, chunk.chars().count()));
+        cur_mask.extend(std::iter::repeat_n(selectable, clen));
+        cur_epos.extend(chunk_epos);
     }
+}
+
+/// Locate the rendered `(line_idx, screen_char_col)` for a live WYSIWYG editor position
+/// `(para_idx, char_col)`, cleanly handling EOL (Insert mode) and empty paragraphs/table cells!
+pub fn locate_editor_cursor(
+    rendered: &RenderedDoc,
+    para_idx: usize,
+    char_col: usize,
+) -> Option<(usize, usize)> {
+    let mut last_seen: Option<(usize, usize, usize)> = None;
+    for (li, rl) in rendered.lines.iter().enumerate() {
+        for &(sc, ep) in &rl.empty_editor_slots {
+            if ep == para_idx {
+                return Some((li, sc));
+            }
+        }
+        for (sc, slot) in rl.editor_pos_map.iter().enumerate() {
+            if let Some((ep, ec)) = *slot {
+                if ep == para_idx {
+                    if ec == char_col {
+                        return Some((li, sc));
+                    }
+                    last_seen = Some((li, sc, ec));
+                }
+            }
+        }
+    }
+    last_seen.map(|(li, sc, _)| (li, sc + 1))
 }
 
 /// Match Drive API v3 comments against rendered document lines using `quotedFileContent`.

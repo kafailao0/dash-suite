@@ -1054,3 +1054,557 @@ impl ApiErrorModal {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 2-Field Hyperlink Modal (`Ctrl+K` in Insert / Visual)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HyperlinkFieldFocus {
+    #[default]
+    Text,
+    Url,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HyperlinkModalAction {
+    None,
+    Cancel,
+    RequestDiscard,
+    Submit {
+        start_p: usize,
+        start_c: usize,
+        end_p: usize,
+        end_c: usize,
+        text: String,
+        url: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct HyperlinkModal {
+    pub open: bool,
+    pub focus: HyperlinkFieldFocus,
+    pub text_input: ViInput,
+    pub url_input: ViInput,
+    pub start_p: usize,
+    pub start_c: usize,
+    pub end_p: usize,
+    pub end_c: usize,
+    initial_text: String,
+    initial_url: String,
+}
+
+impl Default for HyperlinkModal {
+    fn default() -> Self {
+        Self {
+            open: false,
+            focus: HyperlinkFieldFocus::Url,
+            text_input: ViInput::new(false, ViMode::Insert).with_placeholder("Display text..."),
+            url_input: ViInput::new(false, ViMode::Insert)
+                .with_placeholder("https://... (empty to remove link)"),
+            start_p: 0,
+            start_c: 0,
+            end_p: 0,
+            end_c: 0,
+            initial_text: String::new(),
+            initial_url: String::new(),
+        }
+    }
+}
+
+impl HyperlinkModal {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_for(
+        &mut self,
+        initial_text: &str,
+        initial_url: &str,
+        start_p: usize,
+        start_c: usize,
+        end_p: usize,
+        end_c: usize,
+    ) {
+        self.open = true;
+        self.start_p = start_p;
+        self.start_c = start_c;
+        self.end_p = end_p;
+        self.end_c = end_c;
+        self.initial_text = initial_text.to_string();
+        self.initial_url = initial_url.to_string();
+        self.text_input.set_text(initial_text);
+        self.text_input.set_mode(ViMode::Insert);
+        self.url_input.set_text(initial_url);
+        self.url_input.set_mode(ViMode::Insert);
+        // Focus URL first when display text is already pre-filled!
+        self.focus = if initial_text.is_empty() {
+            HyperlinkFieldFocus::Text
+        } else {
+            HyperlinkFieldFocus::Url
+        };
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub fn has_changes(&self) -> bool {
+        self.text_input.text() != self.initial_text || self.url_input.text() != self.initial_url
+    }
+
+    fn submit(&mut self) -> HyperlinkModalAction {
+        self.open = false;
+        HyperlinkModalAction::Submit {
+            start_p: self.start_p,
+            start_c: self.start_c,
+            end_p: self.end_p,
+            end_c: self.end_c,
+            text: self.text_input.text().trim().to_string(),
+            url: self.url_input.text().trim().to_string(),
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> HyperlinkModalAction {
+        if !self.open {
+            return HyperlinkModalAction::None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('s') {
+            return self.submit();
+        }
+        if key.code == KeyCode::Tab
+            || key.code == KeyCode::BackTab
+            || key.code == KeyCode::Up
+            || key.code == KeyCode::Down
+        {
+            self.focus = match self.focus {
+                HyperlinkFieldFocus::Text => HyperlinkFieldFocus::Url,
+                HyperlinkFieldFocus::Url => HyperlinkFieldFocus::Text,
+            };
+            return HyperlinkModalAction::None;
+        }
+        if key.code == KeyCode::Enter {
+            return self.submit();
+        }
+        if ctrl && key.code == KeyCode::Char('c') {
+            if self.has_changes() {
+                return HyperlinkModalAction::RequestDiscard;
+            }
+            self.open = false;
+            return HyperlinkModalAction::Cancel;
+        }
+        let active = match self.focus {
+            HyperlinkFieldFocus::Text => &mut self.text_input,
+            HyperlinkFieldFocus::Url => &mut self.url_input,
+        };
+        if key.code == KeyCode::Esc && active.mode() == ViMode::Normal {
+            if self.has_changes() {
+                return HyperlinkModalAction::RequestDiscard;
+            }
+            self.open = false;
+            return HyperlinkModalAction::Cancel;
+        }
+        match active.handle_key(key) {
+            ViAction::Submit => self.submit(),
+            ViAction::Escape => {
+                if self.has_changes() {
+                    HyperlinkModalAction::RequestDiscard
+                } else {
+                    self.open = false;
+                    HyperlinkModalAction::Cancel
+                }
+            }
+            _ => HyperlinkModalAction::None,
+        }
+    }
+
+    pub fn render(&mut self, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
+        if !self.open {
+            return None;
+        }
+        let rect = centered_fixed_rect(66, 10, area);
+        Clear.render(rect, buf);
+        let block = Block::default()
+            .title(Span::styled(
+                " \u{f0339} Edit Hyperlink ",
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_alignment(Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::focused_border_style())
+            .style(Style::default().bg(Color::Reset));
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+        if inner.height < 6 || inner.width < 24 {
+            return None;
+        }
+
+        let t_foc = self.focus == HyperlinkFieldFocus::Text;
+        let u_foc = self.focus == HyperlinkFieldFocus::Url;
+
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                if t_foc { "▶ " } else { "  " },
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Text:",
+                if t_foc {
+                    Style::default()
+                        .fg(theme::MOCHA_BLUE)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    theme::subtext_style()
+                },
+            ),
+        ]))
+        .render(Rect::new(inner.x + 1, inner.y, inner.width - 2, 1), buf);
+        let t_cur = self.text_input.render(
+            Rect::new(inner.x + 3, inner.y + 1, inner.width.saturating_sub(4), 1),
+            buf,
+            t_foc,
+        );
+
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                if u_foc { "▶ " } else { "  " },
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "URL:",
+                if u_foc {
+                    Style::default()
+                        .fg(theme::MOCHA_BLUE)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    theme::subtext_style()
+                },
+            ),
+            Span::styled("  (clear URL to remove link)", theme::dim_style()),
+        ]))
+        .render(Rect::new(inner.x + 1, inner.y + 3, inner.width - 2, 1), buf);
+        let u_cur = self.url_input.render(
+            Rect::new(inner.x + 3, inner.y + 4, inner.width.saturating_sub(4), 1),
+            buf,
+            u_foc,
+        );
+
+        Paragraph::new(Line::from(Span::styled(
+            "Enter: Apply · Tab/↑/↓: Switch Field · Esc: Cancel",
+            theme::dim_style(),
+        )))
+        .render(
+            Rect::new(
+                inner.x + 1,
+                inner.y + inner.height.saturating_sub(1),
+                inner.width - 2,
+                1,
+            ),
+            buf,
+        );
+
+        if t_foc {
+            t_cur
+        } else {
+            u_cur
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contextual 1-Key Table Menu Modal (`t` in EDIT · NORMAL inside a table)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableMenuAction {
+    None,
+    Close,
+    InsertRowBelow,
+    InsertRowAbove,
+    DeleteRow,
+    InsertColRight,
+    InsertColLeft,
+    DeleteCol,
+    MergeRight,
+    MergeDown,
+    Unmerge,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TableMenuModal {
+    pub open: bool,
+    pub table_block_idx: usize,
+    pub table_start_index: i64,
+    pub row: usize,
+    pub col: usize,
+    pub row_span: usize,
+    pub col_span: usize,
+}
+
+impl TableMenuModal {
+    pub fn open_for(
+        &mut self,
+        table_block_idx: usize,
+        table_start_index: i64,
+        row: usize,
+        col: usize,
+        row_span: usize,
+        col_span: usize,
+    ) {
+        self.open = true;
+        self.table_block_idx = table_block_idx;
+        self.table_start_index = table_start_index;
+        self.row = row;
+        self.col = col;
+        self.row_span = row_span.max(1);
+        self.col_span = col_span.max(1);
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> TableMenuAction {
+        if !self.open {
+            return TableMenuAction::None;
+        }
+        let act = match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('t') => TableMenuAction::Close,
+            KeyCode::Char('r') => TableMenuAction::InsertRowBelow,
+            KeyCode::Char('R') => TableMenuAction::InsertRowAbove,
+            KeyCode::Char('x') => TableMenuAction::DeleteRow,
+            KeyCode::Char('c') => TableMenuAction::InsertColRight,
+            KeyCode::Char('C') => TableMenuAction::InsertColLeft,
+            KeyCode::Char('X') => TableMenuAction::DeleteCol,
+            KeyCode::Char('m') => TableMenuAction::MergeRight,
+            KeyCode::Char('M') => TableMenuAction::MergeDown,
+            KeyCode::Char('u') => TableMenuAction::Unmerge,
+            _ => return TableMenuAction::None,
+        };
+        self.open = false;
+        act
+    }
+
+    pub fn render(&self, area: Rect, buf: &mut Buffer) {
+        if !self.open {
+            return;
+        }
+        let rect = centered_fixed_rect(50, 14, area);
+        Clear.render(rect, buf);
+        let block = Block::default()
+            .title(Span::styled(
+                format!(" Table Actions (R{}C{}) ", self.row + 1, self.col + 1),
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_alignment(Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::focused_border_style())
+            .style(Style::default().bg(Color::Reset));
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+        if inner.height < 8 || inner.width < 24 {
+            return;
+        }
+
+        let entries = [
+            ("r", "Insert row below", theme::MOCHA_GREEN),
+            ("R", "Insert row above", theme::MOCHA_GREEN),
+            ("x", "Delete current row", theme::MOCHA_RED),
+            ("c", "Insert column right", theme::MOCHA_SAPPHIRE),
+            ("C", "Insert column left", theme::MOCHA_SAPPHIRE),
+            ("X", "Delete current column", theme::MOCHA_RED),
+            ("m", "Merge with right cell", theme::MOCHA_MAUVE),
+            ("M", "Merge with cell below", theme::MOCHA_MAUVE),
+            ("u", "Unmerge cell", theme::MOCHA_PEACH),
+        ];
+
+        let mut lines: Vec<Line<'static>> = entries
+            .iter()
+            .map(|(k, label, col)| {
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("[{k}]"),
+                        Style::default().fg(*col).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled((*label).to_string(), theme::text_style()),
+                ])
+            })
+            .collect();
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Tip: Visual-select cells + [t] to merge rectangle · Esc Close",
+            theme::dim_style(),
+        )));
+
+        Paragraph::new(lines).render(inner, buf);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Insert Table (Rows × Cols) Modal (`t` in EDIT · NORMAL outside a table)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertTableModalAction {
+    None,
+    Cancel,
+    Insert { rows: usize, cols: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct InsertTableModal {
+    pub open: bool,
+    pub rows: usize,
+    pub cols: usize,
+    /// 0 = rows, 1 = cols
+    pub selected: usize,
+}
+
+impl Default for InsertTableModal {
+    fn default() -> Self {
+        Self {
+            open: false,
+            rows: 3,
+            cols: 3,
+            selected: 0,
+        }
+    }
+}
+
+impl InsertTableModal {
+    pub fn open_default(&mut self) {
+        self.open = true;
+        self.rows = 3;
+        self.cols = 3;
+        self.selected = 0;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> InsertTableModalAction {
+        if !self.open {
+            return InsertTableModalAction::None;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.open = false;
+                InsertTableModalAction::Cancel
+            }
+            KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Char('j')
+            | KeyCode::Char('k') => {
+                self.selected = 1 - self.selected;
+                InsertTableModalAction::None
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') => {
+                if self.selected == 0 {
+                    self.rows = self.rows.saturating_sub(1).max(1);
+                } else {
+                    self.cols = self.cols.saturating_sub(1).max(1);
+                }
+                InsertTableModalAction::None
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('+') | KeyCode::Char('=') => {
+                if self.selected == 0 {
+                    self.rows = (self.rows + 1).min(20);
+                } else {
+                    self.cols = (self.cols + 1).min(12);
+                }
+                InsertTableModalAction::None
+            }
+            KeyCode::Char(d @ '1'..='9') => {
+                let v = (d as u8 - b'0') as usize;
+                if self.selected == 0 {
+                    self.rows = v;
+                } else {
+                    self.cols = v;
+                }
+                InsertTableModalAction::None
+            }
+            KeyCode::Enter => {
+                self.open = false;
+                InsertTableModalAction::Insert {
+                    rows: self.rows,
+                    cols: self.cols,
+                }
+            }
+            _ => InsertTableModalAction::None,
+        }
+    }
+
+    pub fn render(&self, area: Rect, buf: &mut Buffer) {
+        if !self.open {
+            return;
+        }
+        let rect = centered_fixed_rect(44, 9, area);
+        Clear.render(rect, buf);
+        let block = Block::default()
+            .title(Span::styled(
+                " Insert Table ",
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_alignment(Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::focused_border_style())
+            .style(Style::default().bg(Color::Reset));
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+        if inner.height < 5 || inner.width < 24 {
+            return;
+        }
+
+        let mk_row = |label: &str, val: usize, active: bool| -> Line<'static> {
+            let st = if active {
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                theme::text_style()
+            };
+            Line::from(vec![
+                Span::styled(if active { "  ▶ " } else { "    " }, st),
+                Span::styled(format!("{label:<10}"), st),
+                Span::styled(" ◀ ", theme::dim_style()),
+                Span::styled(
+                    format!(" {val:>2} "),
+                    Style::default()
+                        .fg(if active {
+                            theme::MOCHA_CRUST
+                        } else {
+                            theme::MOCHA_TEXT
+                        })
+                        .bg(if active {
+                            theme::MOCHA_BLUE
+                        } else {
+                            theme::MOCHA_SURFACE0
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" ▶ ", theme::dim_style()),
+            ])
+        };
+
+        let lines = vec![
+            Line::from(""),
+            mk_row("Rows:", self.rows, self.selected == 0),
+            mk_row("Columns:", self.cols, self.selected == 1),
+            Line::from(""),
+            Line::from(Span::styled(
+                "  h/l/1-9: Size · Tab/j/k: Field · Enter: Insert",
+                theme::dim_style(),
+            )),
+        ];
+        Paragraph::new(lines).render(inner, buf);
+    }
+}

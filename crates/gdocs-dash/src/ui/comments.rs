@@ -1369,6 +1369,8 @@ pub enum PendingConfirmAction {
         comment_id: String,
         reply_id: String,
     },
+    DiscardEditSession,
+    DiscardFailedBatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

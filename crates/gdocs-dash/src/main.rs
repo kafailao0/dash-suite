@@ -1,6 +1,6 @@
 //! `gdocs-dash` CLI entry point and terminal lifecycle.
 
-use std::io;
+use std::io::{self, Write};
 use std::process;
 
 use anyhow::Result;
@@ -101,6 +101,16 @@ async fn real_main() -> Result<i32> {
     let launch_target = cli.resolved_target();
 
     let signals = install_signal_handlers_with_restart()?;
+    // Install panic hook that resets OSC 12 cursor color & cursor shape before printing panic!
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let mut out = io::stdout();
+        let _ = out.write_all(b"\x1b[0 q\x1b]112\x07");
+        let _ = out.flush();
+        let _ = execute!(out, DisableMouseCapture);
+        let _ = dash_ui::terminal::restore_terminal();
+        default_hook(info);
+    }));
     enter_terminal()?;
     let _ = execute!(io::stdout(), EnableMouseCapture);
     let kitty_kbd = is_kitty();

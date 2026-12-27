@@ -44,6 +44,7 @@ pub enum InlineSpan {
     },
     SmartChip(SmartChipKind),
     FootnoteRef(String),
+    InlineImage(InlineImageAst),
 }
 
 impl InlineSpan {
@@ -77,6 +78,13 @@ impl InlineSpan {
             Self::SmartChip(SmartChipKind::Date { display }) => display.clone(),
             Self::SmartChip(SmartChipKind::Dropdown { value }) => format!("▾ {value}"),
             Self::FootnoteRef(num) => format!("[^{num}]"),
+            Self::InlineImage(img) => {
+                if !img.title.is_empty() {
+                    format!("[image: {}]", img.title)
+                } else {
+                    "[image]".to_string()
+                }
+            }
         }
     }
 }
@@ -416,6 +424,7 @@ fn parse_paragraph_structural(
     let mut spans = Vec::new();
     let mut has_hr = false;
     let mut found_images = Vec::new();
+    let mut has_non_image_content = false;
 
     for pe in &para.elements {
         if pe.horizontal_rule.is_some() {
@@ -424,11 +433,15 @@ fn parse_paragraph_structural(
         }
         if let Some(ioe) = &pe.inline_object_element {
             if let Some(img) = resolve_inline_image(&ioe.inline_object_id, inline_objects) {
-                found_images.push(img);
+                found_images.push(img.clone());
+                spans.push(InlineSpan::InlineImage(img));
             }
             continue;
         }
         if let Some(span) = parse_paragraph_element(pe, links, footnote_ref_order) {
+            if !span.plain_text(true).trim().is_empty() {
+                has_non_image_content = true;
+            }
             spans.push(span);
         }
     }
@@ -548,7 +561,7 @@ fn parse_paragraph_structural(
         return;
     }
 
-    if !found_images.is_empty() && pblock.is_empty() {
+    if !found_images.is_empty() && !has_non_image_content {
         for img in found_images {
             images.push(img.clone());
             blocks.push(DocBlock::Image {
@@ -575,12 +588,7 @@ fn parse_paragraph_structural(
     blocks.push(DocBlock::Paragraph(pblock));
 
     for img in found_images {
-        images.push(img.clone());
-        blocks.push(DocBlock::Image {
-            image: img,
-            start_index: start_idx,
-            end_index: end_idx,
-        });
+        images.push(img);
     }
 }
 

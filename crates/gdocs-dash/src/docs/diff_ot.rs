@@ -1,39 +1,165 @@
-//! Surgical UTF-16 `docs.batchUpdate` diff generator and optimistic-concurrency rebase engine
-//! for Google Docs API v1 Direct mode (`writeControl.targetRevisionId`).
+//! Surgical UTF-16 `docs.batchUpdate` diff generator and optimistic-concurrency Patience rebase
+//! engine for Google Docs API v1 Direct mode (`writeControl.targetRevisionId`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-use crate::docs::ast::{DocBlock, InlineSpan, ParagraphBlock, ParsedDocTab, ParsedDocument};
+use crate::docs::ast::{
+    DocBlock, InlineImageAst, InlineSpan, ListBullet, ParagraphBlock, ParsedDocTab, ParsedDocument,
+    SmartChipKind, SuggestionKind,
+};
+
+/// Object Replacement Character (`U+FFFC`): occupies **exactly 1 Rust `char` and 1 UTF-16 code
+/// unit**, matching Google Docs API v1's 1-UTF-16-unit span for Smart Chips, Footnote References,
+/// and Inline Images.
+pub const ATOMIC_SENTINEL: char = '\u{FFFC}';
 
 /// Count UTF-16 code units in a Rust UTF-8 string (Google Docs API v1 uses UTF-16 indices).
 pub fn utf16_len(s: &str) -> i64 {
     s.encode_utf16().count() as i64
 }
 
-/// Inline style span relative to a paragraph's plain text (character offsets).
+/// Atomic 1-UTF-16-unit inline element stored alongside an [`EditableParagraph`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AtomicInlineKind {
+    SmartChip(SmartChipKind),
+    FootnoteRef(String),
+    InlineImage(InlineImageAst),
+}
+
+impl AtomicInlineKind {
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::SmartChip(SmartChipKind::Person { name, email }) => {
+                if !name.is_empty() {
+                    format!("@{name}")
+                } else {
+                    format!("@{email}")
+                }
+            }
+            Self::SmartChip(SmartChipKind::RichLink { title, uri }) => {
+                if !title.is_empty() {
+                    title.clone()
+                } else {
+                    uri.clone()
+                }
+            }
+            Self::SmartChip(SmartChipKind::Date { display }) => display.clone(),
+            Self::SmartChip(SmartChipKind::Dropdown { value }) => format!("▾ {value}"),
+            Self::FootnoteRef(num) => format!("[^{num}]"),
+            Self::InlineImage(img) => {
+                if !img.title.is_empty() {
+                    format!("[image: {}]", img.title)
+                } else {
+                    "[image]".to_string()
+                }
+            }
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::SmartChip(_) => "chip",
+            Self::FootnoteRef(_) => "footnote",
+            Self::InlineImage(_) => "image",
+        }
+    }
+
+    pub fn to_inline_span(&self) -> InlineSpan {
+        match self {
+            Self::SmartChip(k) => InlineSpan::SmartChip(k.clone()),
+            Self::FootnoteRef(n) => InlineSpan::FootnoteRef(n.clone()),
+            Self::InlineImage(i) => InlineSpan::InlineImage(i.clone()),
+        }
+    }
+}
+
+/// Position of an atomic inline element inside `EditableParagraph::text` (char offset of its
+/// `ATOMIC_SENTINEL`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AtomicInlineElement {
+    pub char_pos: usize,
+    pub kind: AtomicInlineKind,
+}
+
+/// Effective inline style for a single character position.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CharStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub strikethrough: bool,
+    pub code: bool,
+    pub link_url: Option<String>,
+}
+
+impl CharStyle {
+    pub fn is_plain(&self) -> bool {
+        !self.bold && !self.italic && !self.strikethrough && !self.code && self.link_url.is_none()
+    }
+}
+
+/// Inline style span relative to a paragraph's plain text (character offsets `[start_char..end_char)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditableFormatSpan {
     pub start_char: usize,
     pub end_char: usize,
     pub bold: bool,
     pub italic: bool,
+    pub strikethrough: bool,
     pub code: bool,
     pub link_url: Option<String>,
 }
 
+impl EditableFormatSpan {
+    pub fn is_plain(&self) -> bool {
+        !self.bold && !self.italic && !self.strikethrough && !self.code && self.link_url.is_none()
+    }
+}
+
+/// Context describing whether an insertion touches a hyperlink boundary where Google Docs API v1
+/// would otherwise bleed the adjacent link onto newly inserted text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkBoundaryContext {
+    pub after_link_end: bool,
+    pub at_start_before_link: bool,
+}
+
+impl LinkBoundaryContext {
+    pub fn needs_link_clear(self) -> bool {
+        self.after_link_end || self.at_start_before_link
+    }
+}
+
+/// Detect whether inserting at `prefix_char` in `base_styles` sits at a hyperlink boundary.
+pub fn detect_link_boundary(base_styles: &[CharStyle], prefix_char: usize) -> LinkBoundaryContext {
+    let after_link_end = prefix_char > 0
+        && base_styles
+            .get(prefix_char - 1)
+            .is_some_and(|s| s.link_url.is_some());
+    let at_start_before_link =
+        prefix_char == 0 && base_styles.first().is_some_and(|s| s.link_url.is_some());
+    LinkBoundaryContext {
+        after_link_end,
+        at_start_before_link,
+    }
+}
+
 /// Normalized editable representation of a single paragraph (top-level or inside a table cell).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EditableParagraph {
     /// Stable ID derived from original document position (`"p:<block>"` or `"t:<block>:<r>:<c>:<p>"`).
     pub key: String,
+    /// Paragraph text where Smart Chips, Footnote Refs, and Inline Images are represented by
+    /// `ATOMIC_SENTINEL` (`'\u{FFFC}'`, 1 char = 1 UTF-16 code unit).
     pub text: String,
     pub heading_level: Option<u8>,
     pub bullet_ordered: Option<bool>,
+    pub bullet_nesting: usize,
     pub is_quote: bool,
     pub is_code_block: bool,
     pub formats: Vec<EditableFormatSpan>,
+    pub atomics: Vec<AtomicInlineElement>,
     /// Original UTF-16 start index in the Google Doc (`None` for newly inserted paragraphs).
     pub orig_start_index: Option<i64>,
     /// Original UTF-16 end index in the Google Doc (inclusive of trailing `\n`).
@@ -43,6 +169,23 @@ pub struct EditableParagraph {
 }
 
 impl EditableParagraph {
+    pub fn new_empty(key: String, table_cell: Option<(usize, i64, usize, usize)>) -> Self {
+        Self {
+            key,
+            text: String::new(),
+            heading_level: None,
+            bullet_ordered: None,
+            bullet_nesting: 0,
+            is_quote: false,
+            is_code_block: false,
+            formats: Vec::new(),
+            atomics: Vec::new(),
+            orig_start_index: None,
+            orig_end_index: None,
+            table_cell,
+        }
+    }
+
     pub fn from_ast(
         key: String,
         p: &ParagraphBlock,
@@ -50,6 +193,7 @@ impl EditableParagraph {
     ) -> Self {
         let mut text = String::new();
         let mut formats = Vec::new();
+        let mut atomics = Vec::new();
         for span in &p.spans {
             let start_char = text.chars().count();
             match span {
@@ -57,25 +201,52 @@ impl EditableParagraph {
                     text: t,
                     bold,
                     italic,
+                    strikethrough,
                     code,
                     link_url,
+                    suggestion,
                     ..
                 } => {
+                    // In Direct mode, suggested insertions aren't committed base text
+                    if *suggestion == SuggestionKind::Insertion {
+                        continue;
+                    }
                     text.push_str(t);
                     let end_char = text.chars().count();
-                    if end_char > start_char && (*bold || *italic || *code || link_url.is_some()) {
+                    if end_char > start_char
+                        && (*bold || *italic || *strikethrough || *code || link_url.is_some())
+                    {
                         formats.push(EditableFormatSpan {
                             start_char,
                             end_char,
                             bold: *bold,
                             italic: *italic,
+                            strikethrough: *strikethrough,
                             code: *code,
                             link_url: link_url.clone(),
                         });
                     }
                 }
-                other => {
-                    text.push_str(&other.plain_text(false));
+                InlineSpan::SmartChip(kind) => {
+                    text.push(ATOMIC_SENTINEL);
+                    atomics.push(AtomicInlineElement {
+                        char_pos: start_char,
+                        kind: AtomicInlineKind::SmartChip(kind.clone()),
+                    });
+                }
+                InlineSpan::FootnoteRef(num) => {
+                    text.push(ATOMIC_SENTINEL);
+                    atomics.push(AtomicInlineElement {
+                        char_pos: start_char,
+                        kind: AtomicInlineKind::FootnoteRef(num.clone()),
+                    });
+                }
+                InlineSpan::InlineImage(img) => {
+                    text.push(ATOMIC_SENTINEL);
+                    atomics.push(AtomicInlineElement {
+                        char_pos: start_char,
+                        kind: AtomicInlineKind::InlineImage(img.clone()),
+                    });
                 }
             }
         }
@@ -84,24 +255,291 @@ impl EditableParagraph {
             text,
             heading_level: p.heading_level,
             bullet_ordered: p.bullet.as_ref().map(|b| b.ordered),
+            bullet_nesting: p.bullet.as_ref().map(|b| b.nesting_level).unwrap_or(0),
             is_quote: p.is_quote,
             is_code_block: p.is_code_block,
             formats,
+            atomics,
             orig_start_index: Some(p.start_index),
             orig_end_index: Some(p.end_index),
             table_cell,
         }
     }
 
-    /// True if this paragraph contains opaque elements (Smart Chips / Footnotes) that should not
-    /// be blindly rewritten unless the user explicitly edited the text.
+    pub fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    pub fn atomic_at(&self, char_pos: usize) -> Option<&AtomicInlineElement> {
+        self.atomics.iter().find(|a| a.char_pos == char_pos)
+    }
+
+    /// Shift all inline format spans and atomic positions when inserting `delta` chars at `at_char`.
+    pub fn shift_spans_on_insert(&mut self, at_char: usize, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        for fmt in &mut self.formats {
+            if fmt.start_char >= at_char {
+                fmt.start_char += delta;
+                fmt.end_char += delta;
+            } else if fmt.end_char > at_char {
+                // Inserting strictly inside a formatted span extends it cleanly
+                fmt.end_char += delta;
+            }
+        }
+        for a in &mut self.atomics {
+            if a.char_pos >= at_char {
+                a.char_pos += delta;
+            }
+        }
+    }
+
+    /// Trim and shift all inline format spans and atomic positions when deleting `[start..end)`.
+    pub fn shift_spans_on_delete(&mut self, start_char: usize, end_char: usize) {
+        if end_char <= start_char {
+            return;
+        }
+        let delta = end_char - start_char;
+        self.formats.retain_mut(|fmt| {
+            if fmt.end_char <= start_char {
+                true
+            } else if fmt.start_char >= end_char {
+                fmt.start_char -= delta;
+                fmt.end_char -= delta;
+                true
+            } else {
+                // Overlaps deletion range
+                let new_start = fmt.start_char.min(start_char);
+                let new_end = if fmt.end_char > end_char {
+                    fmt.end_char - delta
+                } else {
+                    start_char
+                };
+                fmt.start_char = new_start;
+                fmt.end_char = new_end;
+                fmt.end_char > fmt.start_char
+            }
+        });
+        self.atomics.retain_mut(|a| {
+            if a.char_pos < start_char {
+                true
+            } else if a.char_pos >= end_char {
+                a.char_pos -= delta;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Compute the effective per-character style vector for every character in `self.text`.
+    pub fn char_styles(&self) -> Vec<CharStyle> {
+        let len = self.char_len();
+        let mut styles = vec![CharStyle::default(); len];
+        for fmt in &self.formats {
+            let s = fmt.start_char.min(len);
+            let e = fmt.end_char.min(len);
+            for st in &mut styles[s..e] {
+                if fmt.bold {
+                    st.bold = true;
+                }
+                if fmt.italic {
+                    st.italic = true;
+                }
+                if fmt.strikethrough {
+                    st.strikethrough = true;
+                }
+                if fmt.code {
+                    st.code = true;
+                }
+                if let Some(u) = &fmt.link_url {
+                    st.link_url = Some(u.clone());
+                }
+            }
+        }
+        styles
+    }
+
+    /// Rebuild normalized, non-overlapping `self.formats` from a per-character style vector.
+    pub fn set_char_styles(&mut self, styles: &[CharStyle]) {
+        self.formats = compress_char_styles(styles);
+    }
+
+    /// Style at a single character offset.
+    pub fn style_at(&self, char_idx: usize) -> CharStyle {
+        let mut st = CharStyle::default();
+        for fmt in &self.formats {
+            if char_idx >= fmt.start_char && char_idx < fmt.end_char {
+                if fmt.bold {
+                    st.bold = true;
+                }
+                if fmt.italic {
+                    st.italic = true;
+                }
+                if fmt.strikethrough {
+                    st.strikethrough = true;
+                }
+                if fmt.code {
+                    st.code = true;
+                }
+                if let Some(u) = &fmt.link_url {
+                    st.link_url = Some(u.clone());
+                }
+            }
+        }
+        st
+    }
+
+    /// Human-readable plain text expanding atomic sentinels to their display labels (for search/yank).
+    pub fn display_plain_text(&self) -> String {
+        let mut out = String::with_capacity(self.text.len());
+        for (ci, ch) in self.text.chars().enumerate() {
+            if ch == ATOMIC_SENTINEL {
+                if let Some(a) = self.atomic_at(ci) {
+                    out.push_str(&a.kind.display_label());
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Convert this edited paragraph back into an AST [`ParagraphBlock`] for live In-Place WYSIWYG
+    /// rendering via `render_doc_tab_with_options`.
+    pub fn to_ast_paragraph(&self, fallback_bullet: Option<&ListBullet>) -> ParagraphBlock {
+        let chars: Vec<char> = self.text.chars().collect();
+        let styles = self.char_styles();
+        let mut spans: Vec<InlineSpan> = Vec::new();
+
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i] == ATOMIC_SENTINEL {
+                if let Some(a) = self.atomic_at(i) {
+                    spans.push(a.kind.to_inline_span());
+                }
+                i += 1;
+                continue;
+            }
+            let st = &styles[i];
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != ATOMIC_SENTINEL && &styles[j] == st {
+                j += 1;
+            }
+            let chunk: String = chars[i..j].iter().collect();
+            spans.push(InlineSpan::Text {
+                text: chunk,
+                bold: st.bold,
+                italic: st.italic,
+                underline: st.link_url.is_some(),
+                strikethrough: st.strikethrough,
+                code: st.code || self.is_code_block,
+                link_url: st.link_url.clone(),
+                fg_color: None,
+                suggestion: SuggestionKind::None,
+            });
+            i = j;
+        }
+
+        let bullet = self.bullet_ordered.map(|ordered| {
+            let marker = if let Some(fb) = fallback_bullet {
+                if fb.ordered == ordered && fb.nesting_level == self.bullet_nesting {
+                    fb.marker.clone()
+                } else if ordered {
+                    "1.".to_string()
+                } else {
+                    match self.bullet_nesting % 3 {
+                        0 => "•".to_string(),
+                        1 => "◦".to_string(),
+                        _ => "▪".to_string(),
+                    }
+                }
+            } else if ordered {
+                "1.".to_string()
+            } else {
+                match self.bullet_nesting % 3 {
+                    0 => "•".to_string(),
+                    1 => "◦".to_string(),
+                    _ => "▪".to_string(),
+                }
+            };
+            ListBullet {
+                list_id: fallback_bullet
+                    .map(|fb| fb.list_id.clone())
+                    .unwrap_or_else(|| "live-list".to_string()),
+                nesting_level: self.bullet_nesting,
+                ordered,
+                is_checkbox: fallback_bullet.is_some_and(|fb| fb.is_checkbox),
+                checked: fallback_bullet.is_some_and(|fb| fb.checked),
+                marker,
+            }
+        });
+
+        ParagraphBlock {
+            spans,
+            heading_level: self.heading_level,
+            is_subtitle: false,
+            heading_id: None,
+            bullet,
+            is_quote: self.is_quote,
+            is_code_block: self.is_code_block,
+            start_index: self.orig_start_index.unwrap_or(0),
+            end_index: self.orig_end_index.unwrap_or(0),
+        }
+    }
+
+    /// Original UTF-16 content range excluding the mandatory trailing `\n`.
     pub fn content_utf16_range(&self) -> Option<(i64, i64)> {
         let s = self.orig_start_index?;
         let e = self.orig_end_index?;
-        // Every Docs paragraph ends with a mandatory '\n' at `e - 1`.
         let content_end = (e - 1).max(s);
         Some((s, content_end))
     }
+
+    /// Signature used by Patience unique-anchor alignment in rebase: `(heading_level, bullet_ordered, text)`.
+    pub fn signature(&self) -> (Option<u8>, Option<bool>, String) {
+        (self.heading_level, self.bullet_ordered, self.text.clone())
+    }
+
+    /// True when two paragraphs have identical editable content & formatting (ignoring coordinates/key).
+    pub fn content_eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.heading_level == other.heading_level
+            && self.bullet_ordered == other.bullet_ordered
+            && self.bullet_nesting == other.bullet_nesting
+            && self.is_quote == other.is_quote
+            && self.is_code_block == other.is_code_block
+            && self.char_styles() == other.char_styles()
+    }
+}
+
+/// Compress a per-character [`CharStyle`] slice into minimal non-overlapping [`EditableFormatSpan`]s.
+pub fn compress_char_styles(styles: &[CharStyle]) -> Vec<EditableFormatSpan> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < styles.len() {
+        if styles[i].is_plain() {
+            i += 1;
+            continue;
+        }
+        let st = &styles[i];
+        let mut j = i + 1;
+        while j < styles.len() && &styles[j] == st {
+            j += 1;
+        }
+        out.push(EditableFormatSpan {
+            start_char: i,
+            end_char: j,
+            bold: st.bold,
+            italic: st.italic,
+            strikethrough: st.strikethrough,
+            code: st.code,
+            link_url: st.link_url.clone(),
+        });
+        i = j;
+    }
+    out
 }
 
 /// Extract all editable paragraphs (top-level and table cells) from a [`ParsedDocTab`].
@@ -143,12 +581,22 @@ pub enum TableStructuralOp {
         row_index: usize,
         col_index: usize,
     },
+    InsertRowAbove {
+        table_start_index: i64,
+        row_index: usize,
+        col_index: usize,
+    },
     DeleteRow {
         table_start_index: i64,
         row_index: usize,
         col_index: usize,
     },
     InsertColRight {
+        table_start_index: i64,
+        row_index: usize,
+        col_index: usize,
+    },
+    InsertColLeft {
         table_start_index: i64,
         row_index: usize,
         col_index: usize,
@@ -171,6 +619,11 @@ pub enum TableStructuralOp {
         col_index: usize,
         row_span: usize,
         col_span: usize,
+    },
+    InsertTable {
+        index: i64,
+        rows: usize,
+        cols: usize,
     },
 }
 
@@ -198,6 +651,20 @@ impl TableStructuralOp {
                     "insertBelow": true,
                 }
             }),
+            Self::InsertRowAbove {
+                table_start_index,
+                row_index,
+                col_index,
+            } => json!({
+                "insertTableRow": {
+                    "tableCellLocation": {
+                        "tableStartLocation": loc(table_start_index),
+                        "rowIndex": row_index,
+                        "columnIndex": col_index,
+                    },
+                    "insertBelow": false,
+                }
+            }),
             Self::DeleteRow {
                 table_start_index,
                 row_index,
@@ -223,6 +690,20 @@ impl TableStructuralOp {
                         "columnIndex": col_index,
                     },
                     "insertRight": true,
+                }
+            }),
+            Self::InsertColLeft {
+                table_start_index,
+                row_index,
+                col_index,
+            } => json!({
+                "insertTableColumn": {
+                    "tableCellLocation": {
+                        "tableStartLocation": loc(table_start_index),
+                        "rowIndex": row_index,
+                        "columnIndex": col_index,
+                    },
+                    "insertRight": false,
                 }
             }),
             Self::DeleteCol {
@@ -276,6 +757,13 @@ impl TableStructuralOp {
                     }
                 }
             }),
+            Self::InsertTable { index, rows, cols } => json!({
+                "insertTable": {
+                    "rows": rows.clamp(1, 20),
+                    "columns": cols.clamp(1, 20),
+                    "location": loc(index.max(1)),
+                }
+            }),
         }
     }
 }
@@ -290,19 +778,20 @@ pub fn build_surgical_batch_requests(
 ) -> Vec<Value> {
     let base_map: HashMap<&str, &EditableParagraph> =
         base.iter().map(|p| (p.key.as_str(), p)).collect();
-    let edited_keys: HashMap<&str, &EditableParagraph> =
-        edited.iter().map(|p| (p.key.as_str(), p)).collect();
+    let edited_keys: HashSet<&str> = edited.iter().map(|p| p.key.as_str()).collect();
 
-    // Collect anchored operations keyed by descending UTF-16 anchor index so earlier edits
+    // Collect anchored operations keyed by `(descending_anchor_index, priority)` so earlier edits
     // never shift the indices of subsequent operations in the same batch!
-    let mut ops_by_index: Vec<(i64, Vec<Value>)> = Vec::new();
+    // Priority ordering at the same anchor: newly inserted paragraphs (higher priority = emitted
+    // FIRST at that index before modifying/deleting the paragraph ending at `anchor_index`).
+    let mut ops_by_index: Vec<(i64, u8, Vec<Value>)> = Vec::new();
 
     // 1. Deleted base paragraphs (top-level only; table cells keep their mandatory newline)
     for bp in base {
-        if !edited_keys.contains_key(bp.key.as_str()) && bp.table_cell.is_none() {
+        if !edited_keys.contains(bp.key.as_str()) && bp.table_cell.is_none() {
             if let (Some(s), Some(e)) = (bp.orig_start_index, bp.orig_end_index) {
                 if e > s && s >= 1 {
-                    ops_by_index.push((s, vec![delete_content_range_req(s, e, tab_id)]));
+                    ops_by_index.push((s, 1, vec![delete_content_range_req(s, e, tab_id)]));
                 }
             }
         }
@@ -316,19 +805,22 @@ pub fn build_surgical_batch_requests(
         let Some((content_start, content_end)) = bp.content_utf16_range() else {
             continue;
         };
-        if bp.text == ep.text
-            && bp.heading_level == ep.heading_level
-            && bp.bullet_ordered == ep.bullet_ordered
-            && bp.formats == ep.formats
-        {
+        if bp.content_eq(ep) {
             continue;
         }
 
         let mut reqs = Vec::new();
+        let bp_styles = bp.char_styles();
+        let ep_styles = ep.char_styles();
 
-        // Minimal common-prefix / common-suffix diff inside this paragraph
-        if bp.text != ep.text {
-            let (del_start, del_end, ins_text) = compute_minimal_utf16_diff(&bp.text, &ep.text);
+        // Track inherited style for every char in `ep.text` right after text diff executes!
+        let mut inherited_styles: Vec<CharStyle> = if bp.text == ep.text {
+            bp_styles.clone()
+        } else {
+            let (prefix, suffix, del_start, del_end, raw_ins) =
+                compute_minimal_utf16_diff_detailed(&bp.text, &ep.text);
+            // Strip any stray ATOMIC_SENTINEL from inserted text (never send raw U+FFFC to Docs)
+            let ins_text: String = raw_ins.chars().filter(|&c| c != ATOMIC_SENTINEL).collect();
             let abs_del_start = content_start + del_start;
             let abs_del_end = (content_start + del_end).min(content_end);
             if abs_del_end > abs_del_start {
@@ -337,73 +829,119 @@ pub fn build_surgical_batch_requests(
             if !ins_text.is_empty() {
                 reqs.push(insert_text_req(abs_del_start, &ins_text, tab_id));
             }
-        }
 
-        let new_para_end = content_start + utf16_len(&ep.text) + 1;
+            // Compute what style Google Docs inherits on each character after insertText
+            let boundary = detect_link_boundary(&bp_styles, prefix);
+            let inherited_on_ins = if prefix > 0 {
+                bp_styles.get(prefix - 1).cloned().unwrap_or_default()
+            } else {
+                let _ = boundary;
+                bp_styles.first().cloned().unwrap_or_default()
+            };
+
+            let ep_len = ep.char_len();
+            let ins_char_len = ep_len.saturating_sub(prefix + suffix);
+            let mut inh = Vec::with_capacity(ep_len);
+            for i in 0..prefix {
+                inh.push(bp_styles.get(i).cloned().unwrap_or_default());
+            }
+            for _ in 0..ins_char_len {
+                inh.push(inherited_on_ins.clone());
+            }
+            let bp_len = bp_styles.len();
+            for i in 0..suffix {
+                inh.push(
+                    bp_styles
+                        .get(bp_len.saturating_sub(suffix) + i)
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+            }
+            inh
+        };
+
+        let clean_ep_utf16 = utf16_len(&ep.text);
+        let new_para_end = content_start + clean_ep_utf16 + 1;
 
         // Heading style change
         if bp.heading_level != ep.heading_level {
-            let named = match ep.heading_level {
-                Some(1) => "HEADING_1",
-                Some(2) => "HEADING_2",
-                Some(3) => "HEADING_3",
-                Some(4) => "HEADING_4",
-                Some(5) => "HEADING_5",
-                Some(6) => "HEADING_6",
-                _ => "NORMAL_TEXT",
-            };
             reqs.push(update_paragraph_style_req(
                 content_start,
                 new_para_end,
-                named,
+                named_style_for_heading(ep.heading_level),
                 tab_id,
             ));
         }
 
-        // Bullet list change
-        if bp.bullet_ordered != ep.bullet_ordered {
-            match ep.bullet_ordered {
-                Some(ordered) => {
-                    let preset = if ordered {
-                        "NUMBERED_DECIMAL_ALPHA_ROMAN"
-                    } else {
-                        "BULLET_DISC_CIRCLE_SQUARE"
-                    };
-                    reqs.push(create_bullets_req(
-                        content_start,
-                        new_para_end,
-                        preset,
-                        tab_id,
-                    ));
-                }
-                None => {
-                    reqs.push(delete_bullets_req(content_start, new_para_end, tab_id));
-                }
+        // Quote style change
+        if bp.is_quote != ep.is_quote {
+            reqs.push(update_quote_style_req(
+                content_start,
+                new_para_end,
+                ep.is_quote,
+                tab_id,
+            ));
+        }
+
+        // Code block style change
+        if bp.is_code_block != ep.is_code_block && clean_ep_utf16 > 0 {
+            reqs.push(update_inline_code_style_req(
+                content_start,
+                content_start + clean_ep_utf16,
+                ep.is_code_block,
+                tab_id,
+            ));
+            for st in &mut inherited_styles {
+                st.code = ep.is_code_block;
             }
         }
 
-        // Inline formatting spans (bold, italic, code, link)
-        if bp.formats != ep.formats {
-            for fmt in &ep.formats {
-                let s_off = char_offset_to_utf16(&ep.text, fmt.start_char);
-                let e_off = char_offset_to_utf16(&ep.text, fmt.end_char);
-                if e_off > s_off {
-                    reqs.push(update_text_style_req(
-                        content_start + s_off,
-                        content_start + e_off,
-                        fmt,
-                        tab_id,
-                    ));
-                }
+        // Bullet list & nesting change
+        if bp.bullet_ordered != ep.bullet_ordered || bp.bullet_nesting != ep.bullet_nesting {
+            if bp.bullet_ordered.is_some() {
+                reqs.push(delete_bullets_req(content_start, new_para_end, tab_id));
+                reqs.push(clear_bullet_indent_req(content_start, new_para_end, tab_id));
             }
+            if let Some(ordered) = ep.bullet_ordered {
+                let tabs = "\t".repeat(ep.bullet_nesting.min(8));
+                let extra = tabs.len() as i64;
+                if !tabs.is_empty() {
+                    reqs.push(insert_text_req(content_start, &tabs, tab_id));
+                }
+                let preset = if ordered {
+                    "NUMBERED_DECIMAL_ALPHA_ROMAN"
+                } else {
+                    "BULLET_DISC_CIRCLE_SQUARE"
+                };
+                reqs.push(create_bullets_req(
+                    content_start,
+                    new_para_end + extra,
+                    preset,
+                    tab_id,
+                ));
+            }
+        }
+
+        // Inline formatting diff (code FIRST, then bold/italic/strikethrough/link, explicit clears!)
+        if inherited_styles != ep_styles {
+            emit_style_diff_requests(
+                content_start,
+                &ep.text,
+                &inherited_styles,
+                &ep_styles,
+                tab_id,
+                &mut reqs,
+            );
         }
 
         if !reqs.is_empty() {
-            ops_by_index.push((content_start, reqs));
+            ops_by_index.push((content_start, 1, reqs));
         }
     }
 
-    // 3. Newly inserted paragraphs (insert right after their preceding anchored paragraph)
+    // 3. Newly inserted paragraphs — group consecutive new paragraphs sharing the same anchor so
+    //    multi-paragraph insertions preserve EXACT forward order!
+    let mut insertions_by_anchor: HashMap<i64, Vec<&EditableParagraph>> = HashMap::new();
     let mut last_anchor_end = base
         .last()
         .and_then(|p| p.orig_end_index)
@@ -416,31 +954,111 @@ pub fn build_surgical_batch_requests(
             }
             continue;
         }
-        // Find nearest preceding paragraph with an orig_end_index
+        // Only insert top-level new paragraphs (table cell structural additions use TableStructuralOp)
+        if ep.table_cell.is_some() {
+            continue;
+        }
         let insert_at = edited[..idx]
             .iter()
             .rev()
             .find_map(|p| p.orig_end_index)
             .unwrap_or(last_anchor_end)
             .max(1);
-        let text_with_nl = format!("{}\n", ep.text);
-        let mut reqs = vec![insert_text_req(insert_at, &text_with_nl, tab_id)];
-        if let Some(lvl) = ep.heading_level {
-            let named = format!("HEADING_{}", lvl.clamp(1, 6));
-            reqs.push(update_paragraph_style_req(
-                insert_at,
-                insert_at + utf16_len(&text_with_nl),
-                &named,
-                tab_id,
-            ));
-        }
-        ops_by_index.push((insert_at, reqs));
+        insertions_by_anchor.entry(insert_at).or_default().push(ep);
     }
 
-    // Sort descending by index so earlier UTF-16 ranges are unaffected by later edits
-    ops_by_index.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (insert_at, group) in insertions_by_anchor {
+        let mut reqs = Vec::new();
+        let mut running_offset = 0i64;
+        for ep in group {
+            let clean_text: String = ep.text.chars().filter(|&c| c != ATOMIC_SENTINEL).collect();
+            let p_start = insert_at + running_offset;
+            let text_utf16 = utf16_len(&clean_text);
 
-    let mut flat: Vec<Value> = ops_by_index.into_iter().flat_map(|(_, r)| r).collect();
+            // Keep '\n' split separate from text insertion + link-clearing to prevent link bleed!
+            reqs.push(insert_text_req(p_start, "\n", tab_id));
+            if !clean_text.is_empty() {
+                reqs.push(insert_text_req(p_start, &clean_text, tab_id));
+            }
+            let p_end = p_start + text_utf16 + 1;
+
+            // Heading / normal style
+            reqs.push(update_paragraph_style_req(
+                p_start,
+                p_end,
+                named_style_for_heading(ep.heading_level),
+                tab_id,
+            ));
+
+            // Quote style
+            if ep.is_quote {
+                reqs.push(update_quote_style_req(p_start, p_end, true, tab_id));
+            }
+
+            // Code block style
+            if ep.is_code_block && text_utf16 > 0 {
+                reqs.push(update_inline_code_style_req(
+                    p_start,
+                    p_start + text_utf16,
+                    true,
+                    tab_id,
+                ));
+            }
+
+            // Clear inherited link/bold/italic/strikethrough if plain, or apply explicit formats
+            let target_styles = ep.char_styles();
+            if !clean_text.is_empty() {
+                // Start from clean neutral style assumption, explicitly clearing link on plain runs
+                // and applying inline formats (code BEFORE bold/italic/strikethrough/link!)
+                let blank_inherited = vec![
+                    CharStyle {
+                        bold: false,
+                        italic: false,
+                        strikethrough: false,
+                        code: ep.is_code_block,
+                        link_url: None,
+                    };
+                    target_styles.len()
+                ];
+                emit_style_diff_requests(
+                    p_start,
+                    &clean_text,
+                    &blank_inherited,
+                    &target_styles,
+                    tab_id,
+                    &mut reqs,
+                );
+            }
+
+            // Bullet list (+ nesting tabs)
+            if let Some(ordered) = ep.bullet_ordered {
+                let tabs = "\t".repeat(ep.bullet_nesting.min(8));
+                let extra = tabs.len() as i64;
+                if !tabs.is_empty() {
+                    reqs.push(insert_text_req(p_start, &tabs, tab_id));
+                }
+                let preset = if ordered {
+                    "NUMBERED_DECIMAL_ALPHA_ROMAN"
+                } else {
+                    "BULLET_DISC_CIRCLE_SQUARE"
+                };
+                reqs.push(create_bullets_req(p_start, p_end + extra, preset, tab_id));
+                // Note: Docs consumes leading `\t` tabs during createParagraphBullets, so final
+                // length delta in the document stays `text_utf16 + 1`.
+            }
+
+            running_offset += text_utf16 + 1;
+        }
+        if !reqs.is_empty() {
+            ops_by_index.push((insert_at, 0, reqs));
+        }
+    }
+
+    // Sort descending by index (and insertions at an anchor index run BEFORE edits to the earlier
+    // paragraph ending at that index!).
+    ops_by_index.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut flat: Vec<Value> = ops_by_index.into_iter().flat_map(|(_, _, r)| r).collect();
 
     // Append explicit table structural ops at the end
     for op in table_ops {
@@ -450,8 +1068,130 @@ pub fn build_surgical_batch_requests(
     flat
 }
 
+/// Emit `updateTextStyle` requests transforming `inherited` into `target` over `text` starting at
+/// `content_start`. Emits inline-code (`Roboto Mono` + `#f1f3f4`) in a separate pass **BEFORE**
+/// `bold`/`italic`/`strikethrough`/`link`, and always emits explicit clears (never `fields: ""`).
+fn emit_style_diff_requests(
+    content_start: i64,
+    text: &str,
+    inherited: &[CharStyle],
+    target: &[CharStyle],
+    tab_id: Option<&str>,
+    reqs: &mut Vec<Value>,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len().min(inherited.len()).min(target.len());
+    if n == 0 {
+        return;
+    }
+
+    let mut utf16_offsets = Vec::with_capacity(n + 1);
+    let mut acc = 0i64;
+    for &ch in &chars[..n] {
+        utf16_offsets.push(acc);
+        acc += ch.len_utf16() as i64;
+    }
+    utf16_offsets.push(acc);
+
+    // Track chars where code changed to `true` (so bold is re-asserted afterwards if needed!)
+    let mut code_turned_on = vec![false; n];
+
+    // Pass 1: Inline code (`weightedFontFamily` + `backgroundColor`) BEFORE bold/italic/strike/link
+    let mut i = 0usize;
+    while i < n {
+        if inherited[i].code == target[i].code {
+            i += 1;
+            continue;
+        }
+        let want_code = target[i].code;
+        let mut j = i + 1;
+        while j < n && inherited[j].code != target[j].code && target[j].code == want_code {
+            j += 1;
+        }
+        let s_u16 = content_start + utf16_offsets[i];
+        let e_u16 = content_start + utf16_offsets[j];
+        if e_u16 > s_u16 {
+            reqs.push(update_inline_code_style_req(
+                s_u16, e_u16, want_code, tab_id,
+            ));
+            if want_code {
+                for slot in &mut code_turned_on[i..j] {
+                    *slot = true;
+                }
+            }
+        }
+        i = j;
+    }
+
+    // Pass 2: `bold`, `italic`, `strikethrough`, and `link` with explicit false / clear semantics
+    #[derive(Clone, PartialEq, Eq)]
+    struct AttrDiff {
+        bold: Option<bool>,
+        italic: Option<bool>,
+        strikethrough: Option<bool>,
+        link: Option<Option<String>>,
+    }
+
+    let diff_at = |idx: usize| -> Option<AttrDiff> {
+        let inh = &inherited[idx];
+        let tgt = &target[idx];
+        // Re-assert `bold: true` if code was just toggled on (Roboto Mono reset protection)
+        let bold = if inh.bold != tgt.bold || (code_turned_on[idx] && tgt.bold) {
+            Some(tgt.bold)
+        } else {
+            None
+        };
+        let italic = (inh.italic != tgt.italic).then_some(tgt.italic);
+        let strikethrough = (inh.strikethrough != tgt.strikethrough).then_some(tgt.strikethrough);
+        let link = (inh.link_url != tgt.link_url).then(|| tgt.link_url.clone());
+        if bold.is_none() && italic.is_none() && strikethrough.is_none() && link.is_none() {
+            None
+        } else {
+            Some(AttrDiff {
+                bold,
+                italic,
+                strikethrough,
+                link,
+            })
+        }
+    };
+
+    let mut i = 0usize;
+    while i < n {
+        let Some(d) = diff_at(i) else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + 1;
+        while j < n && diff_at(j).as_ref() == Some(&d) {
+            j += 1;
+        }
+        let s_u16 = content_start + utf16_offsets[i];
+        let e_u16 = content_start + utf16_offsets[j];
+        if e_u16 > s_u16 {
+            if let Some(req) = update_text_attrs_req(
+                s_u16,
+                e_u16,
+                d.bold,
+                d.italic,
+                d.strikethrough,
+                d.link.as_ref(),
+                tab_id,
+            ) {
+                reqs.push(req);
+            }
+        }
+        i = j;
+    }
+}
+
 /// Compute `(del_start_utf16, del_end_utf16, insert_text)` using common prefix & suffix trimming.
 pub fn compute_minimal_utf16_diff(old: &str, new: &str) -> (i64, i64, String) {
+    let (_, _, ds, de, ins) = compute_minimal_utf16_diff_detailed(old, new);
+    (ds, de, ins)
+}
+
+fn compute_minimal_utf16_diff_detailed(old: &str, new: &str) -> (usize, usize, i64, i64, String) {
     let old_chars: Vec<char> = old.chars().collect();
     let new_chars: Vec<char> = new.chars().collect();
 
@@ -482,18 +1222,17 @@ pub fn compute_minimal_utf16_diff(old: &str, new: &str) -> (i64, i64, String) {
     let insert_text: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
 
     (
+        prefix,
+        suffix,
         del_start_utf16,
         del_start_utf16 + del_len_utf16,
         insert_text,
     )
 }
 
-fn char_offset_to_utf16(text: &str, char_idx: usize) -> i64 {
-    text.chars()
-        .take(char_idx)
-        .map(|c| c.len_utf16() as i64)
-        .sum()
-}
+// ---------------------------------------------------------------------------
+// Patience Unique-Anchor Alignment & Optimistic-Concurrency Rebase
+// ---------------------------------------------------------------------------
 
 /// Result of attempting to rebase local edits against a newer remote revision after a
 /// `writeControl.targetRevisionId` conflict.
@@ -504,14 +1243,145 @@ pub enum RebaseOutcome {
         rebased_requests: Vec<Value>,
         new_revision_id: Option<String>,
     },
-    /// At least one locally modified paragraph was also modified remotely.
+    /// At least one locally modified/deleted paragraph was also modified remotely.
     Conflict {
         conflicting_snippets: Vec<String>,
         new_revision_id: Option<String>,
     },
 }
 
-/// Attempt to rebase local edits `(base -> local)` onto a freshly fetched `remote_doc`.
+type ParaSig = (Option<u8>, Option<bool>, String);
+
+/// Patience unique-anchor alignment returning sorted `(base_idx, remote_idx)` pairs.
+fn patience_align(base_sigs: &[ParaSig], remote_sigs: &[ParaSig]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    patience_align_range(
+        base_sigs,
+        remote_sigs,
+        0,
+        base_sigs.len(),
+        0,
+        remote_sigs.len(),
+        &mut out,
+    );
+    out.sort_by_key(|&(bi, _)| bi);
+    out
+}
+
+fn patience_align_range(
+    base: &[ParaSig],
+    remote: &[ParaSig],
+    b_lo: usize,
+    b_hi: usize,
+    r_lo: usize,
+    r_hi: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    if b_lo >= b_hi || r_lo >= r_hi {
+        return;
+    }
+
+    // 1. Trim identical leading/trailing signatures
+    let mut bl = b_lo;
+    let mut rl = r_lo;
+    while bl < b_hi && rl < r_hi && base[bl] == remote[rl] {
+        out.push((bl, rl));
+        bl += 1;
+        rl += 1;
+    }
+    let mut bh = b_hi;
+    let mut rh = r_hi;
+    let mut tail = Vec::new();
+    while bh > bl && rh > rl && base[bh - 1] == remote[rh - 1] {
+        bh -= 1;
+        rh -= 1;
+        tail.push((bh, rh));
+    }
+
+    if bl < bh && rl < rh {
+        // 2. Find signatures occurring EXACTLY ONCE in both `base[bl..bh]` and `remote[rl..rh]`
+        let mut b_counts: HashMap<&ParaSig, (usize, usize)> = HashMap::new();
+        for (i, sig) in base.iter().enumerate().take(bh).skip(bl) {
+            b_counts
+                .entry(sig)
+                .and_modify(|(c, _)| *c += 1)
+                .or_insert((1, i));
+        }
+        let mut r_counts: HashMap<&ParaSig, (usize, usize)> = HashMap::new();
+        for (j, sig) in remote.iter().enumerate().take(rh).skip(rl) {
+            r_counts
+                .entry(sig)
+                .and_modify(|(c, _)| *c += 1)
+                .or_insert((1, j));
+        }
+
+        let mut unique_matches: Vec<(usize, usize)> = Vec::new();
+        for (i, sig) in base.iter().enumerate().take(bh).skip(bl) {
+            if b_counts.get(sig).is_some_and(|(c, _)| *c == 1) {
+                if let Some(&(1, j)) = r_counts.get(sig) {
+                    unique_matches.push((i, j));
+                }
+            }
+        }
+
+        // 3. Patience LIS over matched remote indices
+        let anchors = longest_increasing_pairs(&unique_matches);
+        if !anchors.is_empty() {
+            let mut cur_b = bl;
+            let mut cur_r = rl;
+            for (ab, ar) in anchors {
+                patience_align_range(base, remote, cur_b, ab, cur_r, ar, out);
+                out.push((ab, ar));
+                cur_b = ab + 1;
+                cur_r = ar + 1;
+            }
+            patience_align_range(base, remote, cur_b, bh, cur_r, rh, out);
+        }
+    }
+
+    tail.reverse();
+    out.extend(tail);
+}
+
+fn longest_increasing_pairs(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let n = pairs.len();
+    let mut tails: Vec<usize> = Vec::new(); // indices into `pairs`
+    let mut prev: Vec<Option<usize>> = vec![None; n];
+
+    for (i, &(_, r_val)) in pairs.iter().enumerate() {
+        let pos = tails.partition_point(|&ti| pairs[ti].1 < r_val);
+        if pos > 0 {
+            prev[i] = Some(tails[pos - 1]);
+        }
+        if pos == tails.len() {
+            tails.push(i);
+        } else {
+            tails[pos] = i;
+        }
+    }
+
+    let mut res = Vec::new();
+    let mut cur = tails.last().copied();
+    while let Some(idx) = cur {
+        res.push(pairs[idx]);
+        cur = prev[idx];
+    }
+    res.reverse();
+    res
+}
+
+/// Attempt to rebase local edits `(base -> local)` onto a freshly fetched `remote_doc` using
+/// Patience unique-anchor alignment over `(heading_level, bullet_ordered, text)` signatures.
+///
+/// Guarantees:
+/// - Remote-modified & locally-untouched paragraphs are ALWAYS preserved (never deleted!).
+/// - Remote newly-added paragraphs are ALWAYS preserved!
+/// - Non-overlapping local edits/insertions/deletions rebase onto fresh remote UTF-16 coordinates.
+/// - True same-paragraph conflicts (both sides modified differently, or local deleted what remote
+///   modified) abort cleanly with `RebaseOutcome::Conflict`.
 pub fn rebase_edits_against_remote(
     base: &[EditableParagraph],
     local: &[EditableParagraph],
@@ -527,54 +1397,161 @@ pub fn rebase_edits_against_remote(
     };
     let remote = extract_editable_paragraphs(remote_tab);
 
-    // Match each base paragraph to remote by exact text (or same key) to detect non-overlapping edits
-    let mut base_to_remote: HashMap<&str, &EditableParagraph> = HashMap::new();
-    for bp in base {
-        if let Some(rp) = remote
-            .iter()
-            .find(|r| r.key == bp.key && r.text == bp.text)
-            .or_else(|| {
-                remote
-                    .iter()
-                    .find(|r| r.text == bp.text && !bp.text.is_empty())
-            })
-        {
-            base_to_remote.insert(bp.key.as_str(), rp);
+    // 1. Align `base` -> `remote` via Patience unique-anchor alignment
+    let base_sigs: Vec<ParaSig> = base.iter().map(EditableParagraph::signature).collect();
+    let remote_sigs: Vec<ParaSig> = remote.iter().map(EditableParagraph::signature).collect();
+    let anchors = patience_align(&base_sigs, &remote_sigs);
+
+    // Map exact unchanged anchors AND positional 1-to-1 modified gaps between anchors!
+    let mut base_to_remote: HashMap<usize, (usize, bool)> = HashMap::new(); // base_idx -> (remote_idx, remote_changed)
+    let mut remote_to_base: HashMap<usize, (usize, bool)> = HashMap::new();
+
+    for &(bi, ri) in &anchors {
+        let changed = !base[bi].content_eq(&remote[ri]);
+        base_to_remote.insert(bi, (ri, changed));
+        remote_to_base.insert(ri, (bi, changed));
+    }
+
+    // Align modified paragraphs inside gaps between anchors when a gap has equal counts (or 1-to-1)
+    let mut gap_bounds: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut prev_b = 0usize;
+    let mut prev_r = 0usize;
+    for &(bi, ri) in &anchors {
+        if bi > prev_b || ri > prev_r {
+            gap_bounds.push((prev_b, bi, prev_r, ri));
+        }
+        prev_b = bi + 1;
+        prev_r = ri + 1;
+    }
+    if prev_b < base.len() || prev_r < remote.len() {
+        gap_bounds.push((prev_b, base.len(), prev_r, remote.len()));
+    }
+
+    for (b_lo, b_hi, r_lo, r_hi) in gap_bounds {
+        let b_cnt = b_hi - b_lo;
+        let r_cnt = r_hi - r_lo;
+        if b_cnt > 0 && b_cnt == r_cnt {
+            // Same-size modified gap (e.g., collaborator edited paragraph in place)
+            for k in 0..b_cnt {
+                let bi = b_lo + k;
+                let ri = r_lo + k;
+                let changed = !base[bi].content_eq(&remote[ri]);
+                base_to_remote.insert(bi, (ri, changed));
+                remote_to_base.insert(ri, (bi, changed));
+            }
         }
     }
 
-    let base_map: HashMap<&str, &EditableParagraph> =
-        base.iter().map(|p| (p.key.as_str(), p)).collect();
-
-    let mut conflicting_snippets = Vec::new();
-    let mut rebased_local = Vec::new();
+    // 2. Index local edits relative to `base`
+    let base_index_by_key: HashMap<&str, usize> = base
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.key.as_str(), i))
+        .collect();
+    let mut local_by_base_idx: HashMap<usize, &EditableParagraph> = HashMap::new();
+    // Locally inserted paragraphs keyed by `Option<base_idx>` of the preceding base paragraph (`None` = before start)
+    let mut local_inserts_after: HashMap<Option<usize>, Vec<&EditableParagraph>> = HashMap::new();
+    let mut last_base_seen: Option<usize> = None;
 
     for lp in local {
-        let Some(bp) = base_map.get(lp.key.as_str()) else {
-            // Newly inserted local paragraph: keep it
-            rebased_local.push(lp.clone());
-            continue;
-        };
-        let modified_locally = bp.text != lp.text
-            || bp.heading_level != lp.heading_level
-            || bp.bullet_ordered != lp.bullet_ordered
-            || bp.formats != lp.formats;
+        if let Some(&bi) = base_index_by_key.get(lp.key.as_str()) {
+            local_by_base_idx.insert(bi, lp);
+            last_base_seen = Some(bi);
+        } else {
+            local_inserts_after
+                .entry(last_base_seen)
+                .or_default()
+                .push(lp);
+        }
+    }
 
-        if let Some(rp) = base_to_remote.get(lp.key.as_str()) {
-            // Unchanged remotely -> update UTF-16 anchor indices to remote's coordinates!
-            let mut updated = lp.clone();
-            updated.key = rp.key.clone();
-            updated.orig_start_index = rp.orig_start_index;
-            updated.orig_end_index = rp.orig_end_index;
-            rebased_local.push(updated);
-        } else if modified_locally {
-            // Paragraph changed both locally and remotely -> genuine overlapping conflict
-            let preview: String = lp.text.chars().take(60).collect();
-            conflicting_snippets.push(if preview.is_empty() {
-                "(modified paragraph)".to_string()
-            } else {
-                preview
-            });
+    // 3. Check conflicts on any base paragraph that disappeared remotely (not mapped) yet was modified locally
+    let mut conflicting_snippets = Vec::new();
+    for (bi, bp) in base.iter().enumerate() {
+        if base_to_remote.contains_key(&bi) {
+            continue;
+        }
+        if let Some(lp) = local_by_base_idx.get(&bi) {
+            if !bp.content_eq(lp) {
+                let preview: String = lp.display_plain_text().chars().take(60).collect();
+                conflicting_snippets.push(if preview.is_empty() {
+                    "(modified paragraph removed/changed remotely)".to_string()
+                } else {
+                    preview
+                });
+            }
+        }
+    }
+
+    // 4. Construct `rebased_local` in exact `remote` order, preserving ALL untouched remote edits
+    //    and remote additions!
+    let mut rebased_local: Vec<EditableParagraph> = Vec::with_capacity(remote.len() + local.len());
+
+    // Any local insertions before the very first base paragraph
+    if let Some(head_ins) = local_inserts_after.get(&None) {
+        for lp in head_ins {
+            let mut cloned = (*lp).clone();
+            cloned.orig_start_index = None;
+            cloned.orig_end_index = None;
+            rebased_local.push(cloned);
+        }
+    }
+
+    for (ri, rp) in remote.iter().enumerate() {
+        match remote_to_base.get(&ri) {
+            None => {
+                // Brand-new paragraph inserted remotely by a collaborator -> PRESERVE untouched!
+                rebased_local.push(rp.clone());
+            }
+            Some(&(bi, remote_changed)) => {
+                let bp = &base[bi];
+                match local_by_base_idx.get(&bi) {
+                    None => {
+                        // Locally deleted paragraph
+                        if remote_changed {
+                            // Collaborator edited the paragraph we deleted -> true conflict!
+                            let preview: String =
+                                rp.display_plain_text().chars().take(60).collect();
+                            conflicting_snippets.push(format!("Deleted vs remote edit: {preview}"));
+                        }
+                        // Else: remote untouched -> omit from `rebased_local` so our delete applies!
+                    }
+                    Some(lp) => {
+                        let local_changed = !bp.content_eq(lp);
+                        if !local_changed {
+                            // Untouched locally -> KEEP remote's version (preserves collaborator edits!)
+                            rebased_local.push(rp.clone());
+                        } else if !remote_changed || lp.content_eq(rp) {
+                            // Modified locally, untouched remotely (or identical edit) -> apply local onto remote coords!
+                            let mut updated = (*lp).clone();
+                            updated.key = rp.key.clone();
+                            updated.orig_start_index = rp.orig_start_index;
+                            updated.orig_end_index = rp.orig_end_index;
+                            updated.table_cell = rp.table_cell;
+                            rebased_local.push(updated);
+                        } else {
+                            // Both modified the same paragraph differently -> genuine conflict!
+                            let preview: String =
+                                lp.display_plain_text().chars().take(60).collect();
+                            conflicting_snippets.push(if preview.is_empty() {
+                                "(conflicting paragraph edit)".to_string()
+                            } else {
+                                preview
+                            });
+                        }
+                    }
+                }
+
+                // Append any local paragraphs inserted right after `bp`
+                if let Some(after_ins) = local_inserts_after.get(&Some(bi)) {
+                    for lp in after_ins {
+                        let mut cloned = (*lp).clone();
+                        cloned.orig_start_index = None;
+                        cloned.orig_end_index = None;
+                        rebased_local.push(cloned);
+                    }
+                }
+            }
         }
     }
 
@@ -596,6 +1573,18 @@ pub fn rebase_edits_against_remote(
 // ---------------------------------------------------------------------------
 // Google Docs API v1 JSON Request Builders
 // ---------------------------------------------------------------------------
+
+fn named_style_for_heading(heading_level: Option<u8>) -> &'static str {
+    match heading_level {
+        Some(1) => "HEADING_1",
+        Some(2) => "HEADING_2",
+        Some(3) => "HEADING_3",
+        Some(4) => "HEADING_4",
+        Some(5) => "HEADING_5",
+        Some(6) => "HEADING_6",
+        _ => "NORMAL_TEXT",
+    }
+}
 
 fn range_json(start: i64, end: i64, tab_id: Option<&str>) -> Value {
     let mut r = json!({ "startIndex": start, "endIndex": end });
@@ -647,6 +1636,40 @@ fn update_paragraph_style_req(
     })
 }
 
+fn update_quote_style_req(start: i64, end: i64, enabled: bool, tab_id: Option<&str>) -> Value {
+    if enabled {
+        json!({
+            "updateParagraphStyle": {
+                "range": range_json(start, end, tab_id),
+                "paragraphStyle": {
+                    "borderLeft": {
+                        "color": {
+                            "color": {
+                                "rgbColor": { "red": 0.65, "green": 0.68, "blue": 0.74 }
+                            }
+                        },
+                        "width": { "magnitude": 3.0, "unit": "PT" },
+                        "padding": { "magnitude": 10.0, "unit": "PT" },
+                        "dashStyle": "SOLID"
+                    },
+                    "indentStart": { "magnitude": 18.0, "unit": "PT" }
+                },
+                "fields": "borderLeft,indentStart"
+            }
+        })
+    } else {
+        json!({
+            "updateParagraphStyle": {
+                "range": range_json(start, end, tab_id),
+                "paragraphStyle": {
+                    "indentStart": { "magnitude": 0.0, "unit": "PT" }
+                },
+                "fields": "borderLeft,indentStart"
+            }
+        })
+    }
+}
+
 fn create_bullets_req(start: i64, end: i64, preset: &str, tab_id: Option<&str>) -> Value {
     json!({
         "createParagraphBullets": {
@@ -664,40 +1687,101 @@ fn delete_bullets_req(start: i64, end: i64, tab_id: Option<&str>) -> Value {
     })
 }
 
-fn update_text_style_req(
+fn clear_bullet_indent_req(start: i64, end: i64, tab_id: Option<&str>) -> Value {
+    json!({
+        "updateParagraphStyle": {
+            "range": range_json(start, end, tab_id),
+            "paragraphStyle": {
+                "indentStart": { "magnitude": 0.0, "unit": "PT" },
+                "indentFirstLine": { "magnitude": 0.0, "unit": "PT" }
+            },
+            "fields": "indentStart,indentFirstLine"
+        }
+    })
+}
+
+/// Separate `updateTextStyle` for inline code (`Roboto Mono` + `#f1f3f4`), emitted BEFORE
+/// `bold`/`italic`/`strikethrough`/`link` so font updates never clobber bold!
+fn update_inline_code_style_req(
     start: i64,
     end: i64,
-    fmt: &EditableFormatSpan,
+    enabled: bool,
     tab_id: Option<&str>,
 ) -> Value {
+    if enabled {
+        // #f1f3f4 -> (241/255, 243/255, 244/255)
+        json!({
+            "updateTextStyle": {
+                "range": range_json(start, end, tab_id),
+                "textStyle": {
+                    "weightedFontFamily": { "fontFamily": "Roboto Mono" },
+                    "backgroundColor": {
+                        "color": {
+                            "rgbColor": {
+                                "red": 241.0 / 255.0,
+                                "green": 243.0 / 255.0,
+                                "blue": 244.0 / 255.0
+                            }
+                        }
+                    }
+                },
+                "fields": "weightedFontFamily,backgroundColor"
+            }
+        })
+    } else {
+        json!({
+            "updateTextStyle": {
+                "range": range_json(start, end, tab_id),
+                "textStyle": {},
+                "fields": "weightedFontFamily,backgroundColor"
+            }
+        })
+    }
+}
+
+/// Emit `updateTextStyle` for `bold`, `italic`, `strikethrough`, and `link` with explicit `false`
+/// and empty-field clearing (NEVER returns `fields: ""`).
+fn update_text_attrs_req(
+    start: i64,
+    end: i64,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    strikethrough: Option<bool>,
+    link: Option<&Option<String>>,
+    tab_id: Option<&str>,
+) -> Option<Value> {
     let mut style = serde_json::Map::new();
     let mut fields = Vec::new();
-    if fmt.bold {
-        style.insert("bold".into(), json!(true));
+    if let Some(b) = bold {
+        style.insert("bold".into(), json!(b));
         fields.push("bold");
     }
-    if fmt.italic {
-        style.insert("italic".into(), json!(true));
+    if let Some(i) = italic {
+        style.insert("italic".into(), json!(i));
         fields.push("italic");
     }
-    if fmt.code {
-        style.insert(
-            "weightedFontFamily".into(),
-            json!({ "fontFamily": "Roboto Mono" }),
-        );
-        fields.push("weightedFontFamily");
+    if let Some(s) = strikethrough {
+        style.insert("strikethrough".into(), json!(s));
+        fields.push("strikethrough");
     }
-    if let Some(url) = &fmt.link_url {
-        style.insert("link".into(), json!({ "url": url }));
+    if let Some(l) = link {
+        if let Some(url) = l {
+            style.insert("link".into(), json!({ "url": url }));
+        }
+        // When `l` is `None`, omitting `"link"` from `textStyle` while listing `"link"` in
+        // `fields` explicitly removes the hyperlink in Google Docs API v1!
         fields.push("link");
     }
-    json!({
+    if fields.is_empty() {
+        return None;
+    }
+    Some(json!({
         "updateTextStyle": {
             "range": range_json(start, end, tab_id),
             "textStyle": Value::Object(style),
             "fields": fields.join(",")
         }
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -705,72 +1789,190 @@ mod tests {
     use super::*;
     use crate::model::doc::GoogleDocument;
 
+    fn mk_para(key: &str, text: &str, start: i64, end: i64) -> EditableParagraph {
+        EditableParagraph {
+            key: key.into(),
+            text: text.into(),
+            heading_level: None,
+            bullet_ordered: None,
+            bullet_nesting: 0,
+            is_quote: false,
+            is_code_block: false,
+            formats: vec![],
+            atomics: vec![],
+            orig_start_index: Some(start),
+            orig_end_index: Some(end),
+            table_cell: None,
+        }
+    }
+
     #[test]
     fn minimal_utf16_diff_handles_emoji_surrogate_pairs() {
         // "🚀" is 2 UTF-16 code units!
         let (ds, de, ins) = compute_minimal_utf16_diff("🚀 launch v1", "🚀 launch v2");
-        // "🚀 launch v" = 2 + 9 = 11 UTF-16 code units
         assert_eq!(ds, 11);
         assert_eq!(de, 12);
         assert_eq!(ins, "2");
     }
 
     #[test]
-    fn surgical_diff_only_touches_modified_paragraphs_in_descending_order() {
-        let base = vec![
-            EditableParagraph {
-                key: "p:0".into(),
-                text: "Heading".into(),
-                heading_level: Some(1),
-                bullet_ordered: None,
-                is_quote: false,
-                is_code_block: false,
-                formats: vec![],
-                orig_start_index: Some(1),
-                orig_end_index: Some(9),
-                table_cell: None,
-            },
-            EditableParagraph {
-                key: "p:1".into(),
-                text: "Untouched paragraph".into(),
-                heading_level: None,
-                bullet_ordered: None,
-                is_quote: false,
-                is_code_block: false,
-                formats: vec![],
-                orig_start_index: Some(9),
-                orig_end_index: Some(29),
-                table_cell: None,
-            },
-            EditableParagraph {
-                key: "p:2".into(),
-                text: "Target Q2".into(),
-                heading_level: None,
-                bullet_ordered: None,
-                is_quote: false,
-                is_code_block: false,
-                formats: vec![],
-                orig_start_index: Some(29),
-                orig_end_index: Some(39),
-                table_cell: None,
-            },
-        ];
-        let mut edited = base.clone();
-        edited[0].text = "Heading Updated".into();
-        edited[2].text = "Target Q3".into();
+    fn atomic_smart_chip_occupies_exact_1_utf16_unit() {
+        let doc_json = serde_json::json!({
+            "documentId": "d1",
+            "title": "Chips",
+            "body": {
+                "content": [{
+                    "startIndex": 1,
+                    "endIndex": 12,
+                    "paragraph": {
+                        "elements": [
+                            { "textRun": { "content": "Hi " } },
+                            { "person": { "personProperties": { "name": "Alice Rivera", "email": "alice@example.com" } } },
+                            { "textRun": { "content": " ok!\n" } }
+                        ]
+                    }
+                }]
+            }
+        });
+        let raw: GoogleDocument = serde_json::from_value(doc_json).unwrap();
+        let parsed = ParsedDocument::from_google_doc(&raw);
+        let base = extract_editable_paragraphs(&parsed.tabs[0]);
+        assert_eq!(base.len(), 1);
+        // "Hi " (3) + ATOMIC_SENTINEL (1) + " ok!" (4) = 8 UTF-16 code units
+        assert_eq!(base[0].char_len(), 8);
+        assert_eq!(utf16_len(&base[0].text), 8);
+        assert_eq!(base[0].atomics.len(), 1);
+        assert_eq!(base[0].atomics[0].char_pos, 3);
 
+        // Edit "!" -> "?" at end: index should be 1 + 7 = 8 (NOT shifted by "@Alice Rivera"!)
+        let mut edited = base.clone();
+        edited[0].text = format!("Hi {} ok?", ATOMIC_SENTINEL);
         let reqs = build_surgical_batch_requests(&base, &edited, &[], None);
-        // Should touch p:2 (around index 37) BEFORE p:0 (around index 8), never p:1!
-        assert!(reqs.len() >= 3);
-        let first_idx = reqs[0]["deleteContentRange"]["range"]["startIndex"]
-            .as_i64()
-            .unwrap();
-        assert_eq!(first_idx, 37);
-        assert!(reqs.iter().all(|r| !r.to_string().contains("Untouched")));
+        assert_eq!(reqs[0]["deleteContentRange"]["range"]["startIndex"], 8);
+        assert_eq!(reqs[0]["deleteContentRange"]["range"]["endIndex"], 9);
+        assert_eq!(reqs[1]["insertText"]["location"]["index"], 8);
+        assert_eq!(reqs[1]["insertText"]["text"], "?");
     }
 
     #[test]
-    fn non_overlapping_rebase_succeeds_and_overlapping_detects_conflict() {
+    fn toggling_off_styles_and_code_ordering_emit_explicit_fields() {
+        let mut base = mk_para("p:0", "hello world", 1, 13);
+        base.formats.push(EditableFormatSpan {
+            start_char: 0,
+            end_char: 5,
+            bold: true,
+            italic: true,
+            strikethrough: true,
+            code: true,
+            link_url: Some("https://example.com".into()),
+        });
+        let mut edited = base.clone();
+        edited.formats.clear();
+
+        let reqs = build_surgical_batch_requests(&[base], &[edited], &[], None);
+        assert_eq!(reqs.len(), 2);
+        // 1st req clears code (weightedFontFamily,backgroundColor)
+        assert_eq!(
+            reqs[0]["updateTextStyle"]["fields"],
+            "weightedFontFamily,backgroundColor"
+        );
+        // 2nd req explicitly clears bold:false, italic:false, strikethrough:false, and link
+        let fields = reqs[1]["updateTextStyle"]["fields"].as_str().unwrap();
+        assert!(fields.contains("bold"));
+        assert!(fields.contains("italic"));
+        assert!(fields.contains("strikethrough"));
+        assert!(fields.contains("link"));
+        assert_eq!(reqs[1]["updateTextStyle"]["textStyle"]["bold"], false);
+        assert_eq!(reqs[1]["updateTextStyle"]["textStyle"]["italic"], false);
+        assert_eq!(
+            reqs[1]["updateTextStyle"]["textStyle"]["strikethrough"],
+            false
+        );
+        assert!(reqs[1]["updateTextStyle"]["textStyle"]
+            .get("link")
+            .is_none());
+    }
+
+    #[test]
+    fn inline_code_emits_before_bold_and_zero_link_bleed_clears_link() {
+        // Test 1: code + bold emitted in separate requests with code FIRST
+        let base = mk_para("p:0", "token", 1, 7);
+        let mut edited = base.clone();
+        edited.formats.push(EditableFormatSpan {
+            start_char: 0,
+            end_char: 5,
+            bold: true,
+            italic: false,
+            strikethrough: false,
+            code: true,
+            link_url: None,
+        });
+        let reqs = build_surgical_batch_requests(&[base], &[edited], &[], None);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0]["updateTextStyle"]["fields"],
+            "weightedFontFamily,backgroundColor"
+        );
+        assert_eq!(
+            reqs[0]["updateTextStyle"]["textStyle"]["weightedFontFamily"]["fontFamily"],
+            "Roboto Mono"
+        );
+        assert_eq!(reqs[1]["updateTextStyle"]["fields"], "bold");
+        assert_eq!(reqs[1]["updateTextStyle"]["textStyle"]["bold"], true);
+
+        // Test 2: Zero link-bleed when typing immediately after hyperlink end
+        let mut link_base = mk_para("p:0", "docs", 1, 6);
+        link_base.formats.push(EditableFormatSpan {
+            start_char: 0,
+            end_char: 4,
+            bold: false,
+            italic: false,
+            strikethrough: false,
+            code: false,
+            link_url: Some("https://docs.google.com".into()),
+        });
+        let mut link_edited = link_base.clone();
+        link_edited.text = "docs plain".into();
+        let reqs2 = build_surgical_batch_requests(&[link_base], &[link_edited], &[], None);
+        assert!(reqs2.iter().any(|r| {
+            r["updateTextStyle"]["fields"] == "link"
+                && r["updateTextStyle"]["range"]["startIndex"] == 5
+                && r["updateTextStyle"]["range"]["endIndex"] == 11
+                && r["updateTextStyle"]["textStyle"].get("link").is_none()
+        }));
+    }
+
+    #[test]
+    fn delete_bullets_clears_indent_and_multi_insert_preserves_order() {
+        let mut base = mk_para("p:0", "Item one", 1, 10);
+        base.bullet_ordered = Some(false);
+        let mut edited = base.clone();
+        edited.bullet_ordered = None;
+
+        let reqs = build_surgical_batch_requests(&[base.clone()], &[edited], &[], None);
+        assert!(reqs
+            .iter()
+            .any(|r| r.get("deleteParagraphBullets").is_some()));
+        assert!(reqs
+            .iter()
+            .any(|r| { r["updateParagraphStyle"]["fields"] == "indentStart,indentFirstLine" }));
+
+        // Multi-paragraph insertion after same anchor preserves order
+        let mut n1 = EditableParagraph::new_empty("new:1".into(), None);
+        n1.text = "First new".into();
+        let mut n2 = EditableParagraph::new_empty("new:2".into(), None);
+        n2.text = "Second new".into();
+        let reqs_ins = build_surgical_batch_requests(&[base.clone()], &[base, n1, n2], &[], None);
+        let texts: Vec<&str> = reqs_ins
+            .iter()
+            .filter_map(|r| r["insertText"]["text"].as_str())
+            .filter(|t| *t != "\n")
+            .collect();
+        assert_eq!(texts, vec!["First new", "Second new"]);
+    }
+
+    #[test]
+    fn patience_rebase_preserves_collaborator_edits_and_detects_true_conflicts() {
         let remote_json = r#"{
           "documentId": "doc1",
           "title": "RFC",
@@ -778,7 +1980,8 @@ mod tests {
           "body": {
             "content": [
               { "startIndex": 1, "endIndex": 20, "paragraph": { "elements": [{ "textRun": { "content": "Remote header edit\n" } }] } },
-              { "startIndex": 20, "endIndex": 32, "paragraph": { "elements": [{ "textRun": { "content": "Second line\n" } }] } }
+              { "startIndex": 20, "endIndex": 32, "paragraph": { "elements": [{ "textRun": { "content": "Second line\n" } }] } },
+              { "startIndex": 32, "endIndex": 50, "paragraph": { "elements": [{ "textRun": { "content": "Collaborator adds\n" } }] } }
             ]
           }
         }"#;
@@ -786,50 +1989,33 @@ mod tests {
         let remote_parsed = ParsedDocument::from_google_doc(&remote_raw);
 
         let base = vec![
-            EditableParagraph {
-                key: "p:0".into(),
-                text: "Original header".into(),
-                heading_level: None,
-                bullet_ordered: None,
-                is_quote: false,
-                is_code_block: false,
-                formats: vec![],
-                orig_start_index: Some(1),
-                orig_end_index: Some(17),
-                table_cell: None,
-            },
-            EditableParagraph {
-                key: "p:1".into(),
-                text: "Second line".into(),
-                heading_level: None,
-                bullet_ordered: None,
-                is_quote: false,
-                is_code_block: false,
-                formats: vec![],
-                orig_start_index: Some(17),
-                orig_end_index: Some(29),
-                table_cell: None,
-            },
+            mk_para("p:0", "Original header", 1, 17),
+            mk_para("p:1", "Second line", 17, 29),
         ];
 
-        // Case 1: Local edits p:1 only (non-overlapping with remote edit on p:0!)
+        // Non-overlapping: local edits p:1 while remote edited p:0 AND added p:2!
         let mut local_clean = base.clone();
-        local_clean[1].text = "Second line edited".into();
+        local_clean[1].text = "Second line updated".into();
         match rebase_edits_against_remote(&base, &local_clean, &[], &remote_parsed, 0) {
             RebaseOutcome::CleanRebase {
                 rebased_requests,
                 new_revision_id,
             } => {
                 assert_eq!(new_revision_id.as_deref(), Some("rev-2"));
-                // Rebased index should start at 20 + 11 = 31 (remote's shifted index!)
+                // MUST NOT delete p:0 ("Remote header edit") or p:2 ("Collaborator adds")!
+                assert!(rebased_requests
+                    .iter()
+                    .all(|r| r.get("deleteContentRange").is_none()));
+                // MUST insert " updated" at remote's p:1 end (20 + 11 = 31)!
                 assert_eq!(rebased_requests[0]["insertText"]["location"]["index"], 31);
+                assert_eq!(rebased_requests[0]["insertText"]["text"], " updated");
             }
-            RebaseOutcome::Conflict { .. } => panic!("expected clean rebase"),
+            RebaseOutcome::Conflict { .. } => panic!("Expected clean rebase"),
         }
 
-        // Case 2: Local also edits p:0 (overlapping!)
+        // Overlapping: local ALSO edits p:0 differently -> MUST report conflict!
         let mut local_conflict = base.clone();
-        local_conflict[0].text = "Local header edit".into();
+        local_conflict[0].text = "My conflicting header".into();
         assert!(matches!(
             rebase_edits_against_remote(&base, &local_conflict, &[], &remote_parsed, 0),
             RebaseOutcome::Conflict { .. }

@@ -10,7 +10,12 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, KeyboardEnhancementFlags, MouseEvent, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use dash_auth::{
     expand_tilde, save_client_credentials_from_json, save_client_credentials_from_pair,
@@ -24,11 +29,12 @@ use dash_ui::modals::{
 };
 use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, copy_to_clipboard,
-    delete_kitty_images, emit_osc8_overlay_with_cursor, encode_kitty_transmit_png, is_kmux_managed,
-    query_terminal_cell_size, restore_terminal, set_pin_icon, set_window_title, HyperlinkRegistry,
+    delete_kitty_images, emit_osc8_overlay_with_cursor, encode_kitty_transmit_png, is_kitty,
+    is_kmux_managed, query_terminal_cell_size, restore_terminal, set_pin_icon, set_window_title,
+    HyperlinkRegistry,
 };
 use dash_ui::theme::{self, ThemeMode, ThemeWatcher};
-use dash_ui::vi_input::{emit_cursor_shape, ViAction, ViInput, ViMode};
+use dash_ui::vi_input::{ViAction, ViInput, ViMode};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::Style;
@@ -42,9 +48,13 @@ use crate::api::sheets::SheetsClient;
 use crate::cache::GdocsCache;
 use crate::cli::{parse_workspace_target, LaunchTarget, TargetHint};
 use crate::config::{AppPaths, Config};
-use crate::docs::ast::ParsedDocument;
-use crate::docs::diff_ot::{rebase_edits_against_remote, RebaseOutcome};
-use crate::docs::editor::{DocEditorAction, DocEditorState};
+use crate::docs::ast::{DocBlock, ParsedDocument};
+use crate::docs::diff_ot::{rebase_edits_against_remote, RebaseOutcome, TableStructuralOp};
+use crate::docs::editor::{DocEditorAction, DocEditorMode, DocFlushBatch};
+use crate::docs::markdown_sync::{
+    diff_markdown_to_batch_requests, export_tab_to_markdown, resolve_external_editor,
+    sanitize_tab_filename, ExportedTabMarkdown,
+};
 use crate::model::doc::GoogleDocument;
 use crate::model::sheet::{GoogleSpreadsheet, GridData};
 use crate::model::{
@@ -76,8 +86,9 @@ use crate::ui::images::{
 use crate::ui::login::{AuthSessionStatus, LoginModal, LoginModalAction, LoginStep};
 use crate::ui::modals::{
     ApiErrorModal, ApiErrorModalAction, ConflictAction, ConflictModal, CreateFieldFocus,
-    CreateFileModal, CreateModalAction, PromptPurpose, SnoozeModal, SnoozeModalAction,
-    TextPromptAction, TextPromptModal,
+    CreateFileModal, CreateModalAction, HyperlinkModal, HyperlinkModalAction, InsertTableModal,
+    InsertTableModalAction, PromptPurpose, SnoozeModal, SnoozeModalAction, TableMenuAction,
+    TableMenuModal, TextPromptAction, TextPromptModal,
 };
 use crate::ui::sharing::{ShareFocus, SharingAction, SharingModal};
 use crate::ui::sheet_page::{render_sheet_page, SheetPageState, SheetPaneMode};
@@ -100,6 +111,8 @@ pub fn exit_code_for(exit: AppExit) -> i32 {
 
 pub fn cleanup_terminal_on_exit(exit: AppExit) {
     let mut stdout = io::stdout();
+    // Always reset DECSCUSR cursor shape and OSC 12 cursor color!
+    let _ = stdout.write_all(b"\x1b[0 q\x1b]112\x07");
     let _ = delete_kitty_images(&mut stdout);
     match exit {
         AppExit::Quit => {
@@ -109,7 +122,35 @@ pub fn cleanup_terminal_on_exit(exit: AppExit) {
             let _ = clear_terminal_badges_on_restart(&mut stdout);
         }
     }
+    let _ = stdout.flush();
     let _ = restore_terminal();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorAppearance {
+    Default,
+    ModalInsertBar,
+    EditInsertGreen,
+    EditNormalPeach,
+    EditVisualBlue,
+}
+
+fn emit_cursor_appearance(stdout: &mut io::Stdout, appearance: CursorAppearance) {
+    let seq: &[u8] = match appearance {
+        CursorAppearance::EditInsertGreen => b"\x1b[6 q\x1b]12;#a6e3a1\x07",
+        CursorAppearance::EditNormalPeach => b"\x1b[2 q\x1b]12;#fab387\x07",
+        CursorAppearance::EditVisualBlue => b"\x1b[2 q\x1b]12;#89b4fa\x07",
+        CursorAppearance::ModalInsertBar => b"\x1b[6 q\x1b]112\x07",
+        CursorAppearance::Default => b"\x1b[2 q\x1b]112\x07",
+    };
+    let _ = stdout.write_all(seq);
+}
+
+#[derive(Debug, Clone)]
+struct PendingExternalEditor {
+    file_id: String,
+    active_tab: usize,
+    cursor_block_idx: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -172,11 +213,19 @@ enum BgEvent {
     },
     DocSaved {
         file_id: String,
+        batch_id: u64,
         doc: Box<GoogleDocument>,
         raw_bytes: Vec<u8>,
         rebased: bool,
     },
+    DocBatchFailed {
+        file_id: String,
+        batch_id: u64,
+        error: String,
+    },
     DocConflict {
+        file_id: String,
+        batch_id: u64,
         snippets: Vec<String>,
         remote_doc: Box<GoogleDocument>,
         raw_bytes: Vec<u8>,
@@ -218,6 +267,7 @@ enum DiscardTarget {
     SharingModal,
     CommentModal,
     TextPrompt,
+    HyperlinkModal,
 }
 
 pub struct App {
@@ -259,6 +309,11 @@ pub struct App {
     post_picker_modal: CommentPostPickerModal,
     confirm_modal: ConfirmActionModal,
     text_prompt: TextPromptModal,
+    hyperlink_modal: HyperlinkModal,
+    table_menu_modal: TableMenuModal,
+    insert_table_modal: InsertTableModal,
+    pending_external_editor: Option<PendingExternalEditor>,
+    pending_external_after_load: Option<String>,
     conflict_modal: ConflictModal,
     api_error_modal: ApiErrorModal,
     discard_modal: DiscardModal,
@@ -278,7 +333,7 @@ pub struct App {
     hyperlinks: HyperlinkRegistry,
     theme_watcher: ThemeWatcher,
     focus: FocusState,
-    last_cursor_insert: bool,
+    last_cursor_appearance: CursorAppearance,
     last_term_width: u16,
     last_cursor_move: Instant,
     blink_ticks: usize,
@@ -388,6 +443,11 @@ impl App {
             post_picker_modal: CommentPostPickerModal::default(),
             confirm_modal: ConfirmActionModal::default(),
             text_prompt: TextPromptModal::default(),
+            hyperlink_modal: HyperlinkModal::default(),
+            table_menu_modal: TableMenuModal::default(),
+            insert_table_modal: InsertTableModal::default(),
+            pending_external_editor: None,
+            pending_external_after_load: None,
             conflict_modal: ConflictModal::default(),
             api_error_modal: ApiErrorModal::default(),
             discard_modal: DiscardModal::default(),
@@ -407,7 +467,7 @@ impl App {
             hyperlinks: HyperlinkRegistry::new(),
             theme_watcher: ThemeWatcher::new(),
             focus: FocusState::new(),
-            last_cursor_insert: false,
+            last_cursor_appearance: CursorAppearance::Default,
             last_term_width: 120,
             last_cursor_move: Instant::now(),
             blink_ticks: 0,
@@ -481,6 +541,10 @@ impl App {
             if last_tick.elapsed() >= tick_rate {
                 last_tick = Instant::now();
                 self.on_tick();
+            }
+
+            if let Some(ext_req) = self.pending_external_editor.take() {
+                self.run_external_editor_roundtrip(terminal, ext_req).await;
             }
 
             self.draw(terminal)?;
@@ -678,20 +742,26 @@ impl App {
             self.spawn_changes_poll();
         }
 
-        // Debounced idle auto-save for Google Docs & Sheets editing
-        if !self.offline && self.clients.is_some() {
+        // Debounced idle auto-save (~3.5s) for Google Docs & Sheets editing (paused during modals/search/failed_batch)
+        if !self.offline
+            && self.clients.is_some()
+            && !self.has_blocking_modal()
+            && !self.page_search_active
+        {
+            let idle_ms = self.config.doc_autosave_ms.max(3500);
             let doc_due = matches!(
                 &self.active_view,
-                ActiveView::Doc(d) if d.editor.as_ref().is_some_and(|e| {
-                    e.dirty
-                        && !e.saving
-                        && e.last_edit_at.is_some_and(|t| {
-                            t.elapsed() >= Duration::from_millis(self.config.doc_autosave_ms)
-                        })
-                })
+                ActiveView::Doc(d) if !d.flush_state.has_failed()
+                    && !d.flush_state.is_saving()
+                    && d.editor.as_ref().is_some_and(|e| {
+                        e.dirty
+                            && e.last_edit_at.is_some_and(|t| {
+                                t.elapsed() >= Duration::from_millis(idle_ms)
+                            })
+                    })
             );
             if doc_due {
-                self.spawn_save_active_doc(false);
+                self.enqueue_and_dispatch_doc_flush(false, false);
             }
 
             let sheet_due = matches!(
@@ -1453,7 +1523,15 @@ impl App {
                 let _ = self.cache.write_doc_json(&file.id, &raw_bytes);
                 let file_id = file.id.clone();
                 self.open_doc_with_payload(file, *doc);
-                self.spawn_fetch_file_comments(file_id);
+                self.spawn_fetch_file_comments(file_id.clone());
+                if self.pending_external_after_load.as_deref() == Some(file_id.as_str()) {
+                    self.pending_external_after_load = None;
+                    self.pending_external_editor = Some(PendingExternalEditor {
+                        file_id,
+                        active_tab: 0,
+                        cursor_block_idx: 0,
+                    });
+                }
             }
             BgEvent::SheetLoaded {
                 file,
@@ -1494,6 +1572,7 @@ impl App {
             }
             BgEvent::DocSaved {
                 file_id,
+                batch_id,
                 doc,
                 raw_bytes,
                 rebased,
@@ -1502,32 +1581,82 @@ impl App {
                 let _ = self.cache.write_doc_json(&file_id, &raw_bytes);
                 let parsed = ParsedDocument::from_google_doc(&doc);
                 let me = self.current_user().cloned();
+                let mut next_batch_to_send: Option<(String, Option<String>, DocFlushBatch)> = None;
                 if let ActiveView::Doc(page) = &mut self.active_view {
                     if page.file.id == file_id {
+                        let done_batch = if batch_id > 0 {
+                            page.flush_state.complete_in_flight_ok()
+                        } else {
+                            None
+                        };
+                        let has_more_queued = !page.flush_state.queued.is_empty();
                         page.doc = parsed;
                         let active_tab = page.doc.tabs.get(page.active_tab).cloned();
                         if let Some(ed) = &mut page.editor {
-                            ed.mark_saved(active_tab.as_ref());
+                            if let Some(done) = &done_batch {
+                                // NEVER overwrite live keystrokes typed while batch was in flight!
+                                ed.on_batch_saved(
+                                    &done.target_paragraphs,
+                                    active_tab.as_ref(),
+                                    has_more_queued,
+                                );
+                            }
                         }
                         let mut dummy = HyperlinkRegistry::new();
                         page.re_render(page.last_render_width, me.as_ref(), &mut dummy);
+
+                        // Automatically dispatch the next queued batch (if any)!
+                        if let Some(next_b) = page.flush_state.take_next_dispatch() {
+                            next_batch_to_send =
+                                Some((page.file.id.clone(), page.doc.revision_id.clone(), next_b));
+                        }
                     }
                 }
-                if rebased {
+                if let Some((fid, rev, batch)) = next_batch_to_send {
+                    self.dispatch_doc_flush_batch(fid, rev, batch);
+                } else if rebased {
                     self.toast_success("Auto-rebased over remote edit & saved");
                 } else {
                     self.toast_success("Saved to Google Docs");
                 }
             }
+            BgEvent::DocBatchFailed {
+                file_id,
+                batch_id,
+                error,
+            } => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                if let ActiveView::Doc(page) = &mut self.active_view {
+                    if page.file.id == file_id
+                        && page
+                            .flush_state
+                            .in_flight
+                            .as_ref()
+                            .is_none_or(|b| b.id == batch_id)
+                    {
+                        page.flush_state.complete_in_flight_err(error.clone());
+                    }
+                }
+                self.toast_error(format!("Save failed: {error}"));
+            }
             BgEvent::DocConflict {
+                file_id,
+                batch_id,
                 snippets,
                 remote_doc,
                 raw_bytes,
             } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 if let ActiveView::Doc(page) = &mut self.active_view {
-                    if let Some(ed) = &mut page.editor {
-                        ed.saving = false;
+                    if page.file.id == file_id
+                        && page
+                            .flush_state
+                            .in_flight
+                            .as_ref()
+                            .is_none_or(|b| b.id == batch_id)
+                    {
+                        page.flush_state
+                            .complete_in_flight_err("Revision conflict with remote edits".into());
                     }
                 }
                 self.pending_conflict_doc = Some((*remote_doc, raw_bytes));
@@ -1618,11 +1747,6 @@ impl App {
                     sheet.chunk_in_flight = false;
                     sheet.saving = false;
                 }
-                if let ActiveView::Doc(doc) = &mut self.active_view {
-                    if let Some(ed) = &mut doc.editor {
-                        ed.saving = false;
-                    }
-                }
                 let lower = err.to_ascii_lowercase();
                 if lower.contains("403")
                     || lower.contains("401")
@@ -1701,6 +1825,19 @@ impl App {
                     self.create_modal.content_input.insert_str(pasted)
                 }
             }
+        } else if self.hyperlink_modal.open {
+            match self.hyperlink_modal.focus {
+                crate::ui::modals::HyperlinkFieldFocus::Text => {
+                    self.hyperlink_modal.text_input.insert_str(pasted.trim());
+                }
+                crate::ui::modals::HyperlinkFieldFocus::Url => {
+                    self.hyperlink_modal.url_input.insert_str(pasted.trim());
+                }
+            }
+        } else if let ActiveView::Doc(doc) = &mut self.active_view {
+            if let Some(ed) = &mut doc.editor {
+                let _ = ed.handle_paste(pasted);
+            }
         } else if let ActiveView::Sheet(sheet) = &mut self.active_view {
             if sheet.cell_editor.open {
                 sheet.cell_editor.input.insert_str(pasted);
@@ -1750,6 +1887,9 @@ impl App {
             || self.post_picker_modal.open
             || self.confirm_modal.open
             || self.text_prompt.open
+            || self.hyperlink_modal.open
+            || self.table_menu_modal.open
+            || self.insert_table_modal.open
             || self.conflict_modal.open
             || self.api_error_modal.open
             || self.discard_modal.open
@@ -1789,6 +1929,7 @@ impl App {
                             DiscardTarget::SharingModal => self.sharing_modal.close(),
                             DiscardTarget::CommentModal => self.comment_modal.close(),
                             DiscardTarget::TextPrompt => self.text_prompt.close(),
+                            DiscardTarget::HyperlinkModal => self.hyperlink_modal.close(),
                         }
                     }
                 }
@@ -1895,6 +2036,55 @@ impl App {
             return None;
         }
 
+        if self.hyperlink_modal.open {
+            match self.hyperlink_modal.handle_key(key) {
+                HyperlinkModalAction::Submit {
+                    start_p,
+                    start_c,
+                    end_p,
+                    end_c,
+                    text,
+                    url,
+                } => {
+                    let removed = url.trim().is_empty();
+                    if let ActiveView::Doc(doc) = &mut self.active_view {
+                        if let Some(ed) = &mut doc.editor {
+                            ed.apply_hyperlink_result(start_p, start_c, end_p, end_c, &text, &url);
+                        }
+                    }
+                    self.toast_success(if removed {
+                        "Removed hyperlink"
+                    } else {
+                        "Updated hyperlink"
+                    });
+                }
+                HyperlinkModalAction::RequestDiscard => {
+                    self.discard_target = Some(DiscardTarget::HyperlinkModal);
+                    self.discard_modal
+                        .open_with_message("Discard hyperlink changes?");
+                }
+                HyperlinkModalAction::Cancel | HyperlinkModalAction::None => {}
+            }
+            return None;
+        }
+
+        if self.table_menu_modal.open {
+            let act = self.table_menu_modal.handle_key(key);
+            if !matches!(act, TableMenuAction::None | TableMenuAction::Close) {
+                self.apply_table_menu_action(act);
+            }
+            return None;
+        }
+
+        if self.insert_table_modal.open {
+            if let InsertTableModalAction::Insert { rows, cols } =
+                self.insert_table_modal.handle_key(key)
+            {
+                self.apply_insert_table(rows, cols);
+            }
+            return None;
+        }
+
         if self.conflict_modal.open {
             match self.conflict_modal.handle_key(key) {
                 ConflictAction::ReloadRemote => {
@@ -1903,9 +2093,11 @@ impl App {
                         if let ActiveView::Doc(page) = &mut self.active_view {
                             let _ = self.cache.write_doc_json(&page.file.id, &raw_bytes);
                             page.doc = ParsedDocument::from_google_doc(&remote_doc);
-                            let tab = page.doc.tabs.get(page.active_tab).cloned();
-                            if let Some(ed) = &mut page.editor {
-                                ed.mark_saved(tab.as_ref());
+                            page.flush_state.discard_failed();
+                            if let Some(tab) = page.doc.tabs.get(page.active_tab).cloned() {
+                                if let Some(ed) = &mut page.editor {
+                                    ed.revert_to_tab(&tab);
+                                }
                             }
                             let mut dummy = HyperlinkRegistry::new();
                             page.re_render(page.last_render_width, me.as_ref(), &mut dummy);
@@ -1918,7 +2110,7 @@ impl App {
                         if let ActiveView::Doc(page) = &mut self.active_view {
                             page.doc.revision_id = remote_doc.revision_id;
                         }
-                        self.spawn_save_active_doc(true);
+                        self.retry_failed_doc_flush(true);
                     }
                 }
                 ConflictAction::Cancel | ConflictAction::None => {}
@@ -2140,6 +2332,34 @@ impl App {
     }
 
     fn execute_confirm_action(&mut self, action: PendingConfirmAction) {
+        match action {
+            PendingConfirmAction::DiscardEditSession => {
+                let me = self.current_user().cloned();
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.editor = None;
+                    let mut dummy = HyperlinkRegistry::new();
+                    doc.re_render(doc.last_render_width, me.as_ref(), &mut dummy);
+                }
+                self.toast_info("Discarded uncommitted edits — returned to Viewing");
+                return;
+            }
+            PendingConfirmAction::DiscardFailedBatch => {
+                let me = self.current_user().cloned();
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    doc.flush_state.discard_failed();
+                    if let Some(tab) = doc.doc.tabs.get(doc.active_tab).cloned() {
+                        if let Some(ed) = &mut doc.editor {
+                            ed.revert_to_tab(&tab);
+                        }
+                    }
+                    let mut dummy = HyperlinkRegistry::new();
+                    doc.re_render(doc.last_render_width, me.as_ref(), &mut dummy);
+                }
+                self.toast_warning("Discarded failed save batch");
+                return;
+            }
+            _ => {}
+        }
         if self.offline {
             self.toast_warning("Offline mode — cannot modify comments");
             return;
@@ -2149,6 +2369,8 @@ impl App {
         };
         let tx = self.bg_tx.clone();
         match action {
+            PendingConfirmAction::DiscardEditSession | PendingConfirmAction::DiscardFailedBatch => {
+            }
             PendingConfirmAction::ResolveToggle { file_id, comment } => {
                 self.toggle_resolve_selected_comment(file_id, comment);
             }
@@ -2240,6 +2462,25 @@ impl App {
     }
 
     fn handle_doc_key(&mut self, key: KeyEvent) {
+        // Sticky error banner shortcuts work in BOTH Edit & Viewing modes!
+        let has_failed_batch =
+            matches!(&self.active_view, ActiveView::Doc(d) if d.flush_state.has_failed());
+        if has_failed_batch && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.code == KeyCode::Char('s') {
+                self.retry_failed_doc_flush(false);
+                return;
+            }
+            if key.code == KeyCode::Char('x') {
+                self.confirm_modal.open_for(
+                    "Discard Failed Save Batch",
+                    "Discard the failed save batch and revert unsaved edits?",
+                    true,
+                    PendingConfirmAction::DiscardFailedBatch,
+                );
+                return;
+            }
+        }
+
         // Route keys directly to the In-TUI WYSIWYG Vim Editor when Edit Mode is active
         let editor_active = matches!(&self.active_view, ActiveView::Doc(d) if d.editor.is_some());
         if editor_active {
@@ -2254,29 +2495,167 @@ impl App {
             match action {
                 DocEditorAction::None => {}
                 DocEditorAction::Toast(msg) => self.toast_info(msg),
-                DocEditorAction::PromptLink => {
-                    self.text_prompt.open_for(
-                        "Attach Link URL",
-                        "https://...",
-                        "",
-                        PromptPurpose::DocLink,
+                DocEditorAction::OpenLinkModal {
+                    initial_text,
+                    initial_url,
+                    start_p,
+                    start_c,
+                    end_p,
+                    end_c,
+                } => {
+                    self.hyperlink_modal.open_for(
+                        &initial_text,
+                        &initial_url,
+                        start_p,
+                        start_c,
+                        end_p,
+                        end_c,
                     );
                 }
                 DocEditorAction::RequestSaveNow => {
-                    self.spawn_save_active_doc(false);
+                    if has_failed_batch {
+                        self.retry_failed_doc_flush(false);
+                    } else {
+                        self.enqueue_and_dispatch_doc_flush(false, false);
+                    }
                 }
-                DocEditorAction::ExitToReader => {
+                DocEditorAction::RequestDiscardFailed => {
+                    if has_failed_batch {
+                        self.confirm_modal.open_for(
+                            "Discard Failed Save Batch",
+                            "Discard the failed save batch and revert unsaved edits?",
+                            true,
+                            PendingConfirmAction::DiscardFailedBatch,
+                        );
+                    }
+                }
+                DocEditorAction::RequestDiscardAndExit => {
+                    let is_dirty = matches!(
+                        &self.active_view,
+                        ActiveView::Doc(d) if d.editor.as_ref().is_some_and(|e| e.dirty)
+                    );
+                    if is_dirty {
+                        self.confirm_modal.open_for(
+                            "Discard Uncommitted Edits",
+                            "Discard uncommitted edits in this editing session and return to Viewing?",
+                            true,
+                            PendingConfirmAction::DiscardEditSession,
+                        );
+                    } else {
+                        let me = self.current_user().cloned();
+                        if let ActiveView::Doc(doc) = &mut self.active_view {
+                            doc.editor = None;
+                            let mut dummy = HyperlinkRegistry::new();
+                            doc.re_render(doc.last_render_width, me.as_ref(), &mut dummy);
+                        }
+                        self.toast_info("Returned to Viewing mode");
+                    }
+                }
+                DocEditorAction::ToggleExitToViewing => {
                     let was_dirty = matches!(
                         &self.active_view,
                         ActiveView::Doc(d) if d.editor.as_ref().is_some_and(|e| e.dirty)
                     );
                     if was_dirty && !self.offline {
-                        self.spawn_save_active_doc(false);
+                        self.enqueue_and_dispatch_doc_flush(false, false);
                     }
+                    let me = self.current_user().cloned();
                     if let ActiveView::Doc(doc) = &mut self.active_view {
                         doc.editor = None;
+                        let mut dummy = HyperlinkRegistry::new();
+                        doc.re_render(doc.last_render_width, me.as_ref(), &mut dummy);
                     }
-                    self.toast_info("Returned to Read mode");
+                    self.toast_info(if was_dirty {
+                        "Flushing edits & returned to Viewing"
+                    } else {
+                        "Returned to Viewing mode"
+                    });
+                }
+                DocEditorAction::OpenTableMenu {
+                    table_block_idx,
+                    table_start_index,
+                    row,
+                    col,
+                } => {
+                    let (rspan, cspan) = match &self.active_view {
+                        ActiveView::Doc(doc) => doc
+                            .doc
+                            .tabs
+                            .get(doc.active_tab)
+                            .and_then(|t| t.blocks.get(table_block_idx))
+                            .and_then(|b| match b {
+                                DocBlock::Table { rows, .. } => rows
+                                    .get(row)
+                                    .and_then(|rw| rw.get(col))
+                                    .map(|c| (c.row_span, c.col_span)),
+                                _ => None,
+                            })
+                            .unwrap_or((1, 1)),
+                        _ => (1, 1),
+                    };
+                    self.table_menu_modal.open_for(
+                        table_block_idx,
+                        table_start_index,
+                        row,
+                        col,
+                        rspan,
+                        cspan,
+                    );
+                }
+                DocEditorAction::MergeVisualTableCells {
+                    table_block_idx,
+                    table_start_index,
+                    row,
+                    col,
+                    row_span,
+                    col_span,
+                } => {
+                    if let ActiveView::Doc(doc) = &mut self.active_view {
+                        if let Some(ed) = &mut doc.editor {
+                            ed.apply_table_op(
+                                TableStructuralOp::MergeCells {
+                                    table_start_index,
+                                    row_index: row,
+                                    col_index: col,
+                                    row_span,
+                                    col_span,
+                                },
+                                Some(table_block_idx),
+                            );
+                        }
+                    }
+                    self.enqueue_and_dispatch_doc_flush(false, true);
+                    self.toast_info(format!("Merging {row_span}×{col_span} table cells..."));
+                }
+                DocEditorAction::OpenInsertTableModal => {
+                    self.insert_table_modal.open_default();
+                }
+                DocEditorAction::PassthroughSearch => {
+                    self.page_search_active = true;
+                    self.page_search_input.clear();
+                    self.page_search_input.set_mode(ViMode::Insert);
+                }
+                DocEditorAction::PassthroughSearchNext(fwd) => {
+                    if let ActiveView::Doc(doc) = &mut self.active_view {
+                        doc.next_search_match(fwd);
+                        doc.sync_editor_cursor_from_rendered();
+                    }
+                }
+                DocEditorAction::PassthroughWordSearch(fwd) => {
+                    if let ActiveView::Doc(doc) = &mut self.active_view {
+                        if let Some(word) = doc.word_under_cursor() {
+                            let count = doc.run_search(&word, fwd, true);
+                            doc.sync_editor_cursor_from_rendered();
+                            let sym = if fwd { "*" } else { "#" };
+                            self.toast_info(format!("{sym}{word}{sym} — {count} matches"));
+                        }
+                    }
+                }
+                DocEditorAction::PassthroughCommentStep(fwd) => {
+                    let me = self.current_user().cloned();
+                    if let ActiveView::Doc(doc) = &mut self.active_view {
+                        doc.step_comment_thread(fwd, me.as_ref());
+                    }
                 }
             }
             return;
@@ -2425,6 +2804,12 @@ impl App {
 
         match key.code {
             KeyCode::Esc => {
+                if has_failed_batch {
+                    self.toast_warning(
+                        "Save failed — press Ctrl+S to retry or Ctrl+X to discard before leaving",
+                    );
+                    return;
+                }
                 let mut should_back = false;
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if doc.visual != DocVisualMode::None {
@@ -3053,29 +3438,39 @@ impl App {
                 self.trigger_edit_own_comment_or_reply();
             }
             KeyCode::Char('M') | KeyCode::Char('i') if !in_comments => {
-                if self.offline {
-                    self.toast_warning("Offline mode — editing disabled");
-                } else if let ActiveView::Doc(doc) = &mut self.active_view {
-                    if let Some(tab) = doc.doc.tabs.get(doc.active_tab) {
-                        let start_insert = key.code == KeyCode::Char('i');
-                        let para_idx = doc
-                            .rendered
-                            .lines
-                            .get(doc.cursor_line)
-                            .map(|l| l.block_idx)
-                            .unwrap_or(0);
-                        doc.editor = Some(DocEditorState::from_tab(tab, para_idx, start_insert));
-                        self.toast_info(if start_insert {
-                            "Edit Mode (INSERT) · Ctrl+S save · M/Esc exit"
-                        } else {
-                            "Edit Mode (NORMAL) · i insert · Ctrl+S save · M/Esc exit"
-                        });
-                    }
+                if let ActiveView::Doc(doc) = &mut self.active_view {
+                    let start_insert = key.code == KeyCode::Char('i');
+                    let had_visual = doc.visual != DocVisualMode::None;
+                    doc.enter_edit_mode(start_insert);
+                    self.toast_info(if self.offline {
+                        "Edit Mode (offline preview — changes stay local)"
+                    } else if had_visual {
+                        "Edit Mode (VISUAL) · Ctrl+B/I/`/K format · M viewing"
+                    } else if start_insert {
+                        "Edit Mode (INSERT) · Ctrl+S save · M viewing · Ctrl+Q discard"
+                    } else {
+                        "Edit Mode (NORMAL) · i insert · t table · Ctrl+S save · M viewing"
+                    });
                 }
             }
             KeyCode::Char('I') => {
-                // TODO: External $EDITOR Markdown round-trip deferred by design.
-                self.toast_info("External $EDITOR mode is not enabled yet (TODO)");
+                if self.offline {
+                    self.toast_warning("Offline mode — external $EDITOR sync disabled");
+                } else if has_failed_batch {
+                    self.toast_warning("Resolve failed save batch (Ctrl+S / Ctrl+X) first");
+                } else if let ActiveView::Doc(doc) = &self.active_view {
+                    let cursor_block_idx = doc
+                        .rendered
+                        .lines
+                        .get(doc.cursor_line)
+                        .map(|l| l.block_idx)
+                        .unwrap_or(0);
+                    self.pending_external_editor = Some(PendingExternalEditor {
+                        file_id: doc.file.id.clone(),
+                        active_tab: doc.active_tab,
+                        cursor_block_idx,
+                    });
+                }
             }
             _ => {}
         }
@@ -4030,6 +4425,18 @@ impl App {
                     self.open_file_in_new_tab(file);
                 }
             }
+            KeyCode::Char('I') => {
+                if self.offline {
+                    self.toast_warning("Offline mode — external $EDITOR sync disabled");
+                } else if let Some(file) = self.selected_file().cloned() {
+                    if file.kind == FileKind::Doc {
+                        self.pending_external_after_load = Some(file.id.clone());
+                        self.open_file(file, None);
+                    } else {
+                        self.toast_info("External Markdown $EDITOR is for Google Docs");
+                    }
+                }
+            }
             KeyCode::Char('B') => {
                 if let Some(file) = self.selected_file().cloned() {
                     self.open_in_browser(&file.web_url());
@@ -4494,21 +4901,20 @@ impl App {
                     }
                 }
                 ActiveView::Doc(doc) => {
-                    if let Some(ed) = &mut doc.editor {
-                        desired_cursor = ed.render(layout[0], buf, &doc.file.name);
-                    } else {
-                        visible_doc_images = render_doc_page(
-                            layout[0],
-                            buf,
-                            doc,
-                            me.as_ref(),
-                            &self.loaded_images,
-                            cell_px,
-                            blink_on,
-                            now,
-                            &mut self.hyperlinks,
-                        );
-                    }
+                    let (imgs, ed_cur) = render_doc_page(
+                        layout[0],
+                        buf,
+                        doc,
+                        me.as_ref(),
+                        &self.loaded_images,
+                        cell_px,
+                        blink_on,
+                        spinner_tick,
+                        now,
+                        &mut self.hyperlinks,
+                    );
+                    visible_doc_images = imgs;
+                    desired_cursor = ed_cur;
                 }
                 ActiveView::Sheet(sheet) => {
                     render_sheet_page(layout[0], buf, sheet, now);
@@ -4557,6 +4963,15 @@ impl App {
             if self.text_prompt.open {
                 desired_cursor = self.text_prompt.render(full, buf);
             }
+            if self.hyperlink_modal.open {
+                desired_cursor = self.hyperlink_modal.render(full, buf);
+            }
+            if self.table_menu_modal.open {
+                self.table_menu_modal.render(full, buf);
+            }
+            if self.insert_table_modal.open {
+                self.insert_table_modal.render(full, buf);
+            }
             if self.conflict_modal.open {
                 self.conflict_modal.render(full, buf);
             }
@@ -4596,28 +5011,36 @@ impl App {
         })?;
 
         let mut stdout = io::stdout();
-        let wants_insert_cursor = desired_cursor.is_some()
+        let modal_insert = desired_cursor.is_some()
             && (matches!(
-                &self.active_view,
-                ActiveView::Doc(d) if d.editor.as_ref().is_some_and(|e| e.is_insert_mode())
-            ) || matches!(
                 &self.active_view,
                 ActiveView::Sheet(s) if s.cell_editor.open
             ) || self.comment_modal.open
                 || self.text_prompt.open
+                || self.hyperlink_modal.open
                 || self.create_modal.open
                 || self.search_active
                 || self.page_search_active);
-        if wants_insert_cursor != self.last_cursor_insert {
-            self.last_cursor_insert = wants_insert_cursor;
-            let _ = emit_cursor_shape(
-                &mut stdout,
-                if wants_insert_cursor {
-                    ViMode::Insert
-                } else {
-                    ViMode::Normal
-                },
-            );
+        let appearance = if modal_insert {
+            CursorAppearance::ModalInsertBar
+        } else if let ActiveView::Doc(d) = &self.active_view {
+            if let Some(ed) = &d.editor {
+                match ed.mode {
+                    DocEditorMode::Insert => CursorAppearance::EditInsertGreen,
+                    DocEditorMode::Normal => CursorAppearance::EditNormalPeach,
+                    DocEditorMode::VisualChar { .. } | DocEditorMode::VisualLine { .. } => {
+                        CursorAppearance::EditVisualBlue
+                    }
+                }
+            } else {
+                CursorAppearance::Default
+            }
+        } else {
+            CursorAppearance::Default
+        };
+        if appearance != self.last_cursor_appearance {
+            self.last_cursor_appearance = appearance;
+            emit_cursor_appearance(&mut stdout, appearance);
         }
         let _ = emit_osc8_overlay_with_cursor(
             &mut stdout,
@@ -4725,20 +5148,50 @@ impl App {
             }
             ActiveView::Doc(doc) => {
                 if let Some(ed) = &doc.editor {
+                    let unsaved = doc.flush_state.unsaved_op_count(ed.dirty_op_count);
+                    let status = if doc.flush_state.has_failed() {
+                        " · Save failed"
+                    } else if doc.flush_state.is_saving() {
+                        " · Saving..."
+                    } else if unsaved > 0 {
+                        " · Unsaved"
+                    } else {
+                        " · Saved"
+                    };
                     self.footer.summary = format!(
-                        "Doc · {} · {} · ¶ {}/{}",
+                        "Doc · {} · {} · ¶ {}/{}{status}",
                         doc.file.name,
-                        ed.mode_label(),
+                        ed.mode_badge(),
                         ed.cursor_p + 1,
                         ed.paragraphs.len().max(1)
                     );
-                    self.footer.hints = vec![
-                        KeyHint::enabled("Ctrl+S", "Save"),
-                        KeyHint::enabled("Ctrl+B/I/`/K", "Format"),
-                        KeyHint::enabled("u/Ctrl+R", "Undo/Redo"),
-                        KeyHint::enabled("Alt+r/c/m", "Table"),
-                        KeyHint::enabled("M/Esc", "Read Mode"),
-                    ];
+                    self.footer.hints = if ed.is_insert_mode() {
+                        vec![
+                            KeyHint::enabled("Ctrl+B/I/`/K", "Format/Link"),
+                            KeyHint::enabled("Ctrl+S", "Save"),
+                            KeyHint::enabled("Tab/S-Tab", "Indent/Cell"),
+                            KeyHint::enabled("Esc", "Normal"),
+                            KeyHint::enabled("Ctrl+Q", "Discard"),
+                        ]
+                    } else if ed.is_visual_mode() {
+                        vec![
+                            KeyHint::enabled("Ctrl+B/I/`/K", "Format/Link"),
+                            KeyHint::enabled("d/c/y/p", "Edit"),
+                            KeyHint::enabled("t", "Merge Cells"),
+                            KeyHint::enabled("u/U/~", "Case"),
+                            KeyHint::enabled("Esc", "Normal"),
+                        ]
+                    } else {
+                        vec![
+                            KeyHint::enabled("i/a/o", "Insert"),
+                            KeyHint::enabled("v/V", "Visual"),
+                            KeyHint::enabled("t", "Table"),
+                            KeyHint::enabled("u/Ctrl+R", "Undo/Redo"),
+                            KeyHint::enabled("Ctrl+S", "Save"),
+                            KeyHint::enabled("M", "Viewing"),
+                            KeyHint::enabled("Ctrl+Q", "Discard"),
+                        ]
+                    };
                 } else {
                     let pane_lbl = match doc.pane_mode {
                         DocPaneMode::DocSplit => "Doc (split)",
@@ -4822,7 +5275,9 @@ impl App {
             PromptPurpose::DocLink => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if let Some(ed) = &mut doc.editor {
-                        ed.apply_link_to_selection(&value);
+                        let p = ed.cursor_p;
+                        let c = ed.cursor_c;
+                        ed.apply_hyperlink_result(p, c, p, c, &value, &value);
                         self.toast_success("Attached link formatting");
                     }
                 }
@@ -4867,39 +5322,203 @@ impl App {
         }
     }
 
-    fn spawn_save_active_doc(&mut self, force_without_revision_check: bool) {
+    fn apply_table_menu_action(&mut self, action: TableMenuAction) {
+        let tb = self.table_menu_modal.table_block_idx;
+        let ts = self.table_menu_modal.table_start_index;
+        let row = self.table_menu_modal.row;
+        let col = self.table_menu_modal.col;
+        let rspan = self.table_menu_modal.row_span;
+        let cspan = self.table_menu_modal.col_span;
+
+        let (op, quiet_sync, label) = match action {
+            TableMenuAction::InsertRowBelow => (
+                TableStructuralOp::InsertRowBelow {
+                    table_start_index: ts,
+                    row_index: row,
+                    col_index: col,
+                },
+                false,
+                "Inserted table row below",
+            ),
+            TableMenuAction::InsertRowAbove => (
+                TableStructuralOp::InsertRowAbove {
+                    table_start_index: ts,
+                    row_index: row,
+                    col_index: col,
+                },
+                false,
+                "Inserted table row above",
+            ),
+            TableMenuAction::DeleteRow => (
+                TableStructuralOp::DeleteRow {
+                    table_start_index: ts,
+                    row_index: row,
+                    col_index: col,
+                },
+                false,
+                "Deleted table row",
+            ),
+            TableMenuAction::InsertColRight => (
+                TableStructuralOp::InsertColRight {
+                    table_start_index: ts,
+                    row_index: row,
+                    col_index: col,
+                },
+                false,
+                "Inserted table column right",
+            ),
+            TableMenuAction::InsertColLeft => (
+                TableStructuralOp::InsertColLeft {
+                    table_start_index: ts,
+                    row_index: row,
+                    col_index: col,
+                },
+                false,
+                "Inserted table column left",
+            ),
+            TableMenuAction::DeleteCol => (
+                TableStructuralOp::DeleteCol {
+                    table_start_index: ts,
+                    row_index: row,
+                    col_index: col,
+                },
+                false,
+                "Deleted table column",
+            ),
+            TableMenuAction::MergeRight => (
+                TableStructuralOp::MergeCells {
+                    table_start_index: ts,
+                    row_index: row,
+                    col_index: col,
+                    row_span: rspan,
+                    col_span: cspan + 1,
+                },
+                true,
+                "Merging with right cell...",
+            ),
+            TableMenuAction::MergeDown => (
+                TableStructuralOp::MergeCells {
+                    table_start_index: ts,
+                    row_index: row,
+                    col_index: col,
+                    row_span: rspan + 1,
+                    col_span: cspan,
+                },
+                true,
+                "Merging with cell below...",
+            ),
+            TableMenuAction::Unmerge => (
+                TableStructuralOp::UnmergeCells {
+                    table_start_index: ts,
+                    row_index: row,
+                    col_index: col,
+                    row_span: rspan,
+                    col_span: cspan,
+                },
+                true,
+                "Unmerging table cell...",
+            ),
+            TableMenuAction::None | TableMenuAction::Close => return,
+        };
+
+        if let ActiveView::Doc(doc) = &mut self.active_view {
+            if let Some(ed) = &mut doc.editor {
+                ed.apply_table_op(op, Some(tb));
+            }
+        }
+        self.enqueue_and_dispatch_doc_flush(false, quiet_sync);
+        self.toast_info(label);
+    }
+
+    fn apply_insert_table(&mut self, rows: usize, cols: usize) {
+        let insert_idx = match &self.active_view {
+            ActiveView::Doc(doc) => doc
+                .editor
+                .as_ref()
+                .and_then(|ed| ed.paragraphs.get(ed.cursor_p))
+                .and_then(|p| p.orig_end_index)
+                .unwrap_or(1)
+                .max(1),
+            _ => return,
+        };
+        if let ActiveView::Doc(doc) = &mut self.active_view {
+            if let Some(ed) = &mut doc.editor {
+                ed.apply_table_op(
+                    TableStructuralOp::InsertTable {
+                        index: insert_idx,
+                        rows,
+                        cols,
+                    },
+                    None,
+                );
+            }
+        }
+        self.enqueue_and_dispatch_doc_flush(false, true);
+        self.toast_info(format!("Inserting {rows}×{cols} table..."));
+    }
+
+    /// Snapshot live edits into the serialized `DocFlushState` queue and dispatch if idle.
+    fn enqueue_and_dispatch_doc_flush(&mut self, force_no_rev: bool, needs_quiet_sync: bool) {
         if self.offline {
             self.toast_warning("Offline mode — cannot save to Google Docs");
             return;
         }
+        if self.clients.is_none() {
+            return;
+        }
+        let dispatch = {
+            let ActiveView::Doc(doc) = &mut self.active_view else {
+                return;
+            };
+            if let Some(ed) = &mut doc.editor {
+                let id = doc.flush_state.alloc_id();
+                if let Some(batch) = ed.take_flush_batch(id, force_no_rev, needs_quiet_sync) {
+                    doc.flush_state.enqueue(batch);
+                }
+            }
+            doc.flush_state
+                .take_next_dispatch()
+                .map(|b| (doc.file.id.clone(), doc.doc.revision_id.clone(), b))
+        };
+        if let Some((file_id, rev, batch)) = dispatch {
+            self.dispatch_doc_flush_batch(file_id, rev, batch);
+        }
+    }
+
+    fn retry_failed_doc_flush(&mut self, force_no_rev: bool) {
+        if self.offline || self.clients.is_none() {
+            return;
+        }
+        let dispatch = {
+            let ActiveView::Doc(doc) = &mut self.active_view else {
+                return;
+            };
+            doc.flush_state
+                .retry_failed(force_no_rev)
+                .map(|b| (doc.file.id.clone(), doc.doc.revision_id.clone(), b))
+        };
+        if let Some((file_id, rev, batch)) = dispatch {
+            self.toast_info("Retrying failed save batch...");
+            self.dispatch_doc_flush_batch(file_id, rev, batch);
+        }
+    }
+
+    fn dispatch_doc_flush_batch(
+        &mut self,
+        file_id: String,
+        doc_rev: Option<String>,
+        batch: DocFlushBatch,
+    ) {
         let Some(clients) = self.clients.clone() else {
             return;
         };
-        let ActiveView::Doc(doc) = &mut self.active_view else {
-            return;
-        };
-        let Some(ed) = &mut doc.editor else {
-            return;
-        };
-        if ed.saving {
-            return;
-        }
-        let requests = ed.build_batch_requests();
-        if requests.is_empty() {
-            ed.dirty = false;
-            return;
-        }
-        ed.saving = true;
-        let file_id = doc.file.id.clone();
-        let target_rev = if force_without_revision_check {
-            None
-        } else {
-            doc.doc.revision_id.clone()
-        };
-        let base_paragraphs = ed.base_paragraphs.clone();
-        let local_paragraphs = ed.paragraphs.clone();
-        let table_ops = ed.queued_table_ops.clone();
-        let active_tab = doc.active_tab;
+        let target_rev = if batch.force_no_rev { None } else { doc_rev };
+        let batch_id = batch.id;
+        let active_tab = batch.tab_idx;
+        let base_paragraphs = batch.base_paragraphs;
+        let local_paragraphs = batch.target_paragraphs;
+        let table_ops = batch.table_ops;
+        let requests = batch.requests;
 
         let tx = self.bg_tx.clone();
         self.in_flight += 1;
@@ -4913,17 +5532,21 @@ impl App {
                     Ok((fresh, raw_bytes)) => {
                         let _ = tx.send(BgEvent::DocSaved {
                             file_id,
+                            batch_id,
                             doc: Box::new(fresh),
                             raw_bytes,
                             rebased: false,
                         });
                     }
                     Err(err) => {
-                        let _ = tx.send(BgEvent::ApiError(format!("Post-save fetch: {err:#}")));
+                        let _ = tx.send(BgEvent::DocBatchFailed {
+                            file_id,
+                            batch_id,
+                            error: format!("Post-save fetch: {err:#}"),
+                        });
                     }
                 },
                 Err(DocsWriteError::RevisionConflict(_)) => {
-                    // Fetch latest remote doc and attempt automatic non-overlapping rebase!
                     match clients.docs.get_document(&file_id).await {
                         Ok((remote_raw, raw_bytes)) => {
                             let remote_parsed = ParsedDocument::from_google_doc(&remote_raw);
@@ -4951,21 +5574,26 @@ impl App {
                                             Ok((fresh, fresh_bytes)) => {
                                                 let _ = tx.send(BgEvent::DocSaved {
                                                     file_id,
+                                                    batch_id,
                                                     doc: Box::new(fresh),
                                                     raw_bytes: fresh_bytes,
                                                     rebased: true,
                                                 });
                                             }
                                             Err(err) => {
-                                                let _ = tx.send(BgEvent::ApiError(format!(
-                                                    "Rebased fetch failed: {err:#}"
-                                                )));
+                                                let _ = tx.send(BgEvent::DocBatchFailed {
+                                                    file_id,
+                                                    batch_id,
+                                                    error: format!("Rebased fetch failed: {err:#}"),
+                                                });
                                             }
                                         },
                                         Err(err) => {
-                                            let _ = tx.send(BgEvent::ApiError(format!(
-                                                "Rebased save failed: {err}"
-                                            )));
+                                            let _ = tx.send(BgEvent::DocBatchFailed {
+                                                file_id,
+                                                batch_id,
+                                                error: format!("Rebased save failed: {err}"),
+                                            });
                                         }
                                     }
                                 }
@@ -4974,6 +5602,8 @@ impl App {
                                     ..
                                 } => {
                                     let _ = tx.send(BgEvent::DocConflict {
+                                        file_id,
+                                        batch_id,
                                         snippets: conflicting_snippets,
                                         remote_doc: Box::new(remote_raw),
                                         raw_bytes,
@@ -4982,14 +5612,279 @@ impl App {
                             }
                         }
                         Err(err) => {
+                            let _ = tx.send(BgEvent::DocBatchFailed {
+                                file_id,
+                                batch_id,
+                                error: format!("Conflict reload failed: {err:#}"),
+                            });
+                        }
+                    }
+                }
+                Err(DocsWriteError::Other(err)) => {
+                    let _ = tx.send(BgEvent::DocBatchFailed {
+                        file_id,
+                        batch_id,
+                        error: format!("{err:#}"),
+                    });
+                }
+            }
+        });
+    }
+
+    /// External `$EDITOR` / Neovim multi-tab Markdown round-trip (`I`).
+    /// Cleanly suspends TUI (resets cursor shape/OSC 12, disables mouse/raw/Kitty kbd, leaves
+    /// alternate screen), launches `$VISUAL` / `$EDITOR` / `nvim` with `-p +tabnext +line`,
+    /// restores TUI & Kitty image cache on return, and syncs modified tabs via minimal Myers-diff
+    /// `docs.batchUpdate` with `writeControl.targetRevisionId` conflict retry!
+    async fn run_external_editor_roundtrip(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        req: PendingExternalEditor,
+    ) {
+        let Some(clients) = self.clients.clone() else {
+            self.toast_warning("Not authenticated — cannot sync external edits");
+            return;
+        };
+        let (doc_snapshot, file_id) = match &self.active_view {
+            ActiveView::Doc(d) if d.file.id == req.file_id => (d.doc.clone(), d.file.id.clone()),
+            _ => return,
+        };
+        if doc_snapshot.tabs.is_empty() {
+            return;
+        }
+
+        // 1. Export all tabs to sanitized `<TabTitle>.md` files in a private temp dir
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "gdocs-dash-edit-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_millis()
+        ));
+        if let Err(err) = std::fs::create_dir_all(&tmp_dir) {
+            self.toast_error(format!("Failed to create temp edit dir: {err}"));
+            return;
+        }
+        let mut used_names = HashSet::new();
+        let mut exports: Vec<ExportedTabMarkdown> = Vec::with_capacity(doc_snapshot.tabs.len());
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(doc_snapshot.tabs.len());
+
+        for (ti, tab) in doc_snapshot.tabs.iter().enumerate() {
+            let fname = sanitize_tab_filename(&tab.title, ti, &mut used_names);
+            let exp = export_tab_to_markdown(ti, tab, fname.clone());
+            let fpath = tmp_dir.join(&fname);
+            if let Err(err) = std::fs::write(&fpath, &exp.markdown) {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                self.toast_error(format!("Failed to write temp markdown: {err}"));
+                return;
+            }
+            paths.push(fpath);
+            exports.push(exp);
+        }
+
+        let active_tab_idx = req.active_tab.min(exports.len().saturating_sub(1));
+        let cursor_md_line = exports[active_tab_idx]
+            .block_line_starts
+            .get(&req.cursor_block_idx)
+            .copied()
+            .unwrap_or(1);
+
+        // 2. Suspend TUI cleanly (reset cursor/OSC 12, pop Kitty kbd, disable mouse/raw, leave alt screen)
+        let kitty_kbd = is_kitty();
+        {
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(b"\x1b[0 q\x1b]112\x07");
+            let _ = delete_kitty_images(&mut stdout);
+            if kitty_kbd {
+                let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
+            }
+            let _ = crossterm::execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
+            let _ = disable_raw_mode();
+            let _ = stdout.flush();
+        }
+        self.last_cursor_appearance = CursorAppearance::Default;
+
+        // 3. Launch external `$VISUAL` -> `$EDITOR` -> `nvim` with inherited stdio
+        let (bin, extra_args) = resolve_external_editor();
+        let bin_lower = std::path::Path::new(&bin)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&bin)
+            .to_ascii_lowercase();
+        let is_vim_like = matches!(bin_lower.as_str(), "nvim" | "vim" | "vi" | "view");
+
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.args(&extra_args);
+        if is_vim_like {
+            if paths.len() > 1 {
+                cmd.arg("-p");
+            }
+            if active_tab_idx > 0 {
+                cmd.arg(format!("+tabnext {}", active_tab_idx + 1));
+            }
+            cmd.arg(format!("+{cursor_md_line}"));
+            for p in &paths {
+                cmd.arg(p);
+            }
+        } else {
+            cmd.arg(format!("+{cursor_md_line}"));
+            if let Some(p) = paths.get(active_tab_idx) {
+                cmd.arg(p);
+            }
+        }
+
+        let status_res = cmd
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status();
+
+        // 4. Restore TUI cleanly + invalidate Kitty image transmission state
+        {
+            let mut stdout = io::stdout();
+            let _ = enable_raw_mode();
+            let _ = crossterm::execute!(stdout, EnterAlternateScreen, EnableMouseCapture);
+            if kitty_kbd {
+                let _ = crossterm::execute!(
+                    stdout,
+                    PushKeyboardEnhancementFlags(
+                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    )
+                );
+            }
+            let _ = stdout.flush();
+        }
+        for img in self.loaded_images.values_mut() {
+            img.transmitted = false;
+            img.virtual_placement = None;
+        }
+        self.last_zoom_payload = None;
+        let _ = terminal.clear();
+
+        let status = match status_res {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                self.toast_error(format!("Failed to launch {bin}: {err}"));
+                return;
+            }
+        };
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            self.toast_warning(format!("{bin} exited with {status} — edits not synced"));
+            return;
+        }
+
+        // 5. Read modified `.md` files and sync each changed tab via Myers-diff `docs.batchUpdate`
+        let mut modified_tabs: Vec<(usize, String, Vec<crate::docs::diff_ot::AtomicInlineKind>)> =
+            Vec::new();
+        for (exp, fpath) in exports.into_iter().zip(paths.iter()) {
+            if let Ok(edited_md) = std::fs::read_to_string(fpath) {
+                if edited_md != exp.markdown {
+                    modified_tabs.push((exp.tab_idx, edited_md, exp.atomic_registry));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        if modified_tabs.is_empty() {
+            self.toast_info("No changes made in external editor");
+            return;
+        }
+
+        let mut all_requests = Vec::new();
+        for (ti, edited_md, registry) in &modified_tabs {
+            if let Some(orig_tab) = doc_snapshot.tabs.get(*ti) {
+                let tab_reqs = diff_markdown_to_batch_requests(orig_tab, edited_md, registry);
+                all_requests.extend(tab_reqs);
+            }
+        }
+        if all_requests.is_empty() {
+            self.toast_info("No document changes detected");
+            return;
+        }
+
+        let target_rev = doc_snapshot.revision_id.clone();
+        let tx = self.bg_tx.clone();
+        self.in_flight += 1;
+        self.toast_info(format!(
+            "Syncing {} external editor change(s)...",
+            all_requests.len()
+        ));
+        tokio::spawn(async move {
+            match clients
+                .docs
+                .batch_update(&file_id, target_rev.as_deref(), all_requests)
+                .await
+            {
+                Ok(_) => match clients.docs.get_document(&file_id).await {
+                    Ok((fresh, raw_bytes)) => {
+                        let _ = tx.send(BgEvent::DocSaved {
+                            file_id,
+                            batch_id: 0,
+                            doc: Box::new(fresh),
+                            raw_bytes,
+                            rebased: false,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(BgEvent::ApiError(format!(
+                            "Post-$EDITOR fetch failed: {err:#}"
+                        )));
+                    }
+                },
+                Err(DocsWriteError::RevisionConflict(_)) => {
+                    // Retry once by re-diffing against the latest remote document!
+                    match clients.docs.get_document(&file_id).await {
+                        Ok((remote_raw, _)) => {
+                            let remote_parsed = ParsedDocument::from_google_doc(&remote_raw);
+                            let mut retry_reqs = Vec::new();
+                            for (ti, edited_md, registry) in &modified_tabs {
+                                if let Some(rtab) = remote_parsed.tabs.get(*ti) {
+                                    retry_reqs.extend(diff_markdown_to_batch_requests(
+                                        rtab, edited_md, registry,
+                                    ));
+                                }
+                            }
+                            match clients
+                                .docs
+                                .batch_update(
+                                    &file_id,
+                                    remote_parsed.revision_id.as_deref(),
+                                    retry_reqs,
+                                )
+                                .await
+                            {
+                                Ok(_) => match clients.docs.get_document(&file_id).await {
+                                    Ok((fresh, fresh_bytes)) => {
+                                        let _ = tx.send(BgEvent::DocSaved {
+                                            file_id,
+                                            batch_id: 0,
+                                            doc: Box::new(fresh),
+                                            raw_bytes: fresh_bytes,
+                                            rebased: true,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(BgEvent::ApiError(format!(
+                                            "Post-$EDITOR fetch failed: {err:#}"
+                                        )));
+                                    }
+                                },
+                                Err(err) => {
+                                    let _ = tx.send(BgEvent::ApiError(format!(
+                                        "$EDITOR rebased save failed: {err}"
+                                    )));
+                                }
+                            }
+                        }
+                        Err(err) => {
                             let _ = tx.send(BgEvent::ApiError(format!(
-                                "Conflict reload failed: {err:#}"
+                                "$EDITOR conflict reload failed: {err:#}"
                             )));
                         }
                     }
                 }
                 Err(DocsWriteError::Other(err)) => {
-                    let _ = tx.send(BgEvent::ApiError(format!("Save failed: {err:#}")));
+                    let _ = tx.send(BgEvent::ApiError(format!("$EDITOR save failed: {err:#}")));
                 }
             }
         });
@@ -5511,29 +6406,35 @@ fn doc_help_sections() -> Vec<HelpSection> {
             ],
         ),
         HelpSection::new(
-            "In-TUI WYSIWYG Vim Editor",
+            "In-TUI WYSIWYG Vim Editor & $EDITOR",
             vec![
-                HelpEntry::new("M / i (in Doc)", "Enter Edit Mode (Normal / Insert)"),
                 HelpEntry::new(
-                    "d/c/y + motion/obj",
-                    "Operators with w/b/e/$/0 and iw/aw/i\"/i)/ip",
+                    "M / i / I",
+                    "Edit Normal / Insert (carries Visual) / External $EDITOR",
                 ),
                 HelpEntry::new(
-                    "Ctrl+B / Ctrl+I / Ctrl+`",
-                    "Toggle Bold / Italic / Inline Code",
-                ),
-                HelpEntry::new("Ctrl+K", "Attach hyperlink to selection/word"),
-                HelpEntry::new(
-                    "# / - / 1. / > / ```",
-                    "Markdown block auto-triggers in Insert",
+                    "Esc / Ctrl+Q",
+                    "Stay in Edit-Normal / Discard session & return to Viewing",
                 ),
                 HelpEntry::new(
-                    "Alt+r/R / Alt+c/C / Alt+m/u",
-                    "Table row/col insert/delete & merge/unmerge",
+                    "d/c/y/>/< + count/obj",
+                    "Composable operators with 1..9999 counts & iw/iW/ip/i\"/i(",
                 ),
                 HelpEntry::new(
-                    "u / Ctrl+R / Ctrl+S",
-                    "Undo / Redo / Save now (idle auto-save on)",
+                    "Ctrl+B / Ctrl+I / Ctrl+` / Ctrl+K",
+                    "Toggle Bold / Italic / Code / 2-field Link (Insert & Visual)",
+                ),
+                HelpEntry::new(
+                    "**b** *i* `c` ~~s~~ [l](u)",
+                    "Inline & block Markdown auto-triggers (1 u reverts literal)",
+                ),
+                HelpEntry::new(
+                    "t (in/out table or Visual)",
+                    "1-key Table Menu / Insert Table / Merge Visual cell range",
+                ),
+                HelpEntry::new(
+                    "u / Ctrl+R / Ctrl+S / Ctrl+X",
+                    "Burst Undo / Redo / Save or Retry / Discard failed batch",
                 ),
             ],
         ),

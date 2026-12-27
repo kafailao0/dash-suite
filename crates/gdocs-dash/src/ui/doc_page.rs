@@ -18,10 +18,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::docs::ast::{DocBlock, OutlineEntry, ParsedDocument};
-use crate::docs::editor::DocEditorState;
+use crate::docs::editor::{DocEditorMode, DocEditorState, DocFlushState};
 use crate::docs::render::{
-    anchor_comments_to_lines, render_doc_tab_with_options, RenderDocOptions, RenderedDoc,
-    RenderedLine, READABLE_BODY_WIDTH,
+    anchor_comments_to_lines, locate_editor_cursor, render_doc_tab_with_options, RenderDocOptions,
+    RenderedDoc, RenderedLine, READABLE_BODY_WIDTH,
 };
 use crate::model::{
     CommentBaseFilter, CommentFilterConfig, CommentSort, DriveComment, DriveFile, DriveUser,
@@ -604,6 +604,9 @@ pub struct DocPageState {
     pub outline_modal: OutlineModal,
     /// Active in-TUI WYSIWYG Vim Editor (`Some` when Edit Mode is toggled on via `M` or `i`).
     pub editor: Option<DocEditorState>,
+    /// Per-document serialized flush queue (persists across Viewing <-> Editing toggles so
+    /// sticky error banners and queued batches stay intact!).
+    pub flush_state: DocFlushState,
 }
 
 impl DocPageState {
@@ -640,6 +643,7 @@ impl DocPageState {
                 lines: Vec::new(),
                 block_to_line: HashMap::new(),
                 image_slots: HashMap::new(),
+                computed_table_col_widths: HashMap::new(),
             }
         };
         let clamped_line = initial_line.min(rendered.lines.len().saturating_sub(1));
@@ -680,6 +684,7 @@ impl DocPageState {
             rendered,
             outline_modal: OutlineModal::default(),
             editor: None,
+            flush_state: DocFlushState::default(),
         };
         st.clamp_cursor_to_selectable();
         st.recompute_all_tab_anchors();
@@ -846,6 +851,112 @@ impl DocPageState {
         self.re_render_with_images(width, me, &HashMap::new(), (8, 16), hyperlinks);
     }
 
+    /// Enter In-Place WYSIWYG Edit Mode (`M` -> Normal, `i` -> Insert, or carrying Viewing Visual
+    /// selection straight into `EDIT · VISUAL`!), capturing locked table column widths.
+    pub fn enter_edit_mode(&mut self, start_insert: bool) {
+        let Some(tab) = self.doc.tabs.get(self.active_tab) else {
+            return;
+        };
+        let locked_widths = self.rendered.computed_table_col_widths.clone();
+
+        // Map Viewing cursor block_idx to nearest editable paragraph index
+        let block_to_para = |block_idx: usize| -> usize {
+            let mut count = 0usize;
+            for (bi, b) in tab.blocks.iter().enumerate() {
+                if bi == block_idx {
+                    return count;
+                }
+                match b {
+                    DocBlock::Paragraph(_) => count += 1,
+                    DocBlock::Table { rows, .. } => {
+                        for row in rows {
+                            for cell in row {
+                                count += cell.paragraphs.len();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            count.saturating_sub(1)
+        };
+
+        let cur_block = self
+            .rendered
+            .lines
+            .get(self.cursor_line)
+            .map(|l| l.block_idx)
+            .unwrap_or(0);
+        let cur_para_idx = block_to_para(cur_block);
+        let cur_char_col = self
+            .rendered
+            .lines
+            .get(self.cursor_line)
+            .map(|rl| {
+                let first_sel = rl.first_selectable_col().unwrap_or(0);
+                self.cursor_col.saturating_sub(first_sel)
+            })
+            .unwrap_or(0);
+
+        let initial_mode = match self.visual {
+            DocVisualMode::Char {
+                anchor_line,
+                anchor_col,
+            } => {
+                let a_block = self
+                    .rendered
+                    .lines
+                    .get(anchor_line)
+                    .map(|l| l.block_idx)
+                    .unwrap_or(cur_block);
+                let a_para = block_to_para(a_block);
+                let a_char = self
+                    .rendered
+                    .lines
+                    .get(anchor_line)
+                    .map(|rl| {
+                        let first_sel = rl.first_selectable_col().unwrap_or(0);
+                        anchor_col.saturating_sub(first_sel)
+                    })
+                    .unwrap_or(0);
+                DocEditorMode::VisualChar {
+                    anchor_p: a_para,
+                    anchor_c: a_char,
+                }
+            }
+            DocVisualMode::Line { anchor_line } => {
+                let a_block = self
+                    .rendered
+                    .lines
+                    .get(anchor_line)
+                    .map(|l| l.block_idx)
+                    .unwrap_or(cur_block);
+                DocEditorMode::VisualLine {
+                    anchor_p: block_to_para(a_block),
+                }
+            }
+            DocVisualMode::None => {
+                if start_insert {
+                    DocEditorMode::Insert
+                } else {
+                    DocEditorMode::Normal
+                }
+            }
+        };
+
+        self.visual = DocVisualMode::None;
+        let mut ed = DocEditorState::from_tab(
+            self.active_tab,
+            tab,
+            cur_para_idx,
+            cur_char_col,
+            initial_mode,
+            locked_widths,
+        );
+        ed.view_height = self.view_height.max(8);
+        self.editor = Some(ed);
+    }
+
     pub fn re_render_with_images(
         &mut self,
         width: usize,
@@ -866,6 +977,75 @@ impl DocPageState {
             .iter()
             .map(|(k, v)| (k.clone(), (v.width_px, v.height_px)))
             .collect();
+
+        // In-Place WYSIWYG Editing render path: materialize live edits into tab AST!
+        if self.editor.is_some() {
+            if let Some(orig_tab) = self.doc.tabs.get(self.active_tab).cloned() {
+                let (live_tab, para_map, locked_widths, ed_cursor) = {
+                    let ed = self.editor.as_ref().unwrap();
+                    let (lt, pm) = ed.materialize_live_tab(&orig_tab);
+                    (
+                        lt,
+                        pm,
+                        ed.locked_table_col_widths.clone(),
+                        (ed.cursor_p, ed.cursor_c),
+                    )
+                };
+                let folded_hidden = self.compute_folded_hidden_comments(&live_tab);
+                let final_opts = RenderDocOptions {
+                    kitty_images_enabled: kitty_images_enabled(),
+                    cell_px,
+                    block_comment_badges: HashMap::new(),
+                    folded_hidden_comments: folded_hidden,
+                    loaded_image_dims: dims,
+                    locked_table_col_widths: locked_widths,
+                    editor_para_map: para_map,
+                };
+                self.rendered = render_doc_tab_with_options(
+                    &live_tab,
+                    width,
+                    &HashSet::new(), // unfold headings while editing so cursor is always visible
+                    false,
+                    &final_opts,
+                    hyperlinks,
+                );
+                // Populate wrapped_line_map for exact `gj`/`gk` display-line motion!
+                let mut wmap: Vec<(usize, usize, usize)> = Vec::new();
+                for rl in &self.rendered.lines {
+                    let mut p_opt: Option<(usize, usize, usize)> = None;
+                    for slot in &rl.editor_pos_map {
+                        if let Some((ep, ec)) = *slot {
+                            p_opt = match p_opt {
+                                None => Some((ep, ec, ec + 1)),
+                                Some((p0, lo, hi)) if p0 == ep => {
+                                    Some((p0, lo.min(ec), hi.max(ec + 1)))
+                                }
+                                Some(other) => Some(other),
+                            };
+                        }
+                    }
+                    if let Some(triple) = p_opt {
+                        wmap.push(triple);
+                    } else if let Some(&(_, ep)) = rl.empty_editor_slots.first() {
+                        wmap.push((ep, 0, 0));
+                    }
+                }
+                if let Some(ed) = &mut self.editor {
+                    ed.wrapped_line_map = wmap;
+                }
+
+                if let Some((li, sc)) =
+                    locate_editor_cursor(&self.rendered, ed_cursor.0, ed_cursor.1)
+                {
+                    self.cursor_line = li;
+                    self.cursor_col = sc;
+                }
+            }
+            if let Some(q) = self.search_query.clone() {
+                self.recompute_search_spans(&q);
+            }
+            return;
+        }
 
         // Pass 1: render to anchor comments cleanly, then compute inline badges & folded rollups
         if let Some(tab) = self.doc.tabs.get(self.active_tab) {
@@ -904,6 +1084,7 @@ impl DocPageState {
                 block_comment_badges: block_badges,
                 folded_hidden_comments: folded_hidden,
                 loaded_image_dims: dims,
+                ..Default::default()
             };
             self.rendered = render_doc_tab_with_options(
                 tab,
@@ -1802,6 +1983,24 @@ impl DocPageState {
         out
     }
 
+    /// Sync live editor `(cursor_p, cursor_c)` from rendered `(cursor_line, cursor_col)` after
+    /// passthrough `/` / `n` / `N` / `*` / `#` search jumps!
+    pub fn sync_editor_cursor_from_rendered(&mut self) {
+        let pos = self.rendered.lines.get(self.cursor_line).and_then(|rl| {
+            rl.editor_pos_map
+                .get(self.cursor_col)
+                .copied()
+                .flatten()
+                .or_else(|| rl.editor_pos_map.iter().copied().flatten().next())
+                .or_else(|| rl.empty_editor_slots.first().map(|&(_, ep)| (ep, 0)))
+        });
+        if let (Some(ed), Some((ep, ec))) = (&mut self.editor, pos) {
+            ed.cursor_p = ep.min(ed.paragraphs.len().saturating_sub(1));
+            ed.cursor_c = ec.min(ed.paragraphs[ed.cursor_p].char_len().saturating_sub(1));
+            ed.desired_col = ed.cursor_c;
+        }
+    }
+
     /// Word under cursor for `*` / `#` whole-word search.
     pub fn word_under_cursor(&self) -> Option<String> {
         let rl = self.rendered.lines.get(self.cursor_line)?;
@@ -2007,7 +2206,9 @@ pub struct VisibleInlineImage {
     pub rows: u16,
 }
 
-/// Render the full frameless `DocPage` (2-line header + sticky breadcrumb + body + 1-col divider + comments).
+/// Render the full frameless `DocPage` (2-line header + optional sticky error banner + sticky
+/// breadcrumb + In-Place WYSIWYG body or Viewing body + 1-col divider + comments).
+/// Returns `(visible_inline_images, optional_editor_hardware_cursor)`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_doc_page(
     area: Rect,
@@ -2017,24 +2218,72 @@ pub fn render_doc_page(
     loaded_images: &HashMap<String, LoadedDocImage>,
     cell_px: (u16, u16),
     blink_on: bool,
+    spinner_tick: usize,
     now: DateTime<Utc>,
     hyperlinks: &mut HyperlinkRegistry,
-) -> Vec<VisibleInlineImage> {
-    let mut visible_images = Vec::new();
+) -> (Vec<VisibleInlineImage>, Option<(u16, u16)>) {
     if area.height < 5 || area.width < 24 {
-        return visible_images;
+        return (Vec::new(), None);
     }
 
+    let has_failed_banner = state.flush_state.has_failed();
+    let has_edit_bar = state.editor.is_some();
     let v_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(1)])
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(if has_failed_banner { 1 } else { 0 }),
+            Constraint::Min(1),
+            Constraint::Length(if has_edit_bar { 1 } else { 0 }),
+        ])
         .split(area);
 
+    // Sticky Red Error Banner in BOTH Edit & Viewing modes when a flush batch failed!
+    if let Some((batch, err)) = &state.flush_state.failed_batch {
+        let banner_rect = v_chunks[1];
+        let banner_st = Style::default()
+            .fg(theme::MOCHA_CRUST)
+            .bg(theme::MOCHA_RED)
+            .add_modifier(Modifier::BOLD);
+        for x in banner_rect.x..banner_rect.x + banner_rect.width {
+            buf[(x, banner_rect.y)].set_symbol(" ").set_style(banner_st);
+        }
+        let unsaved = state
+            .flush_state
+            .unsaved_op_count(state.editor.as_ref().map(|e| e.dirty_op_count).unwrap_or(0));
+        let right_actions = "  [Ctrl+S] Retry  [Ctrl+X] Discard ";
+        let max_err_w = usize::from(banner_rect.width)
+            .saturating_sub(right_actions.len() + 30)
+            .max(12);
+        let err_short = truncate_str(err, max_err_w);
+        let msg = format!(
+            " \u{f071} Save failed ({} unsaved): {err_short}{right_actions}",
+            unsaved.max(batch.op_count)
+        );
+        Paragraph::new(Line::from(Span::styled(msg, banner_st))).render(banner_rect, buf);
+    }
+
     let show_sidebar = state.pane_mode != DocPaneMode::DocFullWidth && area.width >= 60;
-    let main_area = v_chunks[1];
+    let main_area = v_chunks[2];
+
+    // Dedicated 1-col full-height colored left gutter rail (`┃`) in Edit Mode!
+    let edit_rail_color = state.editor.as_ref().map(|ed| {
+        if state.flush_state.has_failed() {
+            theme::MOCHA_RED
+        } else if ed.dirty || state.flush_state.has_pending_work() {
+            theme::MOCHA_YELLOW
+        } else {
+            match ed.mode {
+                DocEditorMode::Insert => theme::MOCHA_GREEN,
+                DocEditorMode::Normal => theme::MOCHA_PEACH,
+                DocEditorMode::VisualChar { .. } | DocEditorMode::VisualLine { .. } => {
+                    theme::MOCHA_BLUE
+                }
+            }
+        }
+    });
 
     let (body_area, divider_x, sidebar_area) = if show_sidebar {
-        // Cap default left col (~114 on wide terminals) so Comments gets generous extra room!
         let max_left = (state.prose_width + 6).min(usize::from(main_area.width) * 68 / 100);
         let left_w = (max_left as u16).clamp(30, main_area.width.saturating_sub(26));
         let div_x = main_area.x + left_w;
@@ -2049,36 +2298,50 @@ pub fn render_doc_page(
         (main_area, None, None)
     };
 
-    // Prose width capped to state.prose_width (default 106) and available body width
-    let target_prose_w = (usize::from(body_area.width).saturating_sub(4))
+    // Reserve 1-col left rail when editing
+    let inner_body = if edit_rail_color.is_some() && body_area.width > 6 {
+        Rect::new(
+            body_area.x + 1,
+            body_area.y,
+            body_area.width - 1,
+            body_area.height,
+        )
+    } else {
+        body_area
+    };
+
+    let target_prose_w = (usize::from(inner_body.width).saturating_sub(4))
         .min(state.prose_width)
         .max(24);
     state.re_render_with_images(target_prose_w, me, loaded_images, cell_px, hyperlinks);
 
     // Sticky breadcrumb shown ONLY on multi-screen docs (`line_count > view_h`)
-    let raw_body_h = usize::from(body_area.height);
-    let show_sticky = state.rendered.lines.len() > raw_body_h && body_area.height >= 4;
+    let raw_body_h = usize::from(inner_body.height);
+    let show_sticky = state.rendered.lines.len() > raw_body_h && inner_body.height >= 4;
     let (sticky_rect, scroll_rect) = if show_sticky {
         let sticky_w = if show_sidebar {
-            body_area.width
+            inner_body.width
         } else {
-            (target_prose_w as u16 + 4).min(body_area.width)
+            (target_prose_w as u16 + 4).min(inner_body.width)
         };
         (
-            Some(Rect::new(body_area.x, body_area.y, sticky_w, 1)),
+            Some(Rect::new(inner_body.x, inner_body.y, sticky_w, 1)),
             Rect::new(
-                body_area.x,
-                body_area.y + 1,
-                body_area.width,
-                body_area.height.saturating_sub(1),
+                inner_body.x,
+                inner_body.y + 1,
+                inner_body.width,
+                inner_body.height.saturating_sub(1),
             ),
         )
     } else {
-        (None, body_area)
+        (None, inner_body)
     };
 
     let view_h = usize::from(scroll_rect.height);
     state.view_height = view_h;
+    if let Some(ed) = &mut state.editor {
+        ed.view_height = view_h.max(8);
+    }
     if view_h > 0 {
         if state.cursor_line < state.scroll {
             state.scroll = state.cursor_line;
@@ -2087,13 +2350,25 @@ pub fn render_doc_page(
         }
     }
 
-    render_doc_header(v_chunks[0], buf, state, hyperlinks);
+    render_doc_header(v_chunks[0], buf, state, spinner_tick, hyperlinks);
+
+    // Draw 1-col full-height colored left gutter rail (`┃`) in Edit Mode!
+    if let Some(rail_col) = edit_rail_color {
+        let rail_st = Style::default()
+            .fg(rail_col)
+            .bg(Color::Reset)
+            .add_modifier(Modifier::BOLD);
+        for y in body_area.y..body_area.y + body_area.height {
+            buf[(body_area.x, y)].set_symbol("┃").set_style(rail_st);
+        }
+    }
 
     if let Some(sr) = sticky_rect {
         render_sticky_breadcrumb(sr, buf, state);
     }
 
-    visible_images = render_doc_body(scroll_rect, buf, state, loaded_images, blink_on);
+    let (visible_images, editor_cursor) =
+        render_doc_body(scroll_rect, buf, state, loaded_images, blink_on);
 
     // Clean 1-col `│` vertical divider (`BLUE` when Comments focused, `SURFACE1` otherwise)
     if let Some(dx) = divider_x {
@@ -2111,7 +2386,7 @@ pub fn render_doc_page(
     if let Some(sb_rect) = sidebar_area {
         let cfg = state.comment_cfg;
         let selected_idx = state.comment_cursor;
-        let focused = state.pane_mode == DocPaneMode::CommentsSplit;
+        let focused = state.pane_mode == DocPaneMode::CommentsSplit && state.editor.is_none();
         let items = state.displayed_comments.clone();
         render_doc_comments_sidebar(
             sb_rect,
@@ -2129,16 +2404,77 @@ pub fn render_doc_page(
         state.outline_modal.render(area, buf, state.active_tab);
     }
 
-    visible_images
+    // Colored bottom Edit Mode status bar: mode badge + pending operator/count pill!
+    if let Some(ed) = &state.editor {
+        let bar = v_chunks[3];
+        if bar.height >= 1 && bar.width >= 10 {
+            let mantle = Style::default().bg(theme::MOCHA_MANTLE);
+            for x in bar.x..bar.x + bar.width {
+                buf[(x, bar.y)].set_symbol(" ").set_style(mantle);
+            }
+            let badge_bg = match ed.mode {
+                DocEditorMode::Insert => theme::MOCHA_GREEN,
+                DocEditorMode::Normal => theme::MOCHA_PEACH,
+                DocEditorMode::VisualChar { .. } | DocEditorMode::VisualLine { .. } => {
+                    theme::MOCHA_BLUE
+                }
+            };
+            let mut spans = vec![
+                Span::styled(
+                    format!(" {} ", ed.mode_badge()),
+                    Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(badge_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" ", mantle),
+            ];
+            let pending = ed.pending_label();
+            if !pending.is_empty() {
+                spans.push(Span::styled(
+                    format!(" {pending} "),
+                    Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(theme::MOCHA_YELLOW)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(" ", mantle));
+            }
+            spans.push(Span::styled(
+                format!(
+                    "¶ {}/{} · C{}",
+                    ed.cursor_p + 1,
+                    ed.paragraphs.len().max(1),
+                    ed.cursor_c + 1
+                ),
+                Style::default()
+                    .fg(theme::MOCHA_SUBTEXT1)
+                    .bg(theme::MOCHA_MANTLE),
+            ));
+            if let Some((_, _, r, c)) = ed.paragraphs.get(ed.cursor_p).and_then(|p| p.table_cell) {
+                spans.push(Span::styled(
+                    format!("  ·  Table R{}C{} ([t] menu)", r + 1, c + 1),
+                    Style::default()
+                        .fg(theme::MOCHA_MAUVE)
+                        .bg(theme::MOCHA_MANTLE),
+                ));
+            }
+            buf.set_line(bar.x, bar.y, &Line::from(spans), bar.width);
+        }
+    }
+
+    (visible_images, editor_cursor)
 }
 
 /// 2-Line Frameless Header:
-/// - Line 1: star, doc icon, OSC 8 clickable title, `[M] Viewing` pill, `[Tab]  tab/doc ([C] filter)`
+/// - Line 1: star, doc icon, OSC 8 clickable title, `[M] Viewing` / `[M] Editing` pill, active
+///   typing style pills (`B`/`I`/`</>`), unsaved/saving badge, and comment filter summary.
 /// - Line 2: auto-windowed rounded tab pills + pinned right `[o] Tabs & Outline` / `[o] Outline (N)`
 fn render_doc_header(
     area: Rect,
     buf: &mut Buffer,
     state: &DocPageState,
+    spinner_tick: usize,
     hyperlinks: &mut HyperlinkRegistry,
 ) {
     let (tab_open, doc_open) = state.open_comment_counts();
@@ -2160,7 +2496,7 @@ fn render_doc_header(
     l1.push(Span::styled(
         truncate_str(
             &state.file.name,
-            usize::from(area.width).saturating_sub(54).max(16),
+            usize::from(area.width).saturating_sub(62).max(14),
         ),
         Style::default()
             .fg(theme::MOCHA_TEXT)
@@ -2169,11 +2505,22 @@ fn render_doc_header(
     ));
     l1.push(Span::raw("  "));
 
-    // Rounded `[M] Viewing` pill (or Visual indicator)
-    let (pill_txt, pill_bg) = match state.visual {
-        DocVisualMode::None => ("[M] Viewing", theme::MOCHA_BLUE),
-        DocVisualMode::Char { .. } => ("VISUAL", theme::MOCHA_MAUVE),
-        DocVisualMode::Line { .. } => ("V-LINE", theme::MOCHA_MAUVE),
+    // Rounded `[M] Viewing` / `[M] Editing` pill
+    let (pill_txt, pill_bg) = if let Some(ed) = &state.editor {
+        let bg = match ed.mode {
+            DocEditorMode::Insert => theme::MOCHA_GREEN,
+            DocEditorMode::Normal => theme::MOCHA_PEACH,
+            DocEditorMode::VisualChar { .. } | DocEditorMode::VisualLine { .. } => {
+                theme::MOCHA_BLUE
+            }
+        };
+        ("[M] Editing", bg)
+    } else {
+        match state.visual {
+            DocVisualMode::None => ("[M] Viewing", theme::MOCHA_BLUE),
+            DocVisualMode::Char { .. } => ("VISUAL", theme::MOCHA_MAUVE),
+            DocVisualMode::Line { .. } => ("V-LINE", theme::MOCHA_MAUVE),
+        }
     };
     l1.push(Span::styled(PILL_LEFT, Style::default().fg(pill_bg)));
     l1.push(Span::styled(
@@ -2184,6 +2531,67 @@ fn render_doc_header(
             .add_modifier(Modifier::BOLD),
     ));
     l1.push(Span::styled(PILL_RIGHT, Style::default().fg(pill_bg)));
+
+    // Active Insert typing style pills (`B`, `I`, `</>`) + unsaved/saving indicator!
+    if let Some(ed) = &state.editor {
+        if ed.is_insert_mode() {
+            l1.push(Span::raw(" "));
+            let style_pill = |lbl: &str, active: bool, col: Color| -> Span<'static> {
+                if active {
+                    Span::styled(
+                        format!(" {lbl} "),
+                        Style::default()
+                            .fg(theme::MOCHA_CRUST)
+                            .bg(col)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::styled(
+                        format!(" {lbl} "),
+                        Style::default()
+                            .fg(theme::MOCHA_OVERLAY1)
+                            .bg(theme::MOCHA_SURFACE0),
+                    )
+                }
+            };
+            l1.push(style_pill("B", ed.active_style.bold, theme::MOCHA_PEACH));
+            l1.push(Span::raw(" "));
+            l1.push(style_pill("I", ed.active_style.italic, theme::MOCHA_MAUVE));
+            l1.push(Span::raw(" "));
+            l1.push(style_pill("</>", ed.active_style.code, theme::MOCHA_GREEN));
+        }
+        let unsaved = state.flush_state.unsaved_op_count(ed.dirty_op_count);
+        if state.flush_state.is_saving() {
+            const SPIN: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let ch = SPIN[spinner_tick % SPIN.len()];
+            l1.push(Span::raw("  "));
+            l1.push(Span::styled(
+                format!("{ch} Saving..."),
+                Style::default()
+                    .fg(theme::MOCHA_TEAL)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if unsaved > 0 && !state.flush_state.has_failed() {
+            l1.push(Span::raw("  "));
+            l1.push(Span::styled(
+                format!("[● {unsaved} unsaved · Ctrl+S]"),
+                Style::default()
+                    .fg(theme::MOCHA_YELLOW)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    } else if state.flush_state.is_saving() {
+        const SPIN: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let ch = SPIN[spinner_tick % SPIN.len()];
+        l1.push(Span::raw("  "));
+        l1.push(Span::styled(
+            format!("{ch} Saving..."),
+            Style::default()
+                .fg(theme::MOCHA_TEAL)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     l1.push(Span::raw("  "));
 
     let counts_txt = if state.doc.tabs.len() > 1 {
@@ -2459,24 +2867,32 @@ fn render_sticky_breadcrumb(area: Rect, buf: &mut Buffer, state: &DocPageState) 
     }
 }
 
-/// Render the frameless document body with character block cursor, exact char-wise Visual
-/// selection, inline search match highlights, selected-comment quote highlight, horizontal pan,
-/// and Kitty Unicode image placeholders.
+/// Render the frameless document body with character block cursor (Viewing) or real hardware
+/// DECSCUSR/OSC12 cursor coordinates (In-Place WYSIWYG Editing), exact char-wise & multi-paragraph
+/// Visual selection, armed-atomic highlight, inline search highlights, quote highlight, horizontal
+/// pan, and Kitty Unicode image placeholders.
 fn render_doc_body(
     area: Rect,
     buf: &mut Buffer,
     state: &DocPageState,
     loaded_images: &HashMap<String, LoadedDocImage>,
     blink_on: bool,
-) -> Vec<VisibleInlineImage> {
+) -> (Vec<VisibleInlineImage>, Option<(u16, u16)>) {
     let mut visible_images: Vec<VisibleInlineImage> = Vec::new();
     let mut seen_img_ids: HashSet<String> = HashSet::new();
+    let mut editor_hw_cursor: Option<(u16, u16)> = None;
 
     if area.height == 0 || area.width < 6 {
-        return visible_images;
+        return (visible_images, None);
     }
 
-    let focused = state.pane_mode != DocPaneMode::CommentsSplit;
+    let is_editing = state.editor.is_some();
+    let editor_visual_bounds = state
+        .editor
+        .as_ref()
+        .and_then(DocEditorState::visual_bounds);
+    let armed_atomic = state.editor.as_ref().and_then(|e| e.armed_atomic_delete);
+    let focused = is_editing || state.pane_mode != DocPaneMode::CommentsSplit;
     let view_h = usize::from(area.height);
     let start = state
         .scroll
@@ -2684,7 +3100,7 @@ fn render_doc_body(
         // Selected-comment quote char range (supports single-line & multi-line wrapped quotes)
         let quote_range = selected_quote_ranges.get(&line_idx).copied();
 
-        let row_bg = if is_cursor_line && has_text {
+        let row_bg = if is_cursor_line && (has_text || is_editing) {
             theme::MOCHA_SURFACE0
         } else {
             Color::Reset
@@ -2709,6 +3125,10 @@ fn render_doc_body(
             }
             if cur_x + (cw as u16) > max_x {
                 break;
+            }
+
+            if is_editing && is_cursor_line && ci == state.cursor_col {
+                editor_hw_cursor = Some((cur_x, y));
             }
 
             let is_selectable = rl.selectable_char_mask.get(ci).copied().unwrap_or(false);
@@ -2744,15 +3164,45 @@ fn render_doc_body(
                 }
             }
 
-            // Char-wise & Line-wise Visual selection highlight (only selectable chars!)
-            if let Some((vs, ve)) = vis_range {
-                if ci >= vs && ci < ve && is_selectable {
-                    st = st.bg(SELECTION_TINT_BG);
+            // Viewing Visual selection highlight (only selectable chars!)
+            if !is_editing {
+                if let Some((vs, ve)) = vis_range {
+                    if ci >= vs && ci < ve && is_selectable {
+                        st = st.bg(SELECTION_TINT_BG);
+                    }
+                }
+            } else if let Some((ep, ec)) = rl.editor_pos_map.get(ci).copied().flatten() {
+                // Live In-Place Edit Mode multi-paragraph VisualChar & VisualLine highlight!
+                if let Some(((sp, sc), (ep_end, ec_end))) = editor_visual_bounds {
+                    let in_vis = if sp == ep_end {
+                        ep == sp && ec >= sc && ec < ec_end
+                    } else if ep == sp {
+                        ec >= sc
+                    } else if ep == ep_end {
+                        ec < ec_end
+                    } else {
+                        ep > sp && ep < ep_end
+                    };
+                    if in_vis {
+                        st = st.bg(SELECTION_TINT_BG);
+                    }
+                }
+                // Armed 2-step atomic delete highlight (RED/CRUST bold)!
+                if armed_atomic == Some((ep, ec)) {
+                    st = Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(theme::MOCHA_RED)
+                        .add_modifier(Modifier::BOLD);
                 }
             }
 
-            // Real character block cursor at (cursor_line, cursor_col) on text lines!
-            if is_cursor_line && has_text && ci == state.cursor_col && (blink_on || !focused) {
+            // Viewing character block cursor (in Edit Mode we use the real DECSCUSR + OSC12 cursor!)
+            if !is_editing
+                && is_cursor_line
+                && has_text
+                && ci == state.cursor_col
+                && (blink_on || !focused)
+            {
                 let cur_bg = if focused {
                     theme::MOCHA_BLUE
                 } else {
@@ -2769,9 +3219,15 @@ fn render_doc_body(
             buf[(cur_x, y)].set_symbol(sym).set_style(st);
             cur_x += cw as u16;
         }
+
+        // Handle Edit Mode cursor at EOL or on an empty editable paragraph / empty table cell!
+        if is_editing && is_cursor_line && editor_hw_cursor.is_none() {
+            let cx = cur_x.min(max_x.saturating_sub(1));
+            editor_hw_cursor = Some((cx, y));
+        }
     }
 
-    visible_images
+    (visible_images, editor_hw_cursor)
 }
 
 fn self_or(v: usize) -> usize {
