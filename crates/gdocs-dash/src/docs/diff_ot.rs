@@ -2381,6 +2381,200 @@ pub fn reanchor_paragraphs_to_tab(
     (fresh, reanchored)
 }
 
+/// Re-anchor queued or failed [`TableStructuralOp`]s onto a fresh post-save / remote
+/// [`ParsedDocTab`] so `table_start_index` and `InsertTable.index` match fresh coordinates!
+pub fn reanchor_table_ops_to_tab(
+    old_base: &[EditableParagraph],
+    fresh_base: &[EditableParagraph],
+    table_ops: &[TableStructuralOp],
+    fresh_tab: &ParsedDocTab,
+) -> Vec<TableStructuralOp> {
+    if table_ops.is_empty() {
+        return Vec::new();
+    }
+
+    // Fresh table start indices in document order.
+    let fresh_tables: Vec<i64> = fresh_tab
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            DocBlock::Table { start_index, .. } => Some(*start_index),
+            _ => None,
+        })
+        .collect();
+
+    // Old table start indices `(table_block_idx, old_table_start_index)` in document order.
+    let mut old_tables: Vec<(usize, i64)> = Vec::new();
+    for p in old_base {
+        if let Some((tb, old_ts, _, _)) = p.table_cell {
+            if !old_tables.iter().any(|(id, _)| *id == tb) {
+                old_tables.push((tb, old_ts));
+            }
+        }
+    }
+    old_tables.sort_by_key(|(_, ts)| *ts);
+
+    // Helper: compute coordinate delta for an arbitrary UTF-16 index using the nearest old anchor
+    // paragraph matched in `fresh_base`.
+    let fresh_top_segment_end = fresh_base
+        .iter()
+        .filter(|p| p.table_cell.is_none())
+        .filter_map(|p| p.orig_end_index)
+        .max()
+        .unwrap_or(2);
+
+    let shift_index_by_anchor = |old_idx: i64| -> i64 {
+        let anchor_old = old_base
+            .iter()
+            .filter(|p| p.table_cell.is_none())
+            .filter(|p| p.orig_start_index.is_some_and(|s| s <= old_idx))
+            .max_by_key(|p| p.orig_start_index.unwrap_or(0))
+            .or_else(|| {
+                old_base
+                    .iter()
+                    .find(|p| p.table_cell.is_none() && p.orig_start_index.is_some())
+            });
+        let Some(old_p) = anchor_old else {
+            return old_idx.clamp(1, (fresh_top_segment_end - 1).max(1));
+        };
+        let old_sig = old_p.signature();
+        let matched_fresh = fresh_base
+            .iter()
+            .find(|fp| fp.table_cell.is_none() && fp.key == old_p.key)
+            .or_else(|| {
+                fresh_base
+                    .iter()
+                    .find(|fp| fp.table_cell.is_none() && fp.signature() == old_sig)
+            });
+        let delta = match (
+            old_p.orig_start_index,
+            matched_fresh.and_then(|f| f.orig_start_index),
+        ) {
+            (Some(os), Some(fs)) => {
+                // If `old_idx` was at/near the end of the anchor paragraph, follow its end delta!
+                if let (Some(oe), Some(fe)) = (
+                    old_p.orig_end_index,
+                    matched_fresh.and_then(|f| f.orig_end_index),
+                ) {
+                    if old_idx >= oe - 1 {
+                        fe - oe
+                    } else {
+                        fs - os
+                    }
+                } else {
+                    fs - os
+                }
+            }
+            _ => 0,
+        };
+        (old_idx + delta).clamp(1, (fresh_top_segment_end - 1).max(1))
+    };
+
+    let map_table_start = |old_tstart: i64| -> i64 {
+        if !fresh_tables.is_empty() && !old_tables.is_empty() {
+            if let Some(ord) = old_tables.iter().position(|&(_, ts)| ts == old_tstart) {
+                if let Some(&fresh_ts) = fresh_tables.get(ord) {
+                    return fresh_ts;
+                }
+            }
+        }
+        shift_index_by_anchor(old_tstart)
+    };
+
+    table_ops
+        .iter()
+        .map(|op| match op.clone() {
+            TableStructuralOp::InsertRowBelow {
+                table_start_index,
+                row_index,
+                col_index,
+            } => TableStructuralOp::InsertRowBelow {
+                table_start_index: map_table_start(table_start_index),
+                row_index,
+                col_index,
+            },
+            TableStructuralOp::InsertRowAbove {
+                table_start_index,
+                row_index,
+                col_index,
+            } => TableStructuralOp::InsertRowAbove {
+                table_start_index: map_table_start(table_start_index),
+                row_index,
+                col_index,
+            },
+            TableStructuralOp::DeleteRow {
+                table_start_index,
+                row_index,
+                col_index,
+            } => TableStructuralOp::DeleteRow {
+                table_start_index: map_table_start(table_start_index),
+                row_index,
+                col_index,
+            },
+            TableStructuralOp::InsertColRight {
+                table_start_index,
+                row_index,
+                col_index,
+            } => TableStructuralOp::InsertColRight {
+                table_start_index: map_table_start(table_start_index),
+                row_index,
+                col_index,
+            },
+            TableStructuralOp::InsertColLeft {
+                table_start_index,
+                row_index,
+                col_index,
+            } => TableStructuralOp::InsertColLeft {
+                table_start_index: map_table_start(table_start_index),
+                row_index,
+                col_index,
+            },
+            TableStructuralOp::DeleteCol {
+                table_start_index,
+                row_index,
+                col_index,
+            } => TableStructuralOp::DeleteCol {
+                table_start_index: map_table_start(table_start_index),
+                row_index,
+                col_index,
+            },
+            TableStructuralOp::MergeCells {
+                table_start_index,
+                row_index,
+                col_index,
+                row_span,
+                col_span,
+            } => TableStructuralOp::MergeCells {
+                table_start_index: map_table_start(table_start_index),
+                row_index,
+                col_index,
+                row_span,
+                col_span,
+            },
+            TableStructuralOp::UnmergeCells {
+                table_start_index,
+                row_index,
+                col_index,
+                row_span,
+                col_span,
+            } => TableStructuralOp::UnmergeCells {
+                table_start_index: map_table_start(table_start_index),
+                row_index,
+                col_index,
+                row_span,
+                col_span,
+            },
+            TableStructuralOp::InsertTable { index, rows, cols } => {
+                TableStructuralOp::InsertTable {
+                    index: shift_index_by_anchor(index),
+                    rows,
+                    cols,
+                }
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2759,6 +2953,85 @@ mod tests {
         assert!(
             pos_beta < pos_mid,
             "existing para edit at anchor 7 must run BEFORE insertion before anchor 7"
+        );
+    }
+
+    #[test]
+    fn reanchor_table_ops_updates_table_start_and_insert_table_index() {
+        let old_doc_json = r#"{
+          "documentId": "t-reanchor",
+          "title": "Reanchor",
+          "body": {
+            "content": [
+              { "startIndex": 1, "endIndex": 6, "paragraph": { "elements": [{ "startIndex": 1, "endIndex": 6, "textRun": { "content": "Intro\n" } }] } },
+              {
+                "startIndex": 6,
+                "endIndex": 20,
+                "table": {
+                  "tableRows": [
+                    { "tableCells": [{ "content": [{ "startIndex": 9, "endIndex": 12, "paragraph": { "elements": [{ "startIndex": 9, "endIndex": 12, "textRun": { "content": "A1\n" } }] } }] }] }
+                  ]
+                }
+              },
+              { "startIndex": 20, "endIndex": 25, "paragraph": { "elements": [{ "startIndex": 20, "endIndex": 25, "textRun": { "content": "Tail\n" } }] } }
+            ]
+          }
+        }"#;
+        // Fresh doc has +10 chars inserted in Intro, shifting table from 6 -> 16 and Tail from 20..25 -> 30..35!
+        let fresh_doc_json = r#"{
+          "documentId": "t-reanchor",
+          "title": "Reanchor",
+          "body": {
+            "content": [
+              { "startIndex": 1, "endIndex": 16, "paragraph": { "elements": [{ "startIndex": 1, "endIndex": 16, "textRun": { "content": "Intro plus ten!\n" } }] } },
+              {
+                "startIndex": 16,
+                "endIndex": 30,
+                "table": {
+                  "tableRows": [
+                    { "tableCells": [{ "content": [{ "startIndex": 19, "endIndex": 22, "paragraph": { "elements": [{ "startIndex": 19, "endIndex": 22, "textRun": { "content": "A1\n" } }] } }] }] }
+                  ]
+                }
+              },
+              { "startIndex": 30, "endIndex": 35, "paragraph": { "elements": [{ "startIndex": 30, "endIndex": 35, "textRun": { "content": "Tail\n" } }] } }
+            ]
+          }
+        }"#;
+        let old_doc: GoogleDocument = serde_json::from_str(old_doc_json).unwrap();
+        let fresh_doc: GoogleDocument = serde_json::from_str(fresh_doc_json).unwrap();
+        let old_tab = &ParsedDocument::from_google_doc(&old_doc).tabs[0];
+        let fresh_tab = &ParsedDocument::from_google_doc(&fresh_doc).tabs[0];
+        let old_base = extract_editable_paragraphs(old_tab);
+        let fresh_base = extract_editable_paragraphs(fresh_tab);
+
+        let ops = vec![
+            TableStructuralOp::InsertRowBelow {
+                table_start_index: 6,
+                row_index: 0,
+                col_index: 0,
+            },
+            TableStructuralOp::InsertTable {
+                index: 24,
+                rows: 2,
+                cols: 2,
+            },
+        ];
+        let updated = reanchor_table_ops_to_tab(&old_base, &fresh_base, &ops, fresh_tab);
+        assert_eq!(
+            updated[0],
+            TableStructuralOp::InsertRowBelow {
+                table_start_index: 16,
+                row_index: 0,
+                col_index: 0,
+            }
+        );
+        assert_eq!(
+            updated[1],
+            TableStructuralOp::InsertTable {
+                index: 34, // 24 + 10 = 34, clamped <= fresh_segment_end - 1 (35 - 1 = 34)
+                rows: 2,
+                cols: 2,
+            }
         );
     }
 }

@@ -621,6 +621,7 @@ struct DocRenderCacheKey {
     editor_version: u64,
     editor_active: bool,
     show_suggestions: bool,
+    comment_cfg: CommentFilterConfig,
     folded_count: usize,
     loaded_images_count: usize,
     comments_count: usize,
@@ -1002,6 +1003,7 @@ impl DocPageState {
             editor_version: self.editor.as_ref().map(|e| e.edit_version).unwrap_or(0),
             editor_active: self.editor.is_some(),
             show_suggestions: self.show_suggestions,
+            comment_cfg: self.comment_cfg,
             folded_count: self.folded_headings.len(),
             loaded_images_count: loaded_images.len(),
             comments_count: self.comments.len(),
@@ -1307,9 +1309,10 @@ impl DocPageState {
             }
         }
         if let Some((idx, dist)) = best {
-            if dist <= 12 {
+            if dist <= 12 && idx != self.comment_cursor {
                 self.comment_cursor = idx;
                 self.comments_sidebar.selected_msg_idx = 0;
+                self.comments_sidebar.msg_explicitly_focused = false;
             }
         }
     }
@@ -3325,9 +3328,13 @@ fn render_doc_body(
             }
 
             // Combining mark (`cw == 0`): append to the previous cell instead of overwriting cur_x!
+            // If immediately following a wide char (`cw == 2`), step past its skipped trailing cell!
             if cw == 0 {
                 if cur_x > text_x {
-                    let prev_x = cur_x - 1;
+                    let mut prev_x = cur_x - 1;
+                    if prev_x > text_x && buf[(prev_x, y)].skip {
+                        prev_x -= 1;
+                    }
                     let mut combined = buf[(prev_x, y)].symbol().to_string();
                     combined.push(ch);
                     buf[(prev_x, y)].set_symbol(&combined);

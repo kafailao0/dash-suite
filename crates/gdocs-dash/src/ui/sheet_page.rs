@@ -42,7 +42,7 @@ use crate::sheets::batch::SheetPendingBatch;
 use crate::sheets::editor::{
     apply_local_cell_edit, FloatingCellEditor, SheetClipboard, SheetUndoEntry,
 };
-use crate::sheets::grid::WorkbookState;
+use crate::sheets::grid::{WorkbookState, WorksheetGrid};
 use crate::ui::comments::{
     filter_and_sort_doc_comments, render_doc_comments_sidebar, CommentFilterCounts,
     CommentsSidebarState, DisplayComment,
@@ -216,7 +216,8 @@ impl SheetPageState {
         gid: Option<i64>,
         me: Option<&DriveUser>,
     ) {
-        let cur_gid = gid.or_else(|| self.workbook.active().map(|g| g.sheet_id));
+        // Keep the user's live active tab over a stale request `gid` if they switched tabs in flight!
+        let cur_gid = self.workbook.active().map(|g| g.sheet_id).or(gid);
         let old_overrides: HashMap<i64, HashMap<usize, usize>> = self
             .workbook
             .sheets
@@ -230,20 +231,12 @@ impl SheetPageState {
             if let Some(ov) = old_overrides.get(&grid.sheet_id) {
                 grid.col_width_overrides = ov.clone();
             }
-        }
-
-        // Re-apply any unsaved edits typed while the reload was in flight so live edits aren't lost!
-        for ((sheet_title, r, c), raw) in &self.pending_batch.cell_values {
-            if let Some(grid) = new_wb.sheets.iter_mut().find(|g| g.title == *sheet_title) {
-                apply_local_cell_edit(grid.cell_mut(*r, *c), raw);
-            }
-        }
-        if let Some((failed, _)) = &self.failed_batch {
-            for ((sheet_title, r, c), raw) in &failed.cell_values {
-                if let Some(grid) = new_wb.sheets.iter_mut().find(|g| g.title == *sheet_title) {
-                    apply_local_cell_edit(grid.cell_mut(*r, *c), raw);
-                }
-            }
+            // Re-apply unsaved edits WITHOUT inflating `grid.loaded_rows` past the fetched chunk!
+            reapply_pending_cell_values_preserving_loaded_rows(
+                grid,
+                &self.pending_batch,
+                self.failed_batch.as_ref().map(|(b, _)| b),
+            );
         }
 
         self.file = file;
@@ -253,11 +246,38 @@ impl SheetPageState {
             self.cursor_row = self.cursor_row.min(grid.total_rows.saturating_sub(1));
             self.cursor_col = self.cursor_col.min(grid.total_cols.saturating_sub(1));
         }
+        // Recompute active search matches in place without teleporting cursor back to match 0!
         if let Some(q) = self.search_query.clone() {
-            self.run_search(&q);
+            self.search_matches = self
+                .workbook
+                .active()
+                .map(|g| g.search_cells(&q))
+                .unwrap_or_default();
+            if self.search_matches.is_empty() {
+                self.search_match_idx = 0;
+            } else {
+                self.search_match_idx = self.search_match_idx.min(self.search_matches.len() - 1);
+            }
         }
         self.recompute_all_tab_anchors();
         self.recompute_comment_views(me);
+    }
+
+    /// Re-apply any unsaved `pending_batch` / `failed_batch` cell values onto a grid whose chunk
+    /// just arrived, without altering `grid.loaded_rows`.
+    pub fn reapply_unsaved_edits_to_sheet(&mut self, sheet_id: i64) {
+        if let Some(grid) = self
+            .workbook
+            .sheets
+            .iter_mut()
+            .find(|g| g.sheet_id == sheet_id)
+        {
+            reapply_pending_cell_values_preserving_loaded_rows(
+                grid,
+                &self.pending_batch,
+                self.failed_batch.as_ref().map(|(b, _)| b),
+            );
+        }
     }
 
     pub fn set_comments(&mut self, comments: Vec<DriveComment>, me: Option<&DriveUser>) {
@@ -1140,6 +1160,27 @@ impl SheetPageState {
         self.last_edit_at = Some(Instant::now());
         grid.merges.len() != before
     }
+}
+
+fn reapply_pending_cell_values_preserving_loaded_rows(
+    grid: &mut WorksheetGrid,
+    pending: &SheetPendingBatch,
+    failed: Option<&SheetPendingBatch>,
+) {
+    let saved_loaded_rows = grid.loaded_rows;
+    if let Some(f) = failed {
+        for ((sheet_title, r, c), raw) in &f.cell_values {
+            if *sheet_title == grid.title {
+                apply_local_cell_edit(grid.cell_mut(*r, *c), raw);
+            }
+        }
+    }
+    for ((sheet_title, r, c), raw) in &pending.cell_values {
+        if *sheet_title == grid.title {
+            apply_local_cell_edit(grid.cell_mut(*r, *c), raw);
+        }
+    }
+    grid.loaded_rows = saved_loaded_rows;
 }
 
 fn queue_restore_format(
@@ -3024,6 +3065,76 @@ mod tests {
             false,
             Utc::now(),
             &mut links,
+        );
+    }
+
+    #[test]
+    fn update_workbook_in_place_preserves_live_tab_search_cursor_and_loaded_rows() {
+        let (file, mut ss, _) = sample_sheet_state();
+        ss.sheets[0].properties.grid_properties.row_count = 1000;
+        ss.sheets.push(SheetPayload {
+            properties: SheetProperties {
+                sheet_id: 20,
+                title: "Tab2".into(),
+                index: 1,
+                hidden: false,
+                grid_properties: GridProperties {
+                    row_count: 1000,
+                    column_count: 4,
+                    frozen_row_count: 0,
+                    frozen_column_count: 0,
+                },
+                tab_color: None,
+                tab_color_style: None,
+            },
+            data: vec![GridData {
+                start_row: 0,
+                start_column: 0,
+                row_data: vec![
+                    RowData {
+                        values: vec![CellData {
+                            formatted_value: Some("match_one".into()),
+                            ..Default::default()
+                        }],
+                    },
+                    RowData {
+                        values: vec![CellData {
+                            formatted_value: Some("match_two".into()),
+                            ..Default::default()
+                        }],
+                    },
+                ],
+                row_metadata: vec![],
+                column_metadata: vec![],
+            }],
+            merges: vec![],
+            basic_filter: None,
+            charts: vec![],
+        });
+
+        let wb = WorkbookState::from_spreadsheet(&ss, Some(20));
+        let mut state = SheetPageState::new(file.clone(), wb, vec![], true, 1, 0);
+        // Active `/` search at match_idx = 1, cursor on row 1
+        state.search_query = Some("match".into());
+        state.search_matches = vec![(0, 0), (1, 0)];
+        state.search_match_idx = 1;
+        state.cursor_row = 1;
+        state.cursor_col = 0;
+
+        // Pending edit at row 800 on Tab2 must NOT inflate `loaded_rows` past 2!
+        state
+            .pending_batch
+            .queue_cell_value("Tab2", 800, 0, "high_row_edit");
+
+        // Reload arrives with stale `gid = Some(10)` while user is on live Tab2 (sheet_id=20)!
+        state.update_workbook_in_place(file, ss, Some(10), None);
+        assert_eq!(state.workbook.active().unwrap().sheet_id, 20);
+        assert_eq!((state.cursor_row, state.cursor_col), (1, 0));
+        assert_eq!(state.search_match_idx, 1);
+        assert_eq!(state.workbook.active().unwrap().loaded_rows, 2);
+        assert_eq!(
+            state.workbook.active().unwrap().display_value(800, 0),
+            "high_row_edit"
         );
     }
 }

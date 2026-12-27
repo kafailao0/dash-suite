@@ -475,13 +475,20 @@ fn paragraph_inline_runs(
                 suggestion,
                 ..
             } => {
-                if !show_suggestions && *suggestion == SuggestionKind::Insertion {
-                    continue;
-                }
                 let start_c = char_cursor;
-                let char_len = text.chars().count();
-                if *suggestion != SuggestionKind::Insertion {
-                    char_cursor += char_len;
+                let is_sugg_ins = *suggestion == SuggestionKind::Insertion;
+                if is_sugg_ins {
+                    // `EditableParagraph::from_ast` represents each non-empty suggested insertion
+                    // as a single `\u{FFFC}` atomic sentinel, so always advance by 1 char even
+                    // when `show_suggestions` is false to keep `editor_pos_map` exact!
+                    if !text.is_empty() {
+                        char_cursor += 1;
+                    }
+                    if !show_suggestions {
+                        continue;
+                    }
+                } else {
+                    char_cursor += text.chars().count();
                 }
                 let mut st = base_style;
                 if *bold {
@@ -524,11 +531,17 @@ fn paragraph_inline_runs(
                     _ => {}
                 }
 
-                let ep_pos = if *suggestion != SuggestionKind::Insertion {
-                    editor_para_idx.map(|pi| (pi, start_c))
-                } else {
-                    None
-                };
+                if is_sugg_ins {
+                    let atom_pos = if text.is_empty() {
+                        None
+                    } else {
+                        editor_para_idx.map(|pi| (pi, start_c))
+                    };
+                    runs.push(MaskedRun::atomic_mapped(text.clone(), st, true, atom_pos));
+                    continue;
+                }
+
+                let ep_pos = editor_para_idx.map(|pi| (pi, start_c));
 
                 if p.is_code_block
                     && link_url.is_none()
@@ -2133,5 +2146,60 @@ mod tests {
             joined.contains("Trailing Cell"),
             "Trailing cell must NOT be dropped by covered placeholder cell! got:\n{joined}"
         );
+    }
+
+    #[test]
+    fn suggested_insertion_advances_editor_pos_map_by_one_when_hidden_or_shown() {
+        let json = r#"{
+          "documentId": "sugg-pos-test",
+          "title": "Sugg",
+          "body": {
+            "content": [
+              {
+                "startIndex": 1,
+                "endIndex": 18,
+                "paragraph": {
+                  "elements": [
+                    { "startIndex": 1, "endIndex": 4, "textRun": { "content": "Hi " } },
+                    { "startIndex": 4, "endIndex": 12, "textRun": { "content": "PROPOSED", "suggestedInsertionIds": ["s1"] } },
+                    { "startIndex": 12, "endIndex": 18, "textRun": { "content": "there\n" } }
+                  ]
+                }
+              }
+            ]
+          }
+        }"#;
+        let doc: GoogleDocument = serde_json::from_str(json).unwrap();
+        let parsed = ParsedDocument::from_google_doc(&doc);
+        let tab = &parsed.tabs[0];
+        let mut opts = RenderDocOptions::default();
+        opts.editor_para_map.insert("b:0".to_string(), 0);
+
+        // Both when suggestions are HIDDEN and SHOWN, "there" must map starting at editor char 4
+        // ("Hi " = 0..3, "\u{FFFC}" sentinel = 3, "there" = 4..9)!
+        for show_sugg in [false, true] {
+            let mut links = HyperlinkRegistry::new();
+            let rendered =
+                render_doc_tab_with_options(tab, 80, &HashSet::new(), show_sugg, &opts, &mut links);
+            let line = rendered
+                .lines
+                .iter()
+                .find(|l| l.plain_text.contains("there"))
+                .expect("rendered paragraph line");
+            let t_col = line.plain_text.find("there").unwrap();
+            assert_eq!(
+                line.editor_pos_map.get(t_col).copied().flatten(),
+                Some((0, 4)),
+                "show_suggestions={show_sugg}: 't' in 'there' must map to editor char 4"
+            );
+            if show_sugg {
+                let p_col = line.plain_text.find("PROPOSED").unwrap();
+                assert_eq!(
+                    line.editor_pos_map.get(p_col).copied().flatten(),
+                    Some((0, 3)),
+                    "visible suggested insertion run must map atomically to sentinel char 3"
+                );
+            }
+        }
     }
 }

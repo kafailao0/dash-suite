@@ -51,7 +51,8 @@ use crate::config::{AppPaths, Config};
 use crate::docs::ast::{DocBlock, ParsedDocument};
 use crate::docs::diff_ot::{
     build_surgical_batch_requests, compute_post_save_paragraphs, reanchor_paragraphs_to_tab,
-    rebase_edits_against_remote, EditableParagraph, RebaseOutcome, TableStructuralOp,
+    reanchor_table_ops_to_tab, rebase_edits_against_remote, EditableParagraph, RebaseOutcome,
+    TableStructuralOp,
 };
 use crate::docs::editor::{DocEditorAction, DocEditorMode, DocEditorState, DocFlushBatch};
 use crate::docs::markdown_sync::{
@@ -204,7 +205,10 @@ enum BgEvent {
         revert_starred: bool,
         error: String,
     },
-    FileCreated(DriveFile),
+    FileCreated {
+        file: DriveFile,
+        warning: Option<String>,
+    },
     DirectFileLoaded {
         res: Result<DriveFile, String>,
         gid: Option<i64>,
@@ -1046,25 +1050,36 @@ impl App {
         let live_filter = self.active_live_filter();
         let mut remote_match_ids: HashSet<String> = HashSet::new();
         let files: Vec<DriveFile> = if let Some(ref q) = self.active_search_query {
-            // Merge remote Drive `fullText` search results with matching local cached files
-            let search_key = format!("search:{}", q.trim().to_ascii_lowercase());
-            let mut merged: Vec<DriveFile> = self
-                .cache
-                .get_list(&search_key)
-                .map(|l| l.files.clone())
-                .unwrap_or_default();
-            for f in &merged {
-                remote_match_ids.insert(f.id.clone());
-            }
-            let mut seen: HashSet<String> = remote_match_ids.clone();
-            if let Some(tab_list) = self.cache.get_list(self.state.active_tab.cache_key()) {
-                for f in &tab_list.files {
-                    if seen.insert(f.id.clone()) {
-                        merged.push(f.clone());
+            // Only merge & preserve remote `fullText` matches when `live_filter` matches the
+            // active remote query (so typing a new `/` query doesn't keep stale remote hits!).
+            let matches_remote_q = live_filter
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case(q.trim()));
+            if matches_remote_q {
+                let search_key = format!("search:{}", q.trim().to_ascii_lowercase());
+                let mut merged: Vec<DriveFile> = self
+                    .cache
+                    .get_list(&search_key)
+                    .map(|l| l.files.clone())
+                    .unwrap_or_default();
+                for f in &merged {
+                    remote_match_ids.insert(f.id.clone());
+                }
+                let mut seen: HashSet<String> = remote_match_ids.clone();
+                if let Some(tab_list) = self.cache.get_list(self.state.active_tab.cache_key()) {
+                    for f in &tab_list.files {
+                        if seen.insert(f.id.clone()) {
+                            merged.push(f.clone());
+                        }
                     }
                 }
+                merged
+            } else {
+                self.cache
+                    .get_list(self.state.active_tab.cache_key())
+                    .map(|l| l.files.clone())
+                    .unwrap_or_default()
             }
-            merged
         } else {
             self.cache
                 .get_list(self.state.active_tab.cache_key())
@@ -1645,14 +1660,18 @@ impl App {
                 }
                 self.toast_error(format!("Star update failed: {error}"));
             }
-            BgEvent::FileCreated(file) => {
+            BgEvent::FileCreated { file, warning } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 let name = file.name.clone();
                 self.cache.upsert_file(file.clone());
                 if !self.single_file_mode {
                     self.refresh_active_list();
                 }
-                self.toast_success(format!("Created \"{name}\""));
+                if let Some(warn) = warning {
+                    self.toast_warning(warn);
+                } else {
+                    self.toast_success(format!("Created \"{name}\""));
+                }
                 self.open_file(file, None);
             }
             BgEvent::DirectFileLoaded {
@@ -1785,6 +1804,8 @@ impl App {
                         {
                             grid.apply_grid_data_for_range(&data, Some(requested_end_row));
                         }
+                        // Re-apply any newer local unsaved edits on top of the fetched chunk!
+                        sheet.reapply_unsaved_edits_to_sheet(sheet_id);
                         sheet.recompute_comment_views(me.as_ref());
                         should_continue_loading = true;
                     }
@@ -1832,8 +1853,8 @@ impl App {
                         let has_more_queued = !page.flush_state.queued.is_empty();
                         page.doc = parsed;
                         let active_tab = page.doc.tabs.get(page.active_tab).cloned();
-                        // Item 18: rebuild queued Batch 2+ against the fresh post-Batch-1 tab
-                        // coordinates BEFORE dispatching so queued batches never send stale indices!
+                        // Item 18 + Wave 6 #2: rebuild queued Batch 2+ (paragraphs AND table_ops)
+                        // against the fresh post-Batch-1 tab coordinates BEFORE dispatching!
                         if let Some(ref fresh_tab) = active_tab {
                             if let Some(next_q) = page.flush_state.queued.first_mut() {
                                 let (fresh_base, reanchored_target) = reanchor_paragraphs_to_tab(
@@ -1841,14 +1862,21 @@ impl App {
                                     &next_q.target_paragraphs,
                                     fresh_tab,
                                 );
+                                let reanchored_table_ops = reanchor_table_ops_to_tab(
+                                    &next_q.base_paragraphs,
+                                    &fresh_base,
+                                    &next_q.table_ops,
+                                    fresh_tab,
+                                );
                                 let rebuilt_reqs = build_surgical_batch_requests(
                                     &fresh_base,
                                     &reanchored_target,
-                                    &next_q.table_ops,
+                                    &reanchored_table_ops,
                                     Some(&fresh_tab.tab_id),
                                 );
                                 next_q.base_paragraphs = fresh_base;
                                 next_q.target_paragraphs = reanchored_target;
+                                next_q.table_ops = reanchored_table_ops;
                                 next_q.requests = rebuilt_reqs;
                             }
                         }
@@ -1918,21 +1946,28 @@ impl App {
                                     &committed_paragraphs,
                                 );
                             page.doc.tabs[tab_idx] = updated_tab.clone();
-                            // Rebuild next queued batch against the updated tab coordinates too!
+                            // Rebuild next queued batch (paragraphs AND table_ops) against updated tab!
                             if let Some(next_q) = page.flush_state.queued.first_mut() {
                                 let (fresh_base, reanchored_target) = reanchor_paragraphs_to_tab(
                                     &next_q.base_paragraphs,
                                     &next_q.target_paragraphs,
                                     &updated_tab,
                                 );
+                                let reanchored_table_ops = reanchor_table_ops_to_tab(
+                                    &next_q.base_paragraphs,
+                                    &fresh_base,
+                                    &next_q.table_ops,
+                                    &updated_tab,
+                                );
                                 next_q.requests = build_surgical_batch_requests(
                                     &fresh_base,
                                     &reanchored_target,
-                                    &next_q.table_ops,
+                                    &reanchored_table_ops,
                                     Some(&updated_tab.tab_id),
                                 );
                                 next_q.base_paragraphs = fresh_base;
                                 next_q.target_paragraphs = reanchored_target;
+                                next_q.table_ops = reanchored_table_ops;
                             }
                             norm
                         } else {
@@ -2656,8 +2691,8 @@ impl App {
                         let remote_parsed = ParsedDocument::from_google_doc(&remote_doc);
                         if let ActiveView::Doc(page) = &mut self.active_view {
                             page.doc.revision_id = remote_parsed.revision_id.clone();
-                            // Item 18: re-anchor the parked failed batch onto `remote_doc`'s fresh
-                            // coordinates BEFORE ForceSave so requests never use stale indices!
+                            // Item 18 + Wave 6 #2: re-anchor the parked failed batch (paragraphs
+                            // AND table_ops) onto `remote_doc`'s fresh coordinates BEFORE ForceSave!
                             if let Some((ref mut failed, _)) = page.flush_state.failed_batch {
                                 if let Some(rtab) = remote_parsed.tabs.get(failed.tab_idx) {
                                     let (fresh_base, reanchored_target) =
@@ -2666,14 +2701,21 @@ impl App {
                                             &failed.target_paragraphs,
                                             rtab,
                                         );
+                                    let reanchored_table_ops = reanchor_table_ops_to_tab(
+                                        &failed.base_paragraphs,
+                                        &fresh_base,
+                                        &failed.table_ops,
+                                        rtab,
+                                    );
                                     failed.requests = build_surgical_batch_requests(
                                         &fresh_base,
                                         &reanchored_target,
-                                        &failed.table_ops,
+                                        &reanchored_table_ops,
                                         Some(&rtab.tab_id),
                                     );
                                     failed.base_paragraphs = fresh_base;
                                     failed.target_paragraphs = reanchored_target;
+                                    failed.table_ops = reanchored_table_ops;
                                 }
                             }
                         }
@@ -5176,20 +5218,15 @@ impl App {
                 }
                 KeyCode::Char('n') => {
                     if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                        if let Some(c) = sheet.selected_comment() {
-                            let total = 1 + c.replies.iter().filter(|r| !r.deleted).count();
-                            sheet.comments_sidebar.selected_msg_idx =
-                                (sheet.comments_sidebar.selected_msg_idx + 1) % total.max(1);
+                        if let Some(c) = sheet.selected_comment().cloned() {
+                            sheet.comments_sidebar.step_message(&c, true);
                         }
                     }
                 }
                 KeyCode::Char('p') => {
                     if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                        if let Some(c) = sheet.selected_comment() {
-                            let total =
-                                (1 + c.replies.iter().filter(|r| !r.deleted).count()).max(1);
-                            sheet.comments_sidebar.selected_msg_idx =
-                                (sheet.comments_sidebar.selected_msg_idx + total - 1) % total;
+                        if let Some(c) = sheet.selected_comment().cloned() {
+                            sheet.comments_sidebar.step_message(&c, false);
                         }
                     }
                 }
@@ -6224,18 +6261,20 @@ impl App {
         tokio::spawn(async move {
             match clients.drive.create_file(&title, kind).await {
                 Ok(file) => {
+                    let mut warning = None;
                     if kind == FileKind::Doc && !initial_markdown.trim().is_empty() {
                         let reqs = markdown_to_initial_doc_requests(&initial_markdown);
                         if !reqs.is_empty() {
                             if let Err(err) = clients.docs.batch_update(&file.id, None, reqs).await
                             {
-                                let _ = tx.send(BgEvent::ApiError(format!(
-                                    "Created doc, but initial Markdown failed: {err}"
-                                )));
+                                warning = Some(format!(
+                                    "Created \"{}\", but initial Markdown failed: {err}",
+                                    file.name
+                                ));
                             }
                         }
                     }
-                    let _ = tx.send(BgEvent::FileCreated(file));
+                    let _ = tx.send(BgEvent::FileCreated { file, warning });
                 }
                 Err(err) => {
                     let _ = tx.send(BgEvent::ApiError(format!("Create failed: {err:#}")));
