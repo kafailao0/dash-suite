@@ -162,6 +162,8 @@ pub enum DocBlock {
     Table {
         rows: Vec<Vec<TableCellAst>>,
         col_count: usize,
+        /// Stable table identity (initial `start_index` on parse) preserved across edits above the table.
+        stable_id: i64,
         start_index: i64,
         end_index: i64,
     },
@@ -759,10 +761,12 @@ fn parse_table(
         rows.push(cells);
     }
 
+    let table_start = elem.start_index.unwrap_or(0);
     DocBlock::Table {
         rows,
         col_count: col_count.max(1),
-        start_index: elem.start_index.unwrap_or(0),
+        stable_id: table_start,
+        start_index: table_start,
         end_index: elem.end_index.unwrap_or(0),
     }
 }

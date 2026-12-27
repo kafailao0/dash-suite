@@ -20,12 +20,15 @@ pub fn utf16_len(s: &str) -> i64 {
     s.encode_utf16().count() as i64
 }
 
-/// Atomic 1-UTF-16-unit inline element stored alongside an [`EditableParagraph`].
+/// Atomic inline element stored alongside an [`EditableParagraph`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum AtomicInlineKind {
     SmartChip(SmartChipKind),
     FootnoteRef(String),
     InlineImage(InlineImageAst),
+    /// Read-only inline suggested insertion (`SUGGESTIONS_INLINE`) preserved with exact UTF-16
+    /// length so edits after a suggestion never drift in server UTF-16 coordinates!
+    SuggestedInsertion(String),
 }
 
 impl AtomicInlineKind {
@@ -55,6 +58,7 @@ impl AtomicInlineKind {
                     "[image]".to_string()
                 }
             }
+            Self::SuggestedInsertion(t) => t.clone(),
         }
     }
 
@@ -63,6 +67,14 @@ impl AtomicInlineKind {
             Self::SmartChip(_) => "chip",
             Self::FootnoteRef(_) => "footnote",
             Self::InlineImage(_) => "image",
+            Self::SuggestedInsertion(_) => "suggested edit",
+        }
+    }
+
+    pub fn utf16_len(&self) -> i64 {
+        match self {
+            Self::SmartChip(_) | Self::FootnoteRef(_) | Self::InlineImage(_) => 1,
+            Self::SuggestedInsertion(t) => utf16_len(t),
         }
     }
 
@@ -71,6 +83,17 @@ impl AtomicInlineKind {
             Self::SmartChip(k) => InlineSpan::SmartChip(k.clone()),
             Self::FootnoteRef(n) => InlineSpan::FootnoteRef(n.clone()),
             Self::InlineImage(i) => InlineSpan::InlineImage(i.clone()),
+            Self::SuggestedInsertion(t) => InlineSpan::Text {
+                text: t.clone(),
+                bold: false,
+                italic: false,
+                underline: false,
+                strikethrough: false,
+                code: false,
+                link_url: None,
+                fg_color: None,
+                suggestion: SuggestionKind::Insertion,
+            },
         }
     }
 }
@@ -207,8 +230,17 @@ impl EditableParagraph {
                     suggestion,
                     ..
                 } => {
-                    // In Direct mode, suggested insertions aren't committed base text
+                    // In Direct mode, `documents.get?suggestionsViewMode=SUGGESTIONS_INLINE`
+                    // includes suggested insertions in the server UTF-16 index space — preserve
+                    // them as read-only atomic sentinels with their exact UTF-16 length!
                     if *suggestion == SuggestionKind::Insertion {
+                        if !t.is_empty() {
+                            text.push(ATOMIC_SENTINEL);
+                            atomics.push(AtomicInlineElement {
+                                char_pos: start_char,
+                                kind: AtomicInlineKind::SuggestedInsertion(t.clone()),
+                            });
+                        }
                         continue;
                     }
                     text.push_str(t);
@@ -272,6 +304,39 @@ impl EditableParagraph {
 
     pub fn atomic_at(&self, char_pos: usize) -> Option<&AtomicInlineElement> {
         self.atomics.iter().find(|a| a.char_pos == char_pos)
+    }
+
+    /// Exact server UTF-16 length of a single character index in `self.text` (accounting for
+    /// multi-UTF-16 `SuggestedInsertion` atomic sentinels as well as 1-UTF-16 chips/images!).
+    pub fn char_utf16_len(&self, char_idx: usize, ch: char) -> i64 {
+        if ch == ATOMIC_SENTINEL {
+            self.atomic_at(char_idx)
+                .map(|a| a.kind.utf16_len())
+                .unwrap_or(1)
+        } else {
+            ch.len_utf16() as i64
+        }
+    }
+
+    /// Exact server UTF-16 length of `self.text` (excluding trailing mandatory `\n`).
+    pub fn total_utf16_len(&self) -> i64 {
+        self.text
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| self.char_utf16_len(i, ch))
+            .sum()
+    }
+
+    /// Per-character UTF-16 offset table of length `char_len + 1`.
+    pub fn utf16_offsets(&self) -> Vec<i64> {
+        let mut out = Vec::with_capacity(self.text.chars().count() + 1);
+        let mut acc = 0i64;
+        for (i, ch) in self.text.chars().enumerate() {
+            out.push(acc);
+            acc += self.char_utf16_len(i, ch);
+        }
+        out.push(acc);
+        out
     }
 
     /// Shift all inline format spans and atomic positions when inserting `delta` chars at `at_char`.
@@ -510,7 +575,7 @@ impl EditableParagraph {
             && self.bullet_nesting == other.bullet_nesting
             && self.is_quote == other.is_quote
             && self.is_code_block == other.is_code_block
-            && self.char_styles() == other.char_styles()
+            && (self.formats == other.formats || self.char_styles() == other.char_styles())
     }
 }
 
@@ -768,6 +833,264 @@ impl TableStructuralOp {
     }
 }
 
+/// Segment an intra-paragraph text diff around preserved `ATOMIC_SENTINEL` (`\u{FFFC}`) elements
+/// so editing both before and after a SmartChip/Footnote/Image/Suggestion in the same flush NEVER
+/// deletes or clobbers the atomic element, while computing exact server UTF-16 indices!
+fn emit_atomic_safe_text_diff(
+    content_start: i64,
+    content_end: i64,
+    bp: &EditableParagraph,
+    ep: &EditableParagraph,
+    bp_styles: &[CharStyle],
+    tab_id: Option<&str>,
+    reqs: &mut Vec<Value>,
+) -> Vec<CharStyle> {
+    let bp_chars: Vec<char> = bp.text.chars().collect();
+    let ep_chars: Vec<char> = ep.text.chars().collect();
+    let bp_offsets = bp.utf16_offsets();
+
+    // Match preserved atomic sentinels sequentially by `(kind)` so untouched atomics stay anchored!
+    let bp_atom_positions: Vec<(usize, &AtomicInlineKind)> = bp_chars
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c == ATOMIC_SENTINEL)
+        .filter_map(|(i, _)| bp.atomic_at(i).map(|a| (i, &a.kind)))
+        .collect();
+    let ep_atom_positions: Vec<(usize, &AtomicInlineKind)> = ep_chars
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c == ATOMIC_SENTINEL)
+        .filter_map(|(i, _)| ep.atomic_at(i).map(|a| (i, &a.kind)))
+        .collect();
+
+    // Greedily pair matching atomic kinds in order (strictly increasing indices on both sides)
+    let mut matched_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut e_cursor = 0usize;
+    for &(bi, bk) in &bp_atom_positions {
+        if let Some(rel) = ep_atom_positions[e_cursor..]
+            .iter()
+            .position(|&(_, ek)| ek == bk)
+        {
+            let ei = ep_atom_positions[e_cursor + rel].0;
+            matched_pairs.push((bi, ei));
+            e_cursor += rel + 1;
+        }
+    }
+
+    // Build `(bp_seg_start..bp_seg_end, ep_seg_start..ep_seg_end)` segments between matched atomics
+    let mut segs: Vec<((usize, usize), (usize, usize))> =
+        Vec::with_capacity(matched_pairs.len() + 1);
+    let mut prev_b = 0usize;
+    let mut prev_e = 0usize;
+    for &(bi, ei) in &matched_pairs {
+        segs.push(((prev_b, bi), (prev_e, ei)));
+        prev_b = bi + 1;
+        prev_e = ei + 1;
+    }
+    segs.push(((prev_b, bp_chars.len()), (prev_e, ep_chars.len())));
+
+    // Compute per-segment edits (collect descending by UTF-16 offset so earlier segments don't shift later ones!)
+    let mut seg_ops: Vec<(i64, Vec<Value>)> = Vec::new();
+    let mut inherited: Vec<CharStyle> = vec![CharStyle::default(); ep_chars.len()];
+
+    for (seg_idx, &((bs, be), (es, ee))) in segs.iter().enumerate() {
+        let b_slice: String = bp_chars[bs..be].iter().collect();
+        let e_slice: String = ep_chars[es..ee].iter().collect();
+        let b_seg_styles = &bp_styles[bs.min(bp_styles.len())..be.min(bp_styles.len())];
+
+        if b_slice == e_slice {
+            for k in 0..(ee - es) {
+                inherited[es + k] = b_seg_styles.get(k).cloned().unwrap_or_default();
+            }
+        } else {
+            let (prefix, suffix, _, _, raw_ins) =
+                compute_minimal_utf16_diff_detailed(&b_slice, &e_slice);
+            let del_b_char_start = bs + prefix;
+            let del_b_char_end = be.saturating_sub(suffix);
+            let abs_del_start = content_start + bp_offsets[del_b_char_start];
+            let abs_del_end = (content_start + bp_offsets[del_b_char_end]).min(content_end);
+            let ins_text: String = raw_ins.chars().filter(|&c| c != ATOMIC_SENTINEL).collect();
+
+            let mut op_reqs = Vec::new();
+            if abs_del_end > abs_del_start {
+                op_reqs.push(delete_content_range_req(abs_del_start, abs_del_end, tab_id));
+            }
+            if !ins_text.is_empty() {
+                op_reqs.push(insert_text_req(abs_del_start, &ins_text, tab_id));
+            }
+            if !op_reqs.is_empty() {
+                seg_ops.push((abs_del_start, op_reqs));
+            }
+
+            // Compute inherited styles for this segment, wiring `detect_link_boundary` so typing
+            // right after a link end or at col 0 before a link ALWAYS triggers explicit link clear!
+            let abs_prefix = bs + prefix;
+            let boundary = detect_link_boundary(bp_styles, abs_prefix);
+            let mut inherited_on_ins = if abs_prefix > 0 {
+                bp_styles.get(abs_prefix - 1).cloned().unwrap_or_default()
+            } else {
+                bp_styles.first().cloned().unwrap_or_default()
+            };
+            if boundary.needs_link_clear() && inherited_on_ins.link_url.is_none() {
+                // Force emit_style_diff_requests to emit explicit `fields: "link"` clear on plain runs
+                inherited_on_ins.link_url = Some("__boundary_link__".to_string());
+            }
+
+            let seg_e_len = ee - es;
+            let ins_char_len = seg_e_len.saturating_sub(prefix + suffix);
+            for k in 0..prefix {
+                inherited[es + k] = b_seg_styles.get(k).cloned().unwrap_or_default();
+            }
+            for k in 0..ins_char_len {
+                inherited[es + prefix + k] = inherited_on_ins.clone();
+            }
+            let b_seg_len = b_seg_styles.len();
+            for k in 0..suffix {
+                inherited[es + prefix + ins_char_len + k] = b_seg_styles
+                    .get(b_seg_len.saturating_sub(suffix) + k)
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+
+        // Preserve neutral style on matched atomic sentinel itself
+        if let Some(&(_, ei)) = matched_pairs.get(seg_idx) {
+            inherited[ei] = CharStyle::default();
+        }
+    }
+
+    seg_ops.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, r) in seg_ops {
+        reqs.extend(r);
+    }
+
+    inherited
+}
+
+/// Shift a `TableStructuralOp`'s anchor index by `delta` UTF-16 code units.
+fn shift_table_op(op: &TableStructuralOp, delta: i64) -> TableStructuralOp {
+    if delta == 0 {
+        return op.clone();
+    }
+    match op {
+        TableStructuralOp::InsertRowBelow {
+            table_start_index,
+            row_index,
+            col_index,
+        } => TableStructuralOp::InsertRowBelow {
+            table_start_index: (*table_start_index + delta).max(1),
+            row_index: *row_index,
+            col_index: *col_index,
+        },
+        TableStructuralOp::InsertRowAbove {
+            table_start_index,
+            row_index,
+            col_index,
+        } => TableStructuralOp::InsertRowAbove {
+            table_start_index: (*table_start_index + delta).max(1),
+            row_index: *row_index,
+            col_index: *col_index,
+        },
+        TableStructuralOp::DeleteRow {
+            table_start_index,
+            row_index,
+            col_index,
+        } => TableStructuralOp::DeleteRow {
+            table_start_index: (*table_start_index + delta).max(1),
+            row_index: *row_index,
+            col_index: *col_index,
+        },
+        TableStructuralOp::InsertColRight {
+            table_start_index,
+            row_index,
+            col_index,
+        } => TableStructuralOp::InsertColRight {
+            table_start_index: (*table_start_index + delta).max(1),
+            row_index: *row_index,
+            col_index: *col_index,
+        },
+        TableStructuralOp::InsertColLeft {
+            table_start_index,
+            row_index,
+            col_index,
+        } => TableStructuralOp::InsertColLeft {
+            table_start_index: (*table_start_index + delta).max(1),
+            row_index: *row_index,
+            col_index: *col_index,
+        },
+        TableStructuralOp::DeleteCol {
+            table_start_index,
+            row_index,
+            col_index,
+        } => TableStructuralOp::DeleteCol {
+            table_start_index: (*table_start_index + delta).max(1),
+            row_index: *row_index,
+            col_index: *col_index,
+        },
+        TableStructuralOp::MergeCells {
+            table_start_index,
+            row_index,
+            col_index,
+            row_span,
+            col_span,
+        } => TableStructuralOp::MergeCells {
+            table_start_index: (*table_start_index + delta).max(1),
+            row_index: *row_index,
+            col_index: *col_index,
+            row_span: *row_span,
+            col_span: *col_span,
+        },
+        TableStructuralOp::UnmergeCells {
+            table_start_index,
+            row_index,
+            col_index,
+            row_span,
+            col_span,
+        } => TableStructuralOp::UnmergeCells {
+            table_start_index: (*table_start_index + delta).max(1),
+            row_index: *row_index,
+            col_index: *col_index,
+            row_span: *row_span,
+            col_span: *col_span,
+        },
+        TableStructuralOp::InsertTable { index, rows, cols } => TableStructuralOp::InsertTable {
+            index: (*index + delta).max(1),
+            rows: *rows,
+            cols: *cols,
+        },
+    }
+}
+
+fn table_op_anchor(op: &TableStructuralOp) -> i64 {
+    match op {
+        TableStructuralOp::InsertRowBelow {
+            table_start_index, ..
+        }
+        | TableStructuralOp::InsertRowAbove {
+            table_start_index, ..
+        }
+        | TableStructuralOp::DeleteRow {
+            table_start_index, ..
+        }
+        | TableStructuralOp::InsertColRight {
+            table_start_index, ..
+        }
+        | TableStructuralOp::InsertColLeft {
+            table_start_index, ..
+        }
+        | TableStructuralOp::DeleteCol {
+            table_start_index, ..
+        }
+        | TableStructuralOp::MergeCells {
+            table_start_index, ..
+        }
+        | TableStructuralOp::UnmergeCells {
+            table_start_index, ..
+        } => *table_start_index,
+        TableStructuralOp::InsertTable { index, .. } => *index,
+    }
+}
+
 /// Generate minimal, descending-UTF-16-index `docs.batchUpdate` requests between `base` and
 /// `edited` paragraphs, leaving untouched paragraphs and opaque elements completely unmodified.
 pub fn build_surgical_batch_requests(
@@ -780,10 +1103,41 @@ pub fn build_surgical_batch_requests(
         base.iter().map(|p| (p.key.as_str(), p)).collect();
     let edited_keys: HashSet<&str> = edited.iter().map(|p| p.key.as_str()).collect();
 
-    // Collect anchored operations keyed by `(descending_anchor_index, priority)` so earlier edits
-    // never shift the indices of subsequent operations in the same batch!
-    // Priority ordering at the same anchor: newly inserted paragraphs (higher priority = emitted
-    // FIRST at that index before modifying/deleting the paragraph ending at `anchor_index`).
+    // Segment end index for top-level body (Google Docs rejects `insertText` at `>= segment_end_index`!)
+    let top_segment_end = base
+        .iter()
+        .filter(|p| p.table_cell.is_none())
+        .filter_map(|p| p.orig_end_index)
+        .max()
+        .unwrap_or(1);
+    let first_top_start = base
+        .iter()
+        .filter(|p| p.table_cell.is_none())
+        .filter_map(|p| p.orig_start_index)
+        .min()
+        .unwrap_or(1)
+        .max(1);
+
+    // Track per-cell segment end index so `Enter`/`o`/`O` inside a table cell inserts strictly `< cell_end`!
+    let mut cell_segment_ends: HashMap<(usize, usize, usize), i64> = HashMap::new();
+    for bp in base {
+        if let Some((tb, _, r, c)) = bp.table_cell {
+            if let Some(e) = bp.orig_end_index {
+                let entry = cell_segment_ends.entry((tb, r, c)).or_insert(e);
+                *entry = (*entry).max(e);
+            }
+        }
+    }
+
+    // Track UTF-16 delta events `(anchor_index, is_insertion, delta)` so trailing `table_ops`
+    // shift cleanly when text edits precede a table in the same batch!
+    let mut delta_events: Vec<(i64, bool, i64)> = Vec::new();
+
+    // Collect anchored operations keyed by `(descending_anchor_index, priority)`:
+    // priority 1 = existing-paragraph edit/delete at `anchor_index`
+    // priority 0 = newly inserted paragraph BEFORE `anchor_index`
+    // Sorting descending by `(anchor_index, priority)` executes priority 1 BEFORE priority 0 at
+    // the same index so inserting a paragraph before `X` NEVER shifts an edit/delete at `X`!
     let mut ops_by_index: Vec<(i64, u8, Vec<Value>)> = Vec::new();
 
     // 1. Deleted base paragraphs (top-level only; table cells keep their mandatory newline)
@@ -792,6 +1146,7 @@ pub fn build_surgical_batch_requests(
             if let (Some(s), Some(e)) = (bp.orig_start_index, bp.orig_end_index) {
                 if e > s && s >= 1 {
                     ops_by_index.push((s, 1, vec![delete_content_range_req(s, e, tab_id)]));
+                    delta_events.push((s, false, -(e - s)));
                 }
             }
         }
@@ -813,54 +1168,26 @@ pub fn build_surgical_batch_requests(
         let bp_styles = bp.char_styles();
         let ep_styles = ep.char_styles();
 
-        // Track inherited style for every char in `ep.text` right after text diff executes!
+        // Track inherited style for every char in `ep.text` right after atomic-safe text diff!
         let mut inherited_styles: Vec<CharStyle> = if bp.text == ep.text {
             bp_styles.clone()
         } else {
-            let (prefix, suffix, del_start, del_end, raw_ins) =
-                compute_minimal_utf16_diff_detailed(&bp.text, &ep.text);
-            // Strip any stray ATOMIC_SENTINEL from inserted text (never send raw U+FFFC to Docs)
-            let ins_text: String = raw_ins.chars().filter(|&c| c != ATOMIC_SENTINEL).collect();
-            let abs_del_start = content_start + del_start;
-            let abs_del_end = (content_start + del_end).min(content_end);
-            if abs_del_end > abs_del_start {
-                reqs.push(delete_content_range_req(abs_del_start, abs_del_end, tab_id));
-            }
-            if !ins_text.is_empty() {
-                reqs.push(insert_text_req(abs_del_start, &ins_text, tab_id));
-            }
-
-            // Compute what style Google Docs inherits on each character after insertText
-            let boundary = detect_link_boundary(&bp_styles, prefix);
-            let inherited_on_ins = if prefix > 0 {
-                bp_styles.get(prefix - 1).cloned().unwrap_or_default()
-            } else {
-                let _ = boundary;
-                bp_styles.first().cloned().unwrap_or_default()
-            };
-
-            let ep_len = ep.char_len();
-            let ins_char_len = ep_len.saturating_sub(prefix + suffix);
-            let mut inh = Vec::with_capacity(ep_len);
-            for i in 0..prefix {
-                inh.push(bp_styles.get(i).cloned().unwrap_or_default());
-            }
-            for _ in 0..ins_char_len {
-                inh.push(inherited_on_ins.clone());
-            }
-            let bp_len = bp_styles.len();
-            for i in 0..suffix {
-                inh.push(
-                    bp_styles
-                        .get(bp_len.saturating_sub(suffix) + i)
-                        .cloned()
-                        .unwrap_or_default(),
-                );
-            }
-            inh
+            emit_atomic_safe_text_diff(
+                content_start,
+                content_end,
+                bp,
+                ep,
+                &bp_styles,
+                tab_id,
+                &mut reqs,
+            )
         };
 
-        let clean_ep_utf16 = utf16_len(&ep.text);
+        let clean_ep_utf16 = ep.total_utf16_len();
+        let bp_utf16 = bp.total_utf16_len();
+        if clean_ep_utf16 != bp_utf16 {
+            delta_events.push((content_start, false, clean_ep_utf16 - bp_utf16));
+        }
         let new_para_end = content_start + clean_ep_utf16 + 1;
 
         // Heading style change
@@ -924,9 +1251,10 @@ pub fn build_surgical_batch_requests(
 
         // Inline formatting diff (code FIRST, then bold/italic/strikethrough/link, explicit clears!)
         if inherited_styles != ep_styles {
-            emit_style_diff_requests(
+            let ep_offsets = ep.utf16_offsets();
+            emit_style_diff_requests_with_offsets(
                 content_start,
-                &ep.text,
+                &ep_offsets,
                 &inherited_styles,
                 &ep_styles,
                 tab_id,
@@ -939,35 +1267,80 @@ pub fn build_surgical_batch_requests(
         }
     }
 
-    // 3. Newly inserted paragraphs — group consecutive new paragraphs sharing the same anchor so
-    //    multi-paragraph insertions preserve EXACT forward order!
-    let mut insertions_by_anchor: HashMap<i64, Vec<&EditableParagraph>> = HashMap::new();
-    let mut last_anchor_end = base
-        .last()
-        .and_then(|p| p.orig_end_index)
-        .unwrap_or(1)
-        .max(1);
+    // 3. Newly inserted paragraphs (both top-level AND table-cell paragraphs!)
+    //    Keyed by `(insert_at, is_at_segment_end)` so multi-paragraph groups keep exact order!
+    let mut insertions_by_anchor: HashMap<(i64, bool), Vec<&EditableParagraph>> = HashMap::new();
     for (idx, ep) in edited.iter().enumerate() {
         if base_map.contains_key(ep.key.as_str()) {
-            if let Some(e) = ep.orig_end_index {
-                last_anchor_end = e;
-            }
             continue;
         }
-        // Only insert top-level new paragraphs (table cell structural additions use TableStructuralOp)
-        if ep.table_cell.is_some() {
-            continue;
+        if let Some((tb, _, r, c)) = ep.table_cell {
+            // Table-cell paragraph insertion (`Enter`/`o`/`O` inside a table cell!)
+            let cell_end = cell_segment_ends.get(&(tb, r, c)).copied().unwrap_or(1);
+            let prev_in_cell = edited[..idx]
+                .iter()
+                .rev()
+                .find(|p| {
+                    p.table_cell
+                        .is_some_and(|(b, _, rr, cc)| b == tb && rr == r && cc == c)
+                })
+                .and_then(|p| p.orig_end_index);
+            let next_in_cell = edited[idx + 1..]
+                .iter()
+                .find(|p| {
+                    p.table_cell
+                        .is_some_and(|(b, _, rr, cc)| b == tb && rr == r && cc == c)
+                })
+                .and_then(|p| p.orig_start_index);
+            let (insert_at, at_end) = if let Some(prev_e) = prev_in_cell {
+                (prev_e.max(1), prev_e >= cell_end)
+            } else if let Some(next_s) = next_in_cell {
+                (next_s.max(1), false)
+            } else {
+                continue;
+            };
+            insertions_by_anchor
+                .entry((insert_at, at_end))
+                .or_default()
+                .push(ep);
+        } else {
+            // Top-level paragraph insertion:
+            // - If there's a preceding top-level base paragraph, insert after its `orig_end_index`
+            // - Otherwise (inserting BEFORE paragraph 0, e.g. `O` on line 1!), insert at `first_top_start`!
+            let prev_top_end = edited[..idx]
+                .iter()
+                .rev()
+                .filter(|p| p.table_cell.is_none())
+                .find_map(|p| p.orig_end_index);
+            let (insert_at, at_end) = match prev_top_end {
+                Some(pe) => (pe.max(1), pe >= top_segment_end),
+                None => (first_top_start, false),
+            };
+            insertions_by_anchor
+                .entry((insert_at, at_end))
+                .or_default()
+                .push(ep);
         }
-        let insert_at = edited[..idx]
-            .iter()
-            .rev()
-            .find_map(|p| p.orig_end_index)
-            .unwrap_or(last_anchor_end)
-            .max(1);
-        insertions_by_anchor.entry(insert_at).or_default().push(ep);
     }
 
-    for (insert_at, group) in insertions_by_anchor {
+    for ((insert_at, at_end), group) in insertions_by_anchor {
+        // Check boundary style of the paragraph right before/at `insert_at` so links & inline
+        // styles NEVER bleed onto newly inserted plain runs!
+        let boundary_style = base
+            .iter()
+            .find(|bp| {
+                bp.orig_end_index == Some(insert_at) || bp.orig_start_index == Some(insert_at)
+            })
+            .map(|bp| {
+                let st = bp.char_styles();
+                if bp.orig_end_index == Some(insert_at) {
+                    st.last().cloned().unwrap_or_default()
+                } else {
+                    st.first().cloned().unwrap_or_default()
+                }
+            })
+            .unwrap_or_default();
+
         let mut reqs = Vec::new();
         let mut running_offset = 0i64;
         for ep in group {
@@ -975,10 +1348,21 @@ pub fn build_surgical_batch_requests(
             let p_start = insert_at + running_offset;
             let text_utf16 = utf16_len(&clean_text);
 
-            // Keep '\n' split separate from text insertion + link-clearing to prevent link bleed!
-            reqs.push(insert_text_req(p_start, "\n", tab_id));
-            if !clean_text.is_empty() {
-                reqs.push(insert_text_req(p_start, &clean_text, tab_id));
+            // When appending at the very end of a body/cell segment (`at_end == true`), insert
+            // `"\n"` at `p_start - 1` (strictly `< segment_end_index` to avoid HTTP 400!) and then
+            // insert the new paragraph text at `p_start`!
+            if at_end {
+                let split_idx = (p_start - 1).max(1);
+                reqs.push(insert_text_req(split_idx, "\n", tab_id));
+                if !clean_text.is_empty() {
+                    reqs.push(insert_text_req(p_start, &clean_text, tab_id));
+                }
+            } else {
+                // Keep '\n' split separate from text insertion + link-clearing to prevent link bleed!
+                reqs.push(insert_text_req(p_start, "\n", tab_id));
+                if !clean_text.is_empty() {
+                    reqs.push(insert_text_req(p_start, &clean_text, tab_id));
+                }
             }
             let p_end = p_start + text_utf16 + 1;
 
@@ -1005,25 +1389,24 @@ pub fn build_surgical_batch_requests(
                 ));
             }
 
-            // Clear inherited link/bold/italic/strikethrough if plain, or apply explicit formats
-            let target_styles = ep.char_styles();
+            // Explicitly clear any link/bold/italic/strikethrough/code inherited from the adjacent
+            // paragraph at `insert_at`, and apply target formats cleanly!
+            let target_styles: Vec<CharStyle> = ep
+                .text
+                .chars()
+                .zip(ep.char_styles())
+                .filter_map(|(ch, st)| (ch != ATOMIC_SENTINEL).then_some(st))
+                .collect();
             if !clean_text.is_empty() {
-                // Start from clean neutral style assumption, explicitly clearing link on plain runs
-                // and applying inline formats (code BEFORE bold/italic/strikethrough/link!)
-                let blank_inherited = vec![
-                    CharStyle {
-                        bold: false,
-                        italic: false,
-                        strikethrough: false,
-                        code: ep.is_code_block,
-                        link_url: None,
-                    };
-                    target_styles.len()
-                ];
+                let mut inherited_base = boundary_style.clone();
+                if ep.is_code_block {
+                    inherited_base.code = true;
+                }
+                let inherited_vec = vec![inherited_base; target_styles.len()];
                 emit_style_diff_requests(
                     p_start,
                     &clean_text,
-                    &blank_inherited,
+                    &inherited_vec,
                     &target_styles,
                     tab_id,
                     &mut reqs,
@@ -1043,26 +1426,34 @@ pub fn build_surgical_batch_requests(
                     "BULLET_DISC_CIRCLE_SQUARE"
                 };
                 reqs.push(create_bullets_req(p_start, p_end + extra, preset, tab_id));
-                // Note: Docs consumes leading `\t` tabs during createParagraphBullets, so final
-                // length delta in the document stays `text_utf16 + 1`.
             }
 
             running_offset += text_utf16 + 1;
+        }
+        if running_offset > 0 {
+            delta_events.push((insert_at, true, running_offset));
         }
         if !reqs.is_empty() {
             ops_by_index.push((insert_at, 0, reqs));
         }
     }
 
-    // Sort descending by index (and insertions at an anchor index run BEFORE edits to the earlier
-    // paragraph ending at that index!).
-    ops_by_index.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    // Sort descending by `(anchor_index, priority)`: at the SAME index, existing-paragraph
+    // edits/deletes (priority 1) execute BEFORE insertions right before that index (priority 0)!
+    ops_by_index.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
     let mut flat: Vec<Value> = ops_by_index.into_iter().flat_map(|(_, _, r)| r).collect();
 
-    // Append explicit table structural ops at the end
+    // Append explicit table structural ops at the end, shifted by any preceding text/insert/delete
+    // UTF-16 deltas so `table_start_index` / `InsertTable.index` is NEVER stale!
     for op in table_ops {
-        flat.push(op.to_batch_request(tab_id));
+        let anchor = table_op_anchor(op);
+        let shift: i64 = delta_events
+            .iter()
+            .filter(|&&(ev_a, is_ins, _)| ev_a < anchor || (is_ins && ev_a <= anchor))
+            .map(|&(_, _, d)| d)
+            .sum();
+        flat.push(shift_table_op(op, shift).to_batch_request(tab_id));
     }
 
     flat
@@ -1081,10 +1472,6 @@ fn emit_style_diff_requests(
 ) {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len().min(inherited.len()).min(target.len());
-    if n == 0 {
-        return;
-    }
-
     let mut utf16_offsets = Vec::with_capacity(n + 1);
     let mut acc = 0i64;
     for &ch in &chars[..n] {
@@ -1092,6 +1479,32 @@ fn emit_style_diff_requests(
         acc += ch.len_utf16() as i64;
     }
     utf16_offsets.push(acc);
+    emit_style_diff_requests_with_offsets(
+        content_start,
+        &utf16_offsets,
+        inherited,
+        target,
+        tab_id,
+        reqs,
+    );
+}
+
+fn emit_style_diff_requests_with_offsets(
+    content_start: i64,
+    utf16_offsets: &[i64],
+    inherited: &[CharStyle],
+    target: &[CharStyle],
+    tab_id: Option<&str>,
+    reqs: &mut Vec<Value>,
+) {
+    let n = utf16_offsets
+        .len()
+        .saturating_sub(1)
+        .min(inherited.len())
+        .min(target.len());
+    if n == 0 {
+        return;
+    }
 
     // Track chars where code changed to `true` (so bold is re-asserted afterwards if needed!)
     let mut code_turned_on = vec![false; n];
@@ -1829,7 +2242,7 @@ pub fn compute_post_save_paragraphs(
         if bp.bullet_nesting != ep.bullet_nesting && ep.bullet_nesting > 0 {
             return None;
         }
-        let delta = utf16_len(&ep.text) - utf16_len(&bp.text);
+        let delta = ep.total_utf16_len() - bp.total_utf16_len();
         if delta != 0 {
             events.push((s, false, delta));
         }
@@ -1837,9 +2250,11 @@ pub fn compute_post_save_paragraphs(
     }
 
     // 3. Newly inserted top-level paragraphs (exact same anchor resolution as `build_surgical_batch_requests`)
-    let mut last_anchor_end = base
-        .last()
-        .and_then(|p| p.orig_end_index)
+    let first_top_start = base
+        .iter()
+        .filter(|p| p.table_cell.is_none())
+        .filter_map(|p| p.orig_start_index)
+        .min()
         .unwrap_or(1)
         .max(1);
     let mut insertion_offsets: HashMap<usize, (i64, i64, i64)> = HashMap::new();
@@ -1847,9 +2262,6 @@ pub fn compute_post_save_paragraphs(
 
     for (idx, ep) in edited.iter().enumerate() {
         if base_map.contains_key(ep.key.as_str()) {
-            if let Some(e) = ep.orig_end_index {
-                last_anchor_end = e;
-            }
             continue;
         }
         if ep.table_cell.is_some() {
@@ -1861,8 +2273,9 @@ pub fn compute_post_save_paragraphs(
         let insert_at = edited[..idx]
             .iter()
             .rev()
+            .filter(|p| p.table_cell.is_none())
             .find_map(|p| p.orig_end_index)
-            .unwrap_or(last_anchor_end)
+            .unwrap_or(first_top_start)
             .max(1);
         let clean_text: String = ep.text.chars().filter(|&c| c != ATOMIC_SENTINEL).collect();
         let para_utf16 = utf16_len(&clean_text) + 1;
@@ -1913,6 +2326,59 @@ pub fn compute_post_save_paragraphs(
         out.push(updated);
     }
     Some(out)
+}
+
+/// Re-anchor a queued or failed batch's `target_paragraphs` onto a fresh post-save / remote
+/// [`ParsedDocTab`] so queued batches and `ForceSave` NEVER dispatch stale UTF-16 coordinates!
+pub fn reanchor_paragraphs_to_tab(
+    old_base: &[EditableParagraph],
+    target: &[EditableParagraph],
+    fresh_tab: &ParsedDocTab,
+) -> (Vec<EditableParagraph>, Vec<EditableParagraph>) {
+    let fresh = extract_editable_paragraphs(fresh_tab);
+    if fresh.is_empty() {
+        return (old_base.to_vec(), target.to_vec());
+    }
+    let old_base_map: HashMap<&str, &EditableParagraph> =
+        old_base.iter().map(|p| (p.key.as_str(), p)).collect();
+    let mut used = vec![false; fresh.len()];
+    let mut reanchored = Vec::with_capacity(target.len());
+    for tp in target {
+        let mut updated = tp.clone();
+        let matched = fresh
+            .iter()
+            .enumerate()
+            .find(|(fi, fp)| !used[*fi] && fp.key == tp.key)
+            .or_else(|| {
+                old_base_map.get(tp.key.as_str()).and_then(|ob| {
+                    let sig = ob.signature();
+                    fresh
+                        .iter()
+                        .enumerate()
+                        .find(|(fi, fp)| !used[*fi] && fp.signature() == sig)
+                })
+            })
+            .or_else(|| {
+                let sig = tp.signature();
+                fresh
+                    .iter()
+                    .enumerate()
+                    .find(|(fi, fp)| !used[*fi] && fp.signature() == sig)
+            });
+        if let Some((fi, fp)) = matched {
+            used[fi] = true;
+            updated.key = fp.key.clone();
+            updated.orig_start_index = fp.orig_start_index;
+            updated.orig_end_index = fp.orig_end_index;
+            updated.table_cell = fp.table_cell;
+        } else {
+            // Pure new insertion: ensure it has no stale coordinates from a prior revision
+            updated.orig_start_index = None;
+            updated.orig_end_index = None;
+        }
+        reanchored.push(updated);
+    }
+    (fresh, reanchored)
 }
 
 #[cfg(test)]
@@ -2221,6 +2687,78 @@ mod tests {
         assert_eq!(
             reqs2[0]["insertText"]["location"]["index"],
             post[401].orig_start_index.unwrap() + 14
+        );
+    }
+
+    #[test]
+    fn wave5a_segmented_atomic_diff_and_new_paragraph_edge_cases() {
+        // 1. Editing BOTH before and after an atomic chip MUST NOT delete the chip!
+        let mut chip_base = mk_para("p:0", &format!("Hi {} ok", ATOMIC_SENTINEL), 1, 8);
+        chip_base.atomics.push(AtomicInlineElement {
+            char_pos: 3,
+            kind: AtomicInlineKind::FootnoteRef("1".into()),
+        });
+        let mut chip_edited = chip_base.clone();
+        chip_edited.text = format!("Hello {} great", ATOMIC_SENTINEL);
+        chip_edited.atomics[0].char_pos = 6;
+        let reqs = build_surgical_batch_requests(&[chip_base], &[chip_edited], &[], None);
+        // No delete range may cover the chip at server index 1 + 3 = 4!
+        for r in &reqs {
+            if let Some(dr) = r.get("deleteContentRange") {
+                let s = dr["range"]["startIndex"].as_i64().unwrap();
+                let e = dr["range"]["endIndex"].as_i64().unwrap();
+                assert!(e <= 4 || s > 4, "chip at index 4 was deleted by {dr}");
+            }
+        }
+
+        // 2. Appending after final paragraph uses `segment_end - 1` (never >= segment_end!)
+        //    and inserting BEFORE paragraph 0 uses index 1 (NOT end of doc!)
+        let p0 = mk_para("p:0", "First", 1, 7);
+        let p1 = mk_para("p:1", "Last", 7, 12);
+        let mut head = EditableParagraph::new_empty("new:head".into(), None);
+        head.text = "BeforeFirst".into();
+        let mut tail = EditableParagraph::new_empty("new:tail".into(), None);
+        tail.text = "AfterLast".into();
+        let reqs_ht = build_surgical_batch_requests(
+            &[p0.clone(), p1.clone()],
+            &[head, p0, p1, tail],
+            &[],
+            None,
+        );
+        // First insertText at tail MUST split at index 11 (`12 - 1`), NOT 12!
+        let first_ins = reqs_ht
+            .iter()
+            .find(|r| r.get("insertText").is_some())
+            .unwrap();
+        assert_eq!(first_ins["insertText"]["location"]["index"], 11);
+        assert_eq!(first_ins["insertText"]["text"], "\n");
+        // Head insertion MUST be at index 1!
+        assert!(reqs_ht
+            .iter()
+            .any(|r| r["insertText"]["location"]["index"] == 1
+                && r["insertText"]["text"] == "BeforeFirst"));
+
+        // 3. Same-index tie-breaker: editing `p:1` (at 7) + inserting before `p:1` (at 7)
+        //    MUST run `p:1`'s edit BEFORE inserting the new paragraph!
+        let p0b = mk_para("p:0", "Alpha", 1, 7);
+        let p1b = mk_para("p:1", "Beta", 7, 12);
+        let mut mid = EditableParagraph::new_empty("new:mid".into(), None);
+        mid.text = "Middle".into();
+        let mut p1b_ed = p1b.clone();
+        p1b_ed.text = "Beta!".into();
+        let reqs_tie =
+            build_surgical_batch_requests(&[p0b.clone(), p1b], &[p0b, mid, p1b_ed], &[], None);
+        let pos_beta = reqs_tie
+            .iter()
+            .position(|r| r["insertText"]["text"] == "!")
+            .expect("edit to p:1");
+        let pos_mid = reqs_tie
+            .iter()
+            .position(|r| r["insertText"]["text"] == "Middle")
+            .expect("insert mid");
+        assert!(
+            pos_beta < pos_mid,
+            "existing para edit at anchor 7 must run BEFORE insertion before anchor 7"
         );
     }
 }

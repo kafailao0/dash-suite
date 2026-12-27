@@ -857,6 +857,7 @@ impl DocPageState {
             self.pane_mode = DocPaneMode::DocSplit;
         }
         self.recompute_comment_views(me);
+        self.invalidate_render_cache();
         if sugg_changed {
             let mut dummy = HyperlinkRegistry::new();
             self.re_render(self.last_render_width, me, &mut dummy);
@@ -1139,13 +1140,21 @@ impl DocPageState {
             );
             let anchors = anchor_comments_to_lines(&self.comments, &draft);
             let mut block_badges: HashMap<usize, Vec<usize>> = HashMap::new();
-            for (idx, c) in self.comments.iter().enumerate() {
-                if c.deleted || c.resolved {
-                    continue;
-                }
-                if let Some(&line_i) = anchors.get(&c.id) {
-                    if let Some(rl) = draft.lines.get(line_i) {
-                        block_badges.entry(rl.block_idx).or_default().push(idx + 1);
+            if self.comment_cfg.base != CommentBaseFilter::Hidden {
+                for (idx, c) in self.comments.iter().enumerate() {
+                    if c.deleted {
+                        continue;
+                    }
+                    if self.comment_cfg.base == CommentBaseFilter::OpenOnly && c.resolved {
+                        continue;
+                    }
+                    if self.comment_cfg.for_you_only && !c.is_for_user(me) {
+                        continue;
+                    }
+                    if let Some(&line_i) = anchors.get(&c.id) {
+                        if let Some(rl) = draft.lines.get(line_i) {
+                            block_badges.entry(rl.block_idx).or_default().push(idx + 1);
+                        }
                     }
                 }
             }
@@ -1366,9 +1375,11 @@ impl DocPageState {
             self.comment_cursor = (self.comment_cursor + n - 1) % n;
         }
         self.comments_sidebar.selected_msg_idx = 0;
+        self.comments_sidebar.msg_explicitly_focused = false;
         if let Some(item) = self.displayed_comments.get(self.comment_cursor).cloned() {
             self.comments_sidebar.expand_thread(&item);
         }
+        self.comments_sidebar.pending_scroll_to_selected = true;
         self.comments_sidebar.scroll_to_thread(self.comment_cursor);
         self.sync_cursor_to_comment(me);
         true
@@ -1997,10 +2008,19 @@ impl DocPageState {
                     } else {
                         chars.len()
                     };
-                    let seg: String = (start..end)
-                        .filter(|&i| rl.selectable_char_mask.get(i).copied().unwrap_or(false))
-                        .map(|i| chars[i])
-                        .collect();
+                    let mut seg = String::new();
+                    let mut crossed_border = false;
+                    for (i, &ch) in chars.iter().enumerate().take(end).skip(start) {
+                        if rl.selectable_char_mask.get(i).copied().unwrap_or(false) {
+                            if crossed_border && !seg.is_empty() && !seg.ends_with(' ') {
+                                seg.push(' ');
+                            }
+                            crossed_border = false;
+                            seg.push(ch);
+                        } else if ch == '│' && !seg.is_empty() {
+                            crossed_border = true;
+                        }
+                    }
                     (rl.source_para_id, seg)
                 }))
             }
@@ -2990,8 +3010,25 @@ fn render_doc_body(
             .get(state.comment_cursor)
             .and_then(|d| d.anchor_order),
     ) {
-        // Build a normalized multi-line window starting at `al` mapping each normalized char back to `(line_idx, char_col)`
-        let win_end = (al + 4).min(state.rendered.lines.len());
+        // Build a normalized multi-line window starting at `al` covering the full source paragraph
+        // (or enough lines for arbitrarily long wrapped quotes without a 4-line cutoff!)
+        let anchor_pid = state
+            .rendered
+            .lines
+            .get(al)
+            .map(|l| l.source_para_id)
+            .unwrap_or(0);
+        let mut win_end = (al + 1).min(state.rendered.lines.len());
+        while win_end < state.rendered.lines.len() {
+            let pid = state.rendered.lines[win_end].source_para_id;
+            if (anchor_pid != 0 && pid == anchor_pid)
+                || (win_end < al + 24 && (anchor_pid == 0 || pid != 0))
+            {
+                win_end += 1;
+            } else {
+                break;
+            }
+        }
         let mut norm_chars: Vec<char> = Vec::new();
         let mut char_map: Vec<(usize, usize)> = Vec::new();
         let mut prev_ws = true;
@@ -3287,9 +3324,28 @@ fn render_doc_body(
                     .add_modifier(Modifier::BOLD);
             }
 
+            // Combining mark (`cw == 0`): append to the previous cell instead of overwriting cur_x!
+            if cw == 0 {
+                if cur_x > text_x {
+                    let prev_x = cur_x - 1;
+                    let mut combined = buf[(prev_x, y)].symbol().to_string();
+                    combined.push(ch);
+                    buf[(prev_x, y)].set_symbol(&combined);
+                }
+                continue;
+            }
+
             let mut s = [0u8; 4];
             let sym = ch.encode_utf8(&mut s);
             buf[(cur_x, y)].set_symbol(sym).set_style(st);
+            // Wide character (`cw == 2`): mark trailing half-cell skipped so prefilled `" "`
+            // on the cursor row never overwrites its right half!
+            if cw == 2 && cur_x + 1 < max_x {
+                buf[(cur_x + 1, y)]
+                    .set_symbol("")
+                    .set_style(st)
+                    .set_skip(true);
+            }
             cur_x += cw as u16;
         }
 

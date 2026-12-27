@@ -398,9 +398,11 @@ impl SheetPageState {
                 % self.displayed_comments.len();
         }
         self.comments_sidebar.selected_msg_idx = 0;
+        self.comments_sidebar.msg_explicitly_focused = false;
         if let Some(dc) = self.displayed_comments.get(self.comment_cursor).cloned() {
             self.comments_sidebar.expand_thread(&dc);
         }
+        self.comments_sidebar.pending_scroll_to_selected = true;
         self.sync_cursor_to_comment(me);
     }
 

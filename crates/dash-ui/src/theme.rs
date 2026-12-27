@@ -425,6 +425,7 @@ pub const fn mocha_to_latte(color: Color) -> Color {
         MOCHA_CRUST => LATTE_CRUST,
         // Custom tints
         TINT_SELECTION_BG => LATTE_TINT_SELECTION_BG,
+        Color::Rgb(58, 76, 112) => Color::Rgb(0xc5, 0xd5, 0xf4),
         TINT_DRAFT_BG => LATTE_TINT_DRAFT_BG,
         TINT_DRAFT_UNFOCUSED_BG => LATTE_TINT_DRAFT_UNFOCUSED_BG,
         TINT_DRAFT_FOCUSED_BG => LATTE_TINT_DRAFT_FOCUSED_BG,
@@ -454,6 +455,11 @@ pub const fn mocha_to_latte(color: Color) -> Color {
 /// - `underline_color` is **NEVER** modified (reserved for OSC 8 hyperlink tracking).
 pub fn remap_buffer_to_latte(buf: &mut Buffer) {
     for cell in &mut buf.content {
+        // Never remap Kitty Unicode placeholder cells (`U+10EEEE`), whose `fg` RGB encodes
+        // the 24-bit Kitty image ID!
+        if cell.symbol().contains('\u{10EEEE}') {
+            continue;
+        }
         cell.fg = mocha_to_latte(cell.fg);
         cell.bg = mocha_to_latte(cell.bg);
         // Intentionally do NOT touch cell.underline_color (OSC 8 hyperlink IDs).
@@ -482,6 +488,23 @@ mod tests {
             .set_fg(MOCHA_PEACH)
             .set_bg(TINT_SELECTION_BG);
         buf[(1, 0)].underline_color = Color::Rgb(0, 0, 1);
+
+        // Cell 2: DocPage Visual SELECTION_TINT_BG (58, 76, 112) -> (0xc5, 0xd5, 0xf4)
+        buf[(2, 0)]
+            .set_char('C')
+            .set_fg(MOCHA_TEXT)
+            .set_bg(Color::Rgb(58, 76, 112));
+
+        // Cell 3: Kitty Unicode placeholder cell (must preserve fg image ID untouched!)
+        buf[(3, 0)]
+            .set_symbol("\u{10EEEE}\u{0305}\u{0305}")
+            .set_fg(MOCHA_BLUE)
+            .set_bg(Color::Reset);
+
+        remap_buffer_to_latte(&mut buf);
+
+        assert_eq!(buf[(2, 0)].bg, Color::Rgb(0xc5, 0xd5, 0xf4));
+        assert_eq!(buf[(3, 0)].fg, MOCHA_BLUE);
 
         // Cell 2: Unknown custom RGB values
         let unknown_fg = Color::Rgb(12, 34, 56);

@@ -7,13 +7,13 @@ A Vim-first terminal client for browsing, searching, reading, reviewing, comment
 `gdocs-dash` exclusively uses documented public Google Workspace REST APIs:
 
 - **Google Drive API v3** (`files.*`, `comments.*`, `replies.*`, `permissions.*`, `changes.*`, `about.get`)
-- **Google Docs API v1** (`documents.get` with `includeTabsContent=true` & `suggestionsViewMode=SUGGESTIONS_INLINE`, `documents.batchUpdate` with `writeControl.targetRevisionId`)
-- **Google Sheets API v4** (`spreadsheets.get` with incremental row chunks, `spreadsheets.values:batchUpdate`, `spreadsheets.batchUpdate`)
+- **Google Docs API v1** (`documents.get` with `includeTabsContent=true`, `suggestionsViewMode=SUGGESTIONS_INLINE`, and lightweight `fields=revisionId` sync probes; `documents.batchUpdate` with `writeControl.targetRevisionId`)
+- **Google Sheets API v4** (`spreadsheets.get` with incremental 500-row × 80-col chunks, `spreadsheets.values:batchUpdate`, `spreadsheets.batchUpdate`)
 
 ### Public API Design Notes
-- **Direct Mode Writes**: Docs edits use Direct mode via `docs.batchUpdate` with optimistic revision control (`writeControl.targetRevisionId`). Non-overlapping remote edits auto-rebase cleanly; overlapping edits open a conflict resolution prompt. Existing Google Docs suggestions render read-only inline (`H` toggles clean vs inline-diff view).
-- **Comments Anchoring**: Drive API v3 comments anchor visually to prose/cells via `quotedFileContent` (falling back cleanly to doc-level cards when no text match exists). Creating comments with `c` quotes your Visual selection or active line/cell; `C` creates an unanchored doc-level comment.
-- **Smart Chips**: Person, RichLink, and Date Smart Chips render read-only pills from official API payloads.
+- **Direct Mode Writes**: Docs edits use Direct mode via `docs.batchUpdate` with optimistic revision control (`writeControl.targetRevisionId`). Non-overlapping remote edits auto-rebase via Patience alignment; overlapping edits open a conflict resolution prompt. Existing Google Docs suggestions render read-only inline (toggle clean vs inline-diff view via `C` -> `e` Hide suggested edits).
+- **Comments Anchoring**: Drive API v3 comments anchor visually to prose/cells via `quotedFileContent` (falling back cleanly to doc-level cards when no text match exists). Creating comments with `c` quotes your Visual selection or active paragraph/cell (or doc-level when focused on Comments); `C` opens the live Comment Filter & Sort modal.
+- **Smart Chips**: Person, RichLink, Date, and Dropdown Smart Chips render read-only pills from official API payloads.
 
 ## Google Cloud OAuth Setup
 
@@ -37,8 +37,8 @@ gdocs-dash --login
 # Unified Docs & Sheets dashboard
 gdocs-dash
 
-# Open a specific Google Doc or Sheet directly by URL or ID
-gdocs-dash "https://docs.google.com/document/d/<DOC_ID>/edit"
+# Open a specific Google Doc (optionally at ?tab=t.X) or Sheet directly by URL or ID
+gdocs-dash "https://docs.google.com/document/d/<DOC_ID>/edit?tab=t.0"
 gdocs-dash --doc <DOC_ID>
 gdocs-dash --sheet <SHEET_ID> --gid 0
 
@@ -54,42 +54,46 @@ Press `?` in any view for the searchable contextual help overlay.
 ### Dashboard (`DocList`)
 | Key | Action |
 | --- | --- |
-| `j` / `k`, `gg` / `G`, `Ctrl+d` / `Ctrl+u` | Navigate grouped files (`Needs Attention` / `Recent` / `Snoozed`) |
+| `j` / `k`, `J` / `K`, `u` / `d`, `gg` / `G` | Navigate files & jump between triage sections (`Needs Attention` / `Recent` / `Snoozed`) |
 | `1`–`4`, `Tab` / `Shift+Tab`, `h` / `l` | Switch tabs (`Action & Recent`, `Owned`, `Shared`, `Starred`) |
 | `T` | Cycle type filter (`All → Docs → Sheets`) |
-| `/` / `Esc` | Search Drive / clear active search, or open Exit / Restart modal (`Esc → r` restarts; `SIGUSR1` also restarts cleanly in place) |
-| `o` / `Enter` | Open selected Doc or Sheet in `gdocs-dash` |
-| `O` | Open selected Doc or Sheet in a new `kmux` tab |
-| `n` / `N` | Create new Google Doc / Google Sheet |
-| `s` / `z` / `p` | Star / Snooze locally / Sharing & Permissions modal |
-| `B` / `y` / `r` | Open in browser / Copy link (OSC 52) / Refresh |
+| `/` / `Esc` | Live local filter + Drive remote search or paste Doc/Sheet URL/ID / Clear marks → search → Exit / Restart (`Esc → y` quit, `Esc → r` restart; `SIGUSR1` also restarts cleanly) |
+| `o` / `Enter` | Open selected Doc/Sheet or collapse/expand section header |
+| `O` / `Ctrl+o` | Open in a new `kmux` tab (& mark read) / Convert current pane into true single-file mode |
+| `I` | Open selected Google Doc directly in external `$EDITOR` / Neovim |
+| `x` / `Ctrl+x` / `X` | Mark & advance / Toggle mark all visible / Clear marks |
+| `m` / `*` / `z` | Toggle read/unread / Star / Snooze (`1`–`6`, `z`=∞, `u`=wake) or quick-unsnooze (all batch-capable) |
+| `n` / `N` | Create new Google Doc (with optional initial Markdown) / Google Sheet |
+| `p` / `B` / `y` / `Y` / `R` | Sharing & Permissions / Browser / Copy URL / Copy Markdown `[Title](url)` / Refresh |
 
 ### Google Docs (`DocPage`)
 | Key | Action |
 | --- | --- |
-| `j` / `k` / `h` / `l`, `0` / `$`, `gg` / `G` | Always-on Vim Normal cursor navigation |
-| `v` / `V`, `y` | Visual char/line selection & OSC 52 yank |
-| `t`, `o`, `[` / `]` / `gt` / `gT` | Toggle heading fold / Tabs & Outline modal / switch Doc tabs |
-| `/`, `n` / `N`, `*` / `#` | In-doc search & word-under-cursor search |
-| `Tab` / `Shift+Tab` | Cycle `Doc (split) → Comments (split) → Doc (full-width)` |
-| `c` / `C`, `r` / `e` / `x` | Quoted / doc-level comment; Reply / Edit / Resolve-Reopen in Comments |
-| `f` / `S` / `H` | Cycle comment filter (`Open`, `Open+Resolved`, `For you`, `Hidden`) / Sort / Toggle inline suggestions |
-| `M` / `i` | Enter In-TUI WYSIWYG Vim Editor (Normal / Insert) |
-| `Ctrl+B` / `Ctrl+I` / ``Ctrl+` `` / `Ctrl+K` | Bold / Italic / Inline Code / Link (in Edit Mode) |
-| `Alt+r`/`R`, `Alt+c`/`C`, `Alt+m`/`u` | Structural table row/col insert/delete & merge/unmerge (in Edit Mode) |
-| `Ctrl+S`, `u` / `Ctrl+R` | Save now (idle auto-save also enabled) / Undo & Redo |
-| `z` / `Z`, `O`, `p` | Zoom embedded image / Link Picker (cross-opens Docs & Sheets) / Sharing modal |
+| `h` / `j` / `k` / `l`, `w`/`b`/`e`, `0`/`^`/`$`/`%`, `{`/`}`, `f<ch>`/`;`/`,`, `gg`/`G` | Always-on Vim Normal character cursor navigation (skips UI chrome) |
+| `v` / `V`, `o`, `y` | Char/Line Visual selection, swap ends, clean paragraph yank (OSC 52) |
+| `t`, `o`, `<` / `>` / `gt` / `gT`, `[` / `]` | Fold heading / Tabs & Outline modal / Switch doc sub-tabs / Adjust prose width (±8 cols) |
+| `/`, `n` / `N`, `*` / `#` | Live incremental search & whole-word search under cursor |
+| `Tab` / `Shift+Tab`, `J` / `K` | Cycle `Doc (split) → Comments (split) → Doc (full-width)` / Step comment threads from either column |
+| `C`, `c`, `r` / `i` / `D` / `X` | Comment Filter & Sort modal / New comment / Reply, Edit own, Resolve-Reopen, Delete own |
+| `n` / `p`, `e` / `E`, `t` / `T`, `Enter` | In Comments: step messages, expand long messages, fold thread/all, jump to anchor & focus Doc |
+| `M` / `i` / `I` | In-TUI WYSIWYG Vim Editor (`EDIT · NORMAL` / `EDIT · INSERT`, carries Visual) / External `$EDITOR` multi-tab Markdown sync |
+| `Ctrl+B` / `Ctrl+I` / ``Ctrl+` `` / `Ctrl+K` | Bold / Italic / Inline Code / 2-field Hyperlink modal (Insert & Visual; Markdown auto-triggers also active) |
+| `t` (in Edit Mode) | Contextual 1-key Table Menu (rows/cols/merge/unmerge), merge Visual cells, or Insert Table outside a table |
+| `Ctrl+S`, `Ctrl+Q`, `Ctrl+X`, `u` / `Ctrl+R` | Save or Retry / Discard edit session / Discard failed batch / Burst Undo & Redo |
+| `P` (or `Enter` on image), `O`, `p`, `z`, `R`, `Ctrl+S` (Viewing), `Ctrl+o` | Full-screen Zoom Image Viewer / Link Picker / Share / Snooze / Refresh / Star / Pop out to new `kmux` tab |
 
 ### Google Sheets (`SheetPage`)
 | Key | Action |
 | --- | --- |
-| `h` / `j` / `k` / `l`, `0` / `$`, `gg` / `G` | Vim grid navigation (incremental chunk loading on scroll) |
-| `[` / `]` / `gt` / `gT`, `+` / `R` / `X` | Switch / Add / Rename / Delete worksheet tabs |
-| `i` / `Enter` | Open untruncated floating multi-line cell editor (`Shift+Enter` newline, `Tab`/`Enter` save+move, `Esc` save+stay) |
-| `v`, `y` / `p`, `x` | Visual range / Yank & Paste with automatic relative A1 formula shifting / Clear |
-| `u` / `Ctrl+R`, `Ctrl+S` | Undo & Redo / Flush batched updates now (idle auto-save enabled) |
-| `o` / `D`, `m` / `M`, `E` | Insert/Delete row, Merge/Unmerge range, Edit cell note |
-| `W`, `Tab`, `c` / `C`, `O`, `P` | Toggle wrap / Comments & Notes sidebar / Comment / Link Picker / Sharing modal |
+| `[count] h` / `j` / `k` / `l`, `w`/`b`/`{`/`}`, `0`/`^`/`$`, `gg`/`[n]G`, `:` | Merge-aware Vim grid navigation (skips hidden rows/cols), block jumps & `:` Go-To (`:C34`, `:A1:D10`, `:'Tab'!B2`, `:42`) |
+| `o`, `<` / `>` / `gt` / `gT` | Searchable Worksheet Tabs modal (`a` add, `r` rename, `x` delete w/ confirm) & tab switch |
+| `[` / `]`, `W`, `|`, `=` | Adjust active col width ±4 (Comments: resize split) / Multi-line wrap (up to 4 lines) / Wrapped row dividers / Raw formulas |
+| `M` / `I` | Toggle Viewing ↔ Editing (2-col green rail) / External `$EDITOR` TSV bulk edit |
+| `Enter` / `i` / `a` / `I` / `s` / `F2` | Cell-anchored floating multi-line editor (`Enter` toggles Checkbox / opens Dropdown; `Shift+Enter` NL, `Tab`/`Enter` save+move, `Esc` save+stay, `Ctrl+C` cancel) |
+| `b` / `Ctrl+I` / `Ctrl+K`, `t`, `N` | Format menu (bold/italic/strike/align/fills) / Quick italic / 2-field Link / Table menu (rows/cols/merge/sort/freeze) / Multi-line Cell Note |
+| `v`, `y` / `Y` / `p` / `d` / `x` | Visual range (live Count/Sum/Avg/Min/Max stats) / Yank TSV / Cell deep link (`&range=`) / A1-shifted paste / Cut / Clear |
+| `u` / `Ctrl+R`, `Ctrl+S`, `Ctrl+Q`, `R` | Unified Undo & Redo / Save or Retry (Star in Viewing) / Discard / Refresh from API |
+| `Tab`, `J` / `K`, `C` / `c` / `r` / `i` / `D` / `X`, `O`, `p`, `z`, `Ctrl+o` | Comments sidebar parity / Prioritized Link Picker / Share (Viewing) / Snooze / Pop out to new `kmux` tab |
 
 ## License
 

@@ -184,15 +184,17 @@ pub fn emit_osc8_overlay_with_cursor<W: Write>(
     cursor: Option<(u16, u16)>,
 ) -> io::Result<()> {
     let runs = collect_osc8_runs(buf, hyperlinks);
-    if runs.is_empty() {
-        return Ok(());
+    if !runs.is_empty() {
+        execute!(writer, Hide)?;
+        paint_osc8_runs(writer, buf, &runs)?;
     }
-
-    execute!(writer, Hide)?;
-    paint_osc8_runs(writer, buf, &runs)?;
     match cursor {
         Some((cx, cy)) => execute!(writer, MoveTo(cx, cy), Show)?,
-        None => execute!(writer, Hide)?,
+        None => {
+            if !runs.is_empty() {
+                execute!(writer, Hide)?;
+            }
+        }
     }
     writer.flush()
 }

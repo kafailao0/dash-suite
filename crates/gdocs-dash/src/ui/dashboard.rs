@@ -158,6 +158,7 @@ pub fn build_triage_rows<'a>(
     files: &[DriveFile],
     type_filter: TypeFilter,
     local_filter: Option<&str>,
+    remote_match_ids: &HashSet<String>,
     comment_summaries: &impl Fn(&str) -> CommentSummary,
     comments_lookup: &impl Fn(&str) -> Option<&'a [DriveComment]>,
     state: &AppState,
@@ -178,14 +179,17 @@ pub fn build_triage_rows<'a>(
             continue;
         }
         if let Some(ref needle) = filter_lower {
-            let name_match = file.name.to_ascii_lowercase().contains(needle);
-            let owner_match = file.owner_label().to_ascii_lowercase().contains(needle);
-            let editor_match = file
-                .last_editor_label()
-                .to_ascii_lowercase()
-                .contains(needle);
-            if !name_match && !owner_match && !editor_match {
-                continue;
+            // Preserve Drive API `fullText` remote search matches untouched; filter local items by substring.
+            if !remote_match_ids.contains(&file.id) {
+                let name_match = file.name.to_ascii_lowercase().contains(needle);
+                let owner_match = file.owner_label().to_ascii_lowercase().contains(needle);
+                let editor_match = file
+                    .last_editor_label()
+                    .to_ascii_lowercase()
+                    .contains(needle);
+                if !name_match && !owner_match && !editor_match {
+                    continue;
+                }
             }
         }
 
@@ -387,14 +391,15 @@ fn render_header(area: Rect, buf: &mut Buffer, view: &DashboardView<'_>) {
     for (idx, tab) in DashboardTab::ALL.iter().enumerate() {
         let active = *tab == view.active_tab && view.active_search_query.is_none();
         let c = view.tab_counts[idx];
-        let label = format!(
-            "{} {} (!{} · {} · {})",
-            idx + 1,
-            tab.label(),
-            c.attention,
-            c.open,
-            c.snoozed
-        );
+        let mut parts: Vec<String> = Vec::with_capacity(3);
+        if c.attention > 0 {
+            parts.push(format!("!{}", c.attention));
+        }
+        parts.push(c.open.to_string());
+        if c.snoozed > 0 {
+            parts.push(format!("\u{f04b2}{}", c.snoozed));
+        }
+        let label = format!("{} {} ({})", idx + 1, tab.label(), parts.join(" · "));
         if active {
             spans.extend(rounded_pill_spans(
                 label,
@@ -764,7 +769,7 @@ fn render_file_row(
     let owner_str = format!("\u{f007} {owner_name:<14}  ");
 
     let time_str = if let Some(entry) = snooze {
-        format!("\u{f017} {:<5} ", entry.remaining_label(now))
+        format!("\u{f04b2} {:<5} ", entry.remaining_label(now))
     } else {
         format!("{:>6} ", format_relative_time(file.modified_time, now))
     };
@@ -1161,6 +1166,7 @@ mod tests {
             &files,
             TypeFilter::All,
             None,
+            &HashSet::new(),
             &|id| {
                 if id == "stale" {
                     CommentSummary {
@@ -1218,6 +1224,7 @@ mod tests {
             &files,
             TypeFilter::All,
             None,
+            &HashSet::new(),
             &|_| CommentSummary::default(),
             &|_| None,
             &state,
@@ -1237,6 +1244,7 @@ mod tests {
             &files,
             TypeFilter::All,
             Some("Budget"),
+            &HashSet::new(),
             &|_| CommentSummary::default(),
             &|_| None,
             &state,
@@ -1244,6 +1252,27 @@ mod tests {
             now,
         );
         assert!(search_rows
+            .iter()
+            .any(|r| r.file().is_some_and(|f| f.id == "snoozed")));
+
+        // Remote fullText match whose title does NOT contain the query MUST still appear!
+        let mut remote_ids = HashSet::new();
+        remote_ids.insert("old_forced".to_string());
+        let remote_rows = build_triage_rows(
+            &files,
+            TypeFilter::All,
+            Some("body-only-keyword"),
+            &remote_ids,
+            &|_| CommentSummary::default(),
+            &|_| None,
+            &state,
+            None,
+            now,
+        );
+        assert!(remote_rows
+            .iter()
+            .any(|r| r.file().is_some_and(|f| f.id == "old_forced")));
+        assert!(!remote_rows
             .iter()
             .any(|r| r.file().is_some_and(|f| f.id == "snoozed")));
     }

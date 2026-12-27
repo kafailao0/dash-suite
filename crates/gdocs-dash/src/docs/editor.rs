@@ -288,8 +288,8 @@ pub struct DocEditorState {
     pub active_style: ActiveTypingStyle,
     /// 2-step Backspace/Delete arming state for atomic chips/footnotes/images: `(para_idx, char_pos)`.
     pub armed_atomic_delete: Option<(usize, usize)>,
-    /// Locked table column widths captured when entering Edit Mode (keyed by `table_block_idx`).
-    pub locked_table_col_widths: HashMap<usize, Vec<usize>>,
+    /// Locked table column widths captured when entering Edit Mode (keyed by table `stable_id`).
+    pub locked_table_col_widths: HashMap<i64, Vec<usize>>,
     /// Display-line wrap jump hint: `(para_idx, char_col)` for `gj`/`gk` when populated by renderer.
     pub wrapped_line_map: Vec<(usize, usize, usize)>, // (para_idx, start_char, end_char)
     count_prefix: Option<usize>,
@@ -315,7 +315,7 @@ impl DocEditorState {
         initial_paragraph_idx: usize,
         initial_char_col: usize,
         initial_mode: DocEditorMode,
-        locked_table_col_widths: HashMap<usize, Vec<usize>>,
+        locked_table_col_widths: HashMap<i64, Vec<usize>>,
     ) -> Self {
         let mut paragraphs = extract_editable_paragraphs(tab);
         if paragraphs.is_empty() {
@@ -331,6 +331,21 @@ impl DocEditorState {
         } else {
             initial_char_col.min(max_c.saturating_sub(1))
         };
+        // Clamp Visual anchor_p/anchor_c so carrying Visual from a trailing non-paragraph block never panics!
+        let clamped_mode = match initial_mode {
+            DocEditorMode::VisualChar { anchor_p, anchor_c } => {
+                let ap = anchor_p.min(paragraphs.len() - 1);
+                let ac = anchor_c.min(paragraphs[ap].char_len());
+                DocEditorMode::VisualChar {
+                    anchor_p: ap,
+                    anchor_c: ac,
+                }
+            }
+            DocEditorMode::VisualLine { anchor_p } => DocEditorMode::VisualLine {
+                anchor_p: anchor_p.min(paragraphs.len() - 1),
+            },
+            other => other,
+        };
         let base_paragraphs = paragraphs.clone();
         let mut st = Self {
             tab_idx,
@@ -338,7 +353,7 @@ impl DocEditorState {
             base_paragraphs,
             paragraphs,
             queued_table_ops: Vec::new(),
-            mode: initial_mode,
+            mode: clamped_mode,
             cursor_p,
             cursor_c,
             desired_col: cursor_c,
@@ -707,24 +722,35 @@ pub fn materialize_tab_with_paragraphs(
             DocBlock::Table {
                 rows,
                 col_count,
+                stable_id,
                 start_index,
                 end_index,
             } => {
                 let b_idx = new_blocks.len();
-                // Check if local table edits altered rows/cols count for this block
-                let mut max_r = rows.len();
-                let mut max_c = *col_count;
+                // Derive live `(max_r, max_c)` strictly from remaining `table_cells` when this
+                // table is present in `paragraphs` so locally deleted rows/cols disappear cleanly!
+                let mut live_max_r = 0usize;
+                let mut live_max_c = 0usize;
                 for &(tb, r, c) in table_cells.keys() {
                     if tb == orig_b {
-                        max_r = max_r.max(r + 1);
-                        max_c = max_c.max(c + 1);
+                        live_max_r = live_max_r.max(r + 1);
+                        live_max_c = live_max_c.max(c + 1);
                     }
                 }
+                let max_r = if live_max_r > 0 {
+                    live_max_r
+                } else {
+                    rows.len()
+                };
+                let max_c = if live_max_c > 0 {
+                    live_max_c
+                } else {
+                    *col_count
+                };
                 let mut new_rows: Vec<Vec<TableCellAst>> = Vec::with_capacity(max_r);
                 for r in 0..max_r {
                     let orig_row = rows.get(r);
-                    let cols_in_row = orig_row.map(|rw| rw.len()).unwrap_or(max_c).max(1);
-                    let mut new_cells = Vec::with_capacity(cols_in_row);
+                    let mut new_cells = Vec::with_capacity(max_c.max(1));
                     for c in 0..max_c {
                         if let Some(cell_paras) = table_cells.remove(&(orig_b, r, c)) {
                             let orig_cell = orig_row.and_then(|rw| rw.get(c));
@@ -744,8 +770,20 @@ pub fn materialize_tab_with_paragraphs(
                                 start_index: orig_cell.map(|oc| oc.start_index).unwrap_or(0),
                                 end_index: orig_cell.map(|oc| oc.end_index).unwrap_or(0),
                             });
-                        } else if let Some(orig_cell) = orig_row.and_then(|rw| rw.get(c)) {
-                            new_cells.push(orig_cell.clone());
+                        } else if live_max_r == 0 {
+                            if let Some(orig_cell) = orig_row.and_then(|rw| rw.get(c)) {
+                                new_cells.push(orig_cell.clone());
+                            }
+                        } else {
+                            // Covered placeholder cell inside a live table row
+                            new_cells.push(TableCellAst {
+                                paragraphs: Vec::new(),
+                                row_span: 1,
+                                col_span: 1,
+                                background: None,
+                                start_index: 0,
+                                end_index: 0,
+                            });
                         }
                     }
                     if !new_cells.is_empty() {
@@ -776,6 +814,7 @@ pub fn materialize_tab_with_paragraphs(
                 new_blocks.push(DocBlock::Table {
                     rows: new_rows,
                     col_count: max_c,
+                    stable_id: *stable_id,
                     start_index: new_table_start,
                     end_index: new_table_end,
                 });
@@ -974,7 +1013,7 @@ impl DocEditorState {
             TableStructuralOp::InsertColRight { col_index, .. }
             | TableStructuralOp::InsertColLeft { col_index, .. } => {
                 if let Some(tb) = table_block_idx {
-                    self.locked_table_col_widths.remove(&tb);
+                    self.locked_table_col_widths.clear();
                     let insert_at_col = if matches!(op, TableStructuralOp::InsertColRight { .. }) {
                         col_index + 1
                     } else {
@@ -1027,7 +1066,7 @@ impl DocEditorState {
             }
             TableStructuralOp::DeleteCol { col_index, .. } => {
                 if let Some(tb) = table_block_idx {
-                    self.locked_table_col_widths.remove(&tb);
+                    self.locked_table_col_widths.clear();
                     let col_count = self
                         .paragraphs
                         .iter()
@@ -1148,11 +1187,15 @@ impl DocEditorState {
             }
         }
 
-        // Clear armed atomic delete if this key is NOT Backspace/Delete/x
-        if !matches!(
-            key.code,
-            KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('x') | KeyCode::Char('X')
-        ) {
+        // Clear armed atomic delete if this key is NOT Backspace/Delete/Ctrl+H/x/X
+        let is_ctrl_h_bs =
+            self.mode == DocEditorMode::Insert && ctrl && key.code == KeyCode::Char('h');
+        if !is_ctrl_h_bs
+            && !matches!(
+                key.code,
+                KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('x') | KeyCode::Char('X')
+            )
+        {
             self.armed_atomic_delete = None;
         }
 
@@ -2394,6 +2437,20 @@ impl DocEditorState {
             KeyCode::Char('X') => {
                 let n = self.effective_count();
                 if self.cursor_c > 0 {
+                    let target_idx = self.cursor_c - 1;
+                    // 2-step safety on atomic SmartChip / FootnoteRef / InlineImage / Suggestion!
+                    if n == 1 {
+                        if let Some(atom) = self.paragraphs[self.cursor_p].atomic_at(target_idx) {
+                            let kind_name = atom.kind.kind_name();
+                            if self.armed_atomic_delete != Some((self.cursor_p, target_idx)) {
+                                self.armed_atomic_delete = Some((self.cursor_p, target_idx));
+                                return DocEditorAction::Toast(format!(
+                                    "Press X again to delete {kind_name}"
+                                ));
+                            }
+                            self.armed_atomic_delete = None;
+                        }
+                    }
                     let start = self.cursor_c.saturating_sub(n);
                     self.apply_char_range_op('d', start, self.cursor_c);
                 }
@@ -2790,6 +2847,71 @@ impl DocEditorState {
                             (f, self.cursor_c)
                         } else {
                             (self.cursor_c, f)
+                        };
+                        self.apply_char_range_op(op_ch, s, e);
+                    }
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        let count = self.effective_count();
+                        let start = self.cursor_c.saturating_sub(count);
+                        if start < self.cursor_c {
+                            self.apply_char_range_op(op_ch, start, self.cursor_c);
+                        }
+                    }
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        let count = self.effective_count();
+                        let end = (self.cursor_c + count).min(self.cur_len());
+                        if end > self.cursor_c {
+                            self.apply_char_range_op(op_ch, self.cursor_c, end);
+                        }
+                    }
+                    KeyCode::Char('(') => {
+                        let count = self.effective_count();
+                        let (orig_p, orig_c) = (self.cursor_p, self.cursor_c);
+                        for _ in 0..count {
+                            self.move_sentence(false);
+                        }
+                        let (np, nc) = (self.cursor_p, self.cursor_c);
+                        self.cursor_p = orig_p;
+                        self.cursor_c = orig_c;
+                        if np == orig_p {
+                            self.apply_char_range_op(op_ch, nc.min(orig_c), nc.max(orig_c));
+                        } else {
+                            self.apply_para_range_op(op_ch, np.min(orig_p), np.max(orig_p));
+                        }
+                    }
+                    KeyCode::Char(')') => {
+                        let count = self.effective_count();
+                        let (orig_p, orig_c) = (self.cursor_p, self.cursor_c);
+                        for _ in 0..count {
+                            self.move_sentence(true);
+                        }
+                        let (np, nc) = (self.cursor_p, self.cursor_c);
+                        self.cursor_p = orig_p;
+                        self.cursor_c = orig_c;
+                        if np == orig_p {
+                            self.apply_char_range_op(op_ch, orig_c.min(nc), orig_c.max(nc));
+                        } else {
+                            self.apply_para_range_op(op_ch, orig_p.min(np), orig_p.max(np));
+                        }
+                    }
+                    KeyCode::Char('-') => {
+                        let count = self.effective_count();
+                        let lo = self.cursor_p.saturating_sub(count);
+                        self.apply_para_range_op(op_ch, lo, self.cursor_p);
+                    }
+                    KeyCode::Char('+') => {
+                        let count = self.effective_count();
+                        let hi =
+                            (self.cursor_p + count).min(self.paragraphs.len().saturating_sub(1));
+                        self.apply_para_range_op(op_ch, self.cursor_p, hi);
+                    }
+                    KeyCode::Char('|') => {
+                        let target_col =
+                            self.effective_count().saturating_sub(1).min(self.cur_len());
+                        let (s, e) = if target_col <= self.cursor_c {
+                            (target_col, self.cursor_c)
+                        } else {
+                            (self.cursor_c, target_col)
                         };
                         self.apply_char_range_op(op_ch, s, e);
                     }

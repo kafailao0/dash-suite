@@ -1,4 +1,4 @@
-//! Drive v3 Sharing & Permissions modal (`p` in Dashboard / DocPage, `P` in SheetPage).
+//! Drive v3 Sharing & Permissions modal (`p` in Dashboard / DocPage / SheetPage Viewing mode).
 //!
 //! Features always-visible Add input with comma-separated multi-email batch share,
 //! `Tab`/`Shift+Tab` focus cycling (`AddInput` / `List` / `GeneralAccess`),

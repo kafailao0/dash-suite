@@ -224,6 +224,7 @@ fn render_editable_inline_md(
                     AtomicInlineKind::SmartChip(_) => "CHIP",
                     AtomicInlineKind::FootnoteRef(_) => "FN",
                     AtomicInlineKind::InlineImage(_) => "IMG",
+                    AtomicInlineKind::SuggestedInsertion(_) => "SUGG",
                 };
                 atomic_registry.push(a.kind.clone());
                 out.push_str(&format!("⟦{tag}:{id}⟧"));
@@ -532,6 +533,28 @@ fn parse_inline_recursive(
             }
         }
 
+        // 2b. Bold + Italic `***...***` (must come BEFORE `**` and `*`!)
+        if let Some(after_open) = rest.strip_prefix("***") {
+            if let Some(end_rel) = after_open.find("***") {
+                let inner = &after_open[..end_rel];
+                if !inner.is_empty() {
+                    let mut st = cur_style.clone();
+                    st.bold = true;
+                    st.italic = true;
+                    parse_inline_recursive(
+                        inner,
+                        &st,
+                        atomic_registry,
+                        out_text,
+                        out_styles,
+                        out_atomics,
+                    );
+                    i += 3 + end_rel + 3;
+                    continue;
+                }
+            }
+        }
+
         // 3. Bold `**...**`
         if let Some(after_open) = rest.strip_prefix("**") {
             if let Some(end_rel) = after_open.find("**") {
@@ -701,13 +724,13 @@ fn myers_diff<T: PartialEq>(a: &[T], b: &[T]) -> Vec<DiffStep> {
     steps
 }
 
-/// Diff edited Markdown against `original_tab` via Myers diff and emit minimal `docs.batchUpdate`
-/// requests preserving untouched Smart Chips, headings, nested lists, inline styles, and table cells.
-pub fn diff_markdown_to_batch_requests(
+/// Align edited Markdown against `original_tab` via Myers diff, returning `(base_all, edited_all)`
+/// so callers can either build surgical requests directly or perform a 3-way Patience rebase on conflict!
+pub fn align_markdown_to_editable_paragraphs(
     original_tab: &ParsedDocTab,
     edited_md: &str,
     atomic_registry: &[AtomicInlineKind],
-) -> Vec<Value> {
+) -> (Vec<EditableParagraph>, Vec<EditableParagraph>) {
     let base_all = extract_editable_paragraphs(original_tab);
     let parsed_items = parse_markdown_items(edited_md, atomic_registry);
 
@@ -799,19 +822,54 @@ pub fn diff_markdown_to_batch_requests(
     // Keep original empty spacer paragraphs untouched so exporting/saving doesn't wipe doc spacing
     edited_all.extend(base_empty_top);
 
-    // 2. Align table cells in-place by `(table_idx, r, c)`
+    // 2. Align table cells in-place by `(table_idx, r, c)` without duplicating multi-paragraph cells!
     for (ti, (_tb, orig_cells)) in base_tables.iter().enumerate() {
         if let Some(md_rows) = md_tables.get(ti) {
+            let mut by_rc: std::collections::BTreeMap<(usize, usize), Vec<&EditableParagraph>> =
+                std::collections::BTreeMap::new();
             for cell in orig_cells {
-                let mut updated = cell.clone();
                 if let Some((_, _, r, c)) = cell.table_cell {
-                    if let Some(md_cell) = md_rows.get(r).and_then(|rw| rw.get(c)) {
+                    by_rc.entry((r, c)).or_default().push(cell);
+                }
+            }
+            for ((r, c), cell_paras) in by_rc {
+                if let Some(md_cell) = md_rows.get(r).and_then(|rw| rw.get(c)) {
+                    if cell_paras.len() == 1 {
+                        let mut updated = cell_paras[0].clone();
                         updated.text = md_cell.text.clone();
                         updated.formats = md_cell.formats.clone();
                         updated.atomics = md_cell.atomics.clone();
+                        edited_all.push(updated);
+                    } else {
+                        let orig_joined = cell_paras
+                            .iter()
+                            .map(|p| p.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if md_cell.text.trim() == orig_joined.trim() {
+                            for p in cell_paras {
+                                edited_all.push((*p).clone());
+                            }
+                        } else {
+                            let mut first = cell_paras[0].clone();
+                            first.text = md_cell.text.clone();
+                            first.formats = md_cell.formats.clone();
+                            first.atomics = md_cell.atomics.clone();
+                            edited_all.push(first);
+                            for trailing in &cell_paras[1..] {
+                                let mut empty = (*trailing).clone();
+                                empty.text.clear();
+                                empty.formats.clear();
+                                empty.atomics.clear();
+                                edited_all.push(empty);
+                            }
+                        }
+                    }
+                } else {
+                    for p in cell_paras {
+                        edited_all.push((*p).clone());
                     }
                 }
-                edited_all.push(updated);
             }
         } else {
             // Preserve table untouched if omitted
@@ -819,7 +877,53 @@ pub fn diff_markdown_to_batch_requests(
         }
     }
 
+    (base_all, edited_all)
+}
+
+/// Diff edited Markdown against `original_tab` via Myers diff and emit minimal `docs.batchUpdate`
+/// requests preserving untouched Smart Chips, headings, nested lists, inline styles, and table cells.
+pub fn diff_markdown_to_batch_requests(
+    original_tab: &ParsedDocTab,
+    edited_md: &str,
+    atomic_registry: &[AtomicInlineKind],
+) -> Vec<Value> {
+    let (base_all, edited_all) =
+        align_markdown_to_editable_paragraphs(original_tab, edited_md, atomic_registry);
     build_surgical_batch_requests(&base_all, &edited_all, &[], Some(&original_tab.tab_id))
+}
+
+/// Convert initial Markdown entered in the Create Doc modal into rich formatted `docs.batchUpdate`
+/// requests against a brand-new empty Google Doc (single empty paragraph at UTF-16 `[1, 2)`).
+pub fn markdown_to_initial_doc_requests(markdown: &str) -> Vec<Value> {
+    let trimmed = markdown.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let parsed_items = parse_markdown_items(trimmed, &[]);
+    let md_top: Vec<EditableParagraph> = parsed_items
+        .into_iter()
+        .filter_map(|it| match it {
+            ParsedMdItem::Paragraph(p) => Some(p),
+            ParsedMdItem::Table(_) => None,
+        })
+        .collect();
+    if md_top.is_empty() {
+        return Vec::new();
+    }
+    let mut base_first = EditableParagraph::new_empty("p:0".to_string(), None);
+    base_first.orig_start_index = Some(1);
+    base_first.orig_end_index = Some(2);
+
+    let mut edited = Vec::with_capacity(md_top.len());
+    for (idx, mut p) in md_top.into_iter().enumerate() {
+        if idx == 0 {
+            p.key = "p:0".to_string();
+            p.orig_start_index = Some(1);
+            p.orig_end_index = Some(2);
+        }
+        edited.push(p);
+    }
+    build_surgical_batch_requests(&[base_first], &edited, &[], None)
 }
 
 #[cfg(test)]
@@ -913,5 +1017,15 @@ mod tests {
             sanitize_tab_filename("Q2: Rollout / Plan!", 1, &mut used),
             "Q2_Rollout_Plan_2.md"
         );
+    }
+
+    #[test]
+    fn bold_italic_triple_asterisk_and_initial_markdown_requests() {
+        let reqs = markdown_to_initial_doc_requests("# Title\n\n***Both*** and **Bold**");
+        let s = serde_json::to_string(&reqs).unwrap();
+        assert!(s.contains("HEADING_1"));
+        assert!(s.contains("Both"));
+        assert!(s.contains("\"bold\":true"));
+        assert!(s.contains("\"italic\":true"));
     }
 }

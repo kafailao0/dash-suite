@@ -60,13 +60,27 @@ impl RenderedLine {
         self.selectable_char_mask.iter().rposition(|&b| b)
     }
 
-    /// Return only the selectable text of this line (stripping UI chrome).
+    /// Return only the selectable text of this line (stripping UI chrome and inserting a space
+    /// whenever crossing a `'│'` table cell border so adjacent cells never concatenate).
     pub fn selectable_text(&self) -> String {
-        self.plain_text
+        let mut out = String::new();
+        let mut crossed_border = false;
+        for (ch, &sel) in self
+            .plain_text
             .chars()
             .zip(self.selectable_char_mask.iter())
-            .filter_map(|(c, &sel)| sel.then_some(c))
-            .collect()
+        {
+            if sel {
+                if crossed_border && !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                crossed_border = false;
+                out.push(ch);
+            } else if ch == '│' && !out.is_empty() {
+                crossed_border = true;
+            }
+        }
+        out
     }
 }
 
@@ -77,8 +91,8 @@ pub struct RenderedDoc {
     pub block_to_line: HashMap<usize, usize>,
     /// Line ranges occupied by embedded images (`object_id -> (start_line, height_lines)`).
     pub image_slots: HashMap<String, (usize, usize)>,
-    /// Computed column widths per table `block_idx` (captured when entering Edit Mode to lock widths).
-    pub computed_table_col_widths: HashMap<usize, Vec<usize>>,
+    /// Computed column widths per table `stable_id` (captured when entering Edit Mode to lock widths).
+    pub computed_table_col_widths: HashMap<i64, Vec<usize>>,
 }
 
 /// Optional rendering parameters for images, inline comment badges, locked table widths & WYSIWYG edit mapping.
@@ -92,8 +106,8 @@ pub struct RenderDocOptions {
     pub folded_hidden_comments: HashMap<usize, usize>,
     /// Actual decoded image dimensions `(width_px, height_px)` when available.
     pub loaded_image_dims: HashMap<String, (u32, u32)>,
-    /// Locked column widths per table `block_idx` so columns never jitter while typing in Edit Mode.
-    pub locked_table_col_widths: HashMap<usize, Vec<usize>>,
+    /// Locked column widths per table `stable_id` so columns never jitter while typing in Edit Mode.
+    pub locked_table_col_widths: HashMap<i64, Vec<usize>>,
     /// Mapping from materialized block/cell key (`"b:{idx}"` / `"t:{b}:{r}:{c}:{p}"`) -> `editor_para_idx`.
     pub editor_para_map: HashMap<String, usize>,
 }
@@ -278,11 +292,15 @@ pub fn render_doc_tab_with_options(
                 );
             }
             DocBlock::Table {
-                rows, col_count, ..
+                rows,
+                col_count,
+                stable_id,
+                ..
             } => {
                 let widths = render_table(
                     rows,
                     *col_count,
+                    *stable_id,
                     block_idx,
                     &mut next_para_id,
                     &crumb,
@@ -295,7 +313,7 @@ pub fn render_doc_tab_with_options(
                     &mut lines,
                 );
                 if !widths.is_empty() {
-                    computed_table_col_widths.insert(block_idx, widths);
+                    computed_table_col_widths.insert(*stable_id, widths);
                 }
             }
             DocBlock::HorizontalRule { .. } => {
@@ -858,7 +876,13 @@ fn render_paragraph(
         (String::new(), Style::default(), theme::text_style(), 0usize)
     };
 
-    if p.is_empty() {
+    let is_effectively_empty = if editor_para_idx.is_some() {
+        // In Edit Mode, preserve spaces-only paragraphs so typing leading spaces moves the cursor!
+        p.plain_text(show_suggestions).is_empty()
+    } else {
+        p.is_empty()
+    };
+    if is_effectively_empty {
         if let Some(ep_idx) = editor_para_idx {
             let p_chars = prefix_str.chars().count();
             let spans = if prefix_str.is_empty() {
@@ -1043,6 +1067,7 @@ struct RenderedCellLines {
 fn render_table(
     rows: &[Vec<TableCellAst>],
     col_count: usize,
+    stable_id: i64,
     block_idx: usize,
     next_para_id: &mut usize,
     crumb: &str,
@@ -1065,32 +1090,60 @@ fn render_table(
     let mut cell_origins: Vec<CellOrigin> = Vec::new();
 
     for (r, row) in rows.iter().enumerate() {
-        let mut c = 0usize;
-        for cell in row {
-            while c < col_count && occ[r][c].is_some() {
-                c += 1;
-            }
-            if c >= col_count {
-                break;
-            }
-            let rspan = cell.row_span.max(1).min(row_count - r);
-            let cspan = cell.col_span.max(1).min(col_count - c);
-            let id = cell_asts.len();
-            let origin = CellOrigin {
-                id,
-                orig_r: r,
-                orig_c: c,
-                row_span: rspan,
-                col_span: cspan,
-            };
-            cell_asts.push(cell);
-            cell_origins.push(origin);
-            for occ_row in occ.iter_mut().skip(r).take(rspan) {
-                for slot in occ_row.iter_mut().skip(c).take(cspan) {
-                    *slot = Some(origin);
+        // Real Google Docs API v1 tables pad every `tableRow` to `col_count` cells with empty
+        // placeholder `tableCells` at covered `(rowSpan/columnSpan)` positions! Index directly by
+        // column when `row.len() == col_count` so placeholder cells never push trailing cells off!
+        if row.len() == col_count {
+            for (c, cell) in row.iter().enumerate() {
+                if occ[r][c].is_some() {
+                    continue;
+                }
+                let rspan = cell.row_span.max(1).min(row_count - r);
+                let cspan = cell.col_span.max(1).min(col_count - c);
+                let id = cell_asts.len();
+                let origin = CellOrigin {
+                    id,
+                    orig_r: r,
+                    orig_c: c,
+                    row_span: rspan,
+                    col_span: cspan,
+                };
+                cell_asts.push(cell);
+                cell_origins.push(origin);
+                for occ_row in occ.iter_mut().skip(r).take(rspan) {
+                    for slot in occ_row.iter_mut().skip(c).take(cspan) {
+                        *slot = Some(origin);
+                    }
                 }
             }
-            c += cspan;
+        } else {
+            let mut c = 0usize;
+            for cell in row {
+                while c < col_count && occ[r][c].is_some() {
+                    c += 1;
+                }
+                if c >= col_count {
+                    break;
+                }
+                let rspan = cell.row_span.max(1).min(row_count - r);
+                let cspan = cell.col_span.max(1).min(col_count - c);
+                let id = cell_asts.len();
+                let origin = CellOrigin {
+                    id,
+                    orig_r: r,
+                    orig_c: c,
+                    row_span: rspan,
+                    col_span: cspan,
+                };
+                cell_asts.push(cell);
+                cell_origins.push(origin);
+                for occ_row in occ.iter_mut().skip(r).take(rspan) {
+                    for slot in occ_row.iter_mut().skip(c).take(cspan) {
+                        *slot = Some(origin);
+                    }
+                }
+                c += cspan;
+            }
         }
     }
 
@@ -1101,7 +1154,7 @@ fn render_table(
         .max(col_count * 4);
     let mut col_widths = if let Some(locked) = opts
         .locked_table_col_widths
-        .get(&block_idx)
+        .get(&stable_id)
         .filter(|w| w.len() == col_count)
     {
         locked.clone()
@@ -2019,7 +2072,66 @@ mod tests {
             !row0.selectable_char_mask[0],
             "left │ must be non-selectable"
         );
-        assert!(row0.selectable_text().contains("Merged"));
-        assert!(row0.selectable_text().contains("Top Right"));
+        assert!(row0.selectable_text().contains("Merged Top Right"));
+    }
+
+    #[test]
+    fn docs_v1_placeholder_padded_merged_table_preserves_trailing_cells() {
+        // Real Google Docs API v1 rows ALWAYS have `col_count` cells with empty placeholder cells
+        // at covered `(rowSpan / columnSpan)` positions!
+        let json = r#"{
+          "documentId": "t2",
+          "title": "Docs v1 Padded Table",
+          "body": {
+            "content": [
+              {
+                "startIndex": 1, "endIndex": 120,
+                "table": {
+                  "rows": 2, "columns": 3,
+                  "tableRows": [
+                    {
+                      "tableCells": [
+                        {
+                          "tableCellStyle": { "rowSpan": 1, "columnSpan": 2 },
+                          "content": [{ "paragraph": { "elements": [{ "textRun": { "content": "Span 2\n" } }] } }]
+                        },
+                        {
+                          "tableCellStyle": { "rowSpan": 1, "columnSpan": 1 },
+                          "content": []
+                        },
+                        {
+                          "tableCellStyle": { "rowSpan": 1, "columnSpan": 1 },
+                          "content": [{ "paragraph": { "elements": [{ "textRun": { "content": "Trailing Cell\n" } }] } }]
+                        }
+                      ]
+                    },
+                    {
+                      "tableCells": [
+                        { "content": [{ "paragraph": { "elements": [{ "textRun": { "content": "A\n" } }] } }] },
+                        { "content": [{ "paragraph": { "elements": [{ "textRun": { "content": "B\n" } }] } }] },
+                        { "content": [{ "paragraph": { "elements": [{ "textRun": { "content": "C\n" } }] } }] }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }"#;
+        let doc: GoogleDocument = serde_json::from_str(json).unwrap();
+        let parsed = ParsedDocument::from_google_doc(&doc);
+        let mut links = HyperlinkRegistry::new();
+        let rendered = render_doc_tab(&parsed.tabs[0], 80, &HashSet::new(), true, &mut links);
+        let joined: String = rendered
+            .lines
+            .iter()
+            .map(|l| l.plain_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Span 2"), "got:\n{joined}");
+        assert!(
+            joined.contains("Trailing Cell"),
+            "Trailing cell must NOT be dropped by covered placeholder cell! got:\n{joined}"
+        );
     }
 }

@@ -208,6 +208,10 @@ pub struct CommentsSidebarState {
     pub unfolded_resolved_ids: HashSet<String>,
     /// Focused message index inside the selected thread (`0` = root comment, `1..` = non-deleted replies).
     pub selected_msg_idx: usize,
+    /// True once the user explicitly stepped to a message via `n`/`p` in the current thread.
+    pub msg_explicitly_focused: bool,
+    /// Pending scroll-to-selected trigger consumed by `render_doc_comments_sidebar` after computing ranges!
+    pub pending_scroll_to_selected: bool,
     /// Expanded long message keys (`"{comment_id}:root"` or `"{comment_id}:{reply_id}"`).
     pub expanded_msg_keys: HashSet<String>,
     /// Active search query inside the Comments column.
@@ -215,7 +219,7 @@ pub struct CommentsSidebarState {
 }
 
 impl CommentsSidebarState {
-    pub fn is_thread_collapsed(&self, item: &DisplayComment, is_selected: bool) -> bool {
+    pub fn is_thread_collapsed(&self, item: &DisplayComment, _is_selected: bool) -> bool {
         // Search auto-expands matching threads!
         if let Some(q) = &self.search_query {
             if comment_matches_query(&item.comment, q) {
@@ -223,8 +227,8 @@ impl CommentsSidebarState {
             }
         }
         if item.comment.resolved {
-            // Resolved threads auto-collapsed unless selected or explicitly unfolded
-            !(is_selected || self.unfolded_resolved_ids.contains(&item.comment.id))
+            // Resolved threads auto-collapsed unless explicitly unfolded (e.g. via J/K or `t`/`T`)
+            !self.unfolded_resolved_ids.contains(&item.comment.id)
         } else {
             self.folded_open_ids.contains(&item.comment.id)
         }
@@ -306,6 +310,7 @@ impl CommentsSidebarState {
         let total = Self::msg_count(comment);
         if total == 0 {
             self.selected_msg_idx = 0;
+            self.msg_explicitly_focused = true;
             return;
         }
         if forward {
@@ -313,6 +318,7 @@ impl CommentsSidebarState {
         } else {
             self.selected_msg_idx = (self.selected_msg_idx + total - 1) % total;
         }
+        self.msg_explicitly_focused = true;
     }
 
     pub fn toggle_expand_focused_msg(&mut self, comment: &DriveComment) {
@@ -777,6 +783,10 @@ pub fn render_doc_comments_sidebar(
 
     sidebar.total_lines = lines.len();
     sidebar.thread_line_ranges = ranges;
+    if sidebar.pending_scroll_to_selected {
+        sidebar.pending_scroll_to_selected = false;
+        sidebar.scroll_to_thread(selected_idx);
+    }
     let max_scroll = sidebar
         .total_lines
         .saturating_sub(sidebar.view_height.max(1));
