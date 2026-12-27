@@ -15,6 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
 
 use crate::docs::ast::{OutlineEntry, ParsedDocument};
+use crate::docs::editor::DocEditorState;
 use crate::docs::render::{anchor_comments_to_lines, render_doc_tab, RenderedDoc};
 use crate::model::{CommentFilter, CommentSort, DriveComment, DriveFile, DriveUser};
 use crate::ui::comments::{filter_and_sort_comments, render_comments_sidebar, DisplayComment};
@@ -288,6 +289,8 @@ pub struct DocPageState {
     pub last_render_width: usize,
     pub rendered: RenderedDoc,
     pub outline_modal: OutlineModal,
+    /// Active in-TUI WYSIWYG Vim Editor (`Some` when Edit Mode is toggled on via `M` or `i`).
+    pub editor: Option<DocEditorState>,
 }
 
 impl DocPageState {
@@ -339,6 +342,7 @@ impl DocPageState {
             last_render_width: 80,
             rendered,
             outline_modal: OutlineModal::default(),
+            editor: None,
         };
         st.recompute_comment_views(None);
         st

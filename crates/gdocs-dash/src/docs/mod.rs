@@ -1,4 +1,6 @@
-//! Google Docs AST, renderer, comment anchoring, and (in Milestone 3) WYSIWYG Vim editor + OT engine.
+//! Google Docs AST, renderer, WYSIWYG Vim editor, and surgical `docs.batchUpdate` diff/OT engine.
 
 pub mod ast;
+pub mod diff_ot;
+pub mod editor;
 pub mod render;

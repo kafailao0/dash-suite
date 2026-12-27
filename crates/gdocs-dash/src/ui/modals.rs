@@ -340,3 +340,225 @@ impl SnoozeModal {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Generic Text Prompt Modal (Link URL, Cell Note, Add/Rename Sheet Tab)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptPurpose {
+    DocLink,
+    SheetAddTab,
+    SheetRenameTab,
+    SheetCellNote { row: usize, col: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextPromptAction {
+    None,
+    Cancel,
+    Submit {
+        purpose: PromptPurpose,
+        value: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TextPromptModal {
+    pub open: bool,
+    pub title: String,
+    pub purpose: PromptPurpose,
+    pub input: ViInput,
+}
+
+impl Default for TextPromptModal {
+    fn default() -> Self {
+        Self {
+            open: false,
+            title: String::new(),
+            purpose: PromptPurpose::DocLink,
+            input: ViInput::new(false, ViMode::Insert),
+        }
+    }
+}
+
+impl TextPromptModal {
+    pub fn open_for(
+        &mut self,
+        title: impl Into<String>,
+        placeholder: impl Into<String>,
+        initial: &str,
+        purpose: PromptPurpose,
+    ) {
+        self.open = true;
+        self.title = title.into();
+        self.purpose = purpose;
+        self.input = ViInput::new(false, ViMode::Insert).with_placeholder(placeholder);
+        if !initial.is_empty() {
+            self.input.set_text(initial);
+            self.input.set_mode(ViMode::Insert);
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> TextPromptAction {
+        if !self.open {
+            return TextPromptAction::None;
+        }
+        if key.code == KeyCode::Esc && self.input.mode() == ViMode::Normal {
+            self.open = false;
+            return TextPromptAction::Cancel;
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.open = false;
+            return TextPromptAction::Cancel;
+        }
+        if key.code == KeyCode::Enter {
+            let value = self.input.text().trim().to_string();
+            let purpose = self.purpose.clone();
+            self.open = false;
+            return TextPromptAction::Submit { purpose, value };
+        }
+        match self.input.handle_key(key) {
+            ViAction::Submit => {
+                let value = self.input.text().trim().to_string();
+                let purpose = self.purpose.clone();
+                self.open = false;
+                TextPromptAction::Submit { purpose, value }
+            }
+            ViAction::Escape => {
+                self.open = false;
+                TextPromptAction::Cancel
+            }
+            _ => TextPromptAction::None,
+        }
+    }
+
+    pub fn render(&mut self, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
+        if !self.open {
+            return None;
+        }
+        let rect = centered_fixed_rect(62, 7, area);
+        Clear.render(rect, buf);
+        let block = Block::default()
+            .title(format!(" {} ", self.title))
+            .title_alignment(Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::accent_style())
+            .style(Style::default().bg(Color::Reset));
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+        if inner.height < 3 || inner.width < 12 {
+            return None;
+        }
+        let input_rect = Rect::new(inner.x + 1, inner.y + 1, inner.width - 2, 1);
+        let cursor = self.input.render(input_rect, buf, true);
+        Paragraph::new(Line::from(Span::styled(
+            "Enter: Confirm · Esc (Normal): Cancel",
+            theme::dim_style(),
+        )))
+        .render(
+            Rect::new(
+                inner.x + 1,
+                inner.y + inner.height.saturating_sub(1),
+                inner.width - 2,
+                1,
+            ),
+            buf,
+        );
+        cursor
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Docs Revision Conflict Modal (when overlapping edits cannot auto-rebase)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictAction {
+    None,
+    ReloadRemote,
+    ForceSave,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConflictModal {
+    pub open: bool,
+    pub snippets: Vec<String>,
+}
+
+impl ConflictModal {
+    pub fn open_with(&mut self, snippets: Vec<String>) {
+        self.open = true;
+        self.snippets = snippets;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> ConflictAction {
+        if !self.open {
+            return ConflictAction::None;
+        }
+        match key.code {
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.open = false;
+                ConflictAction::ReloadRemote
+            }
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                self.open = false;
+                ConflictAction::ForceSave
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.open = false;
+                ConflictAction::Cancel
+            }
+            _ => ConflictAction::None,
+        }
+    }
+
+    pub fn render(&self, area: Rect, buf: &mut Buffer) {
+        if !self.open {
+            return;
+        }
+        let h = (self.snippets.len() as u16 + 8).clamp(9, 16);
+        let rect = centered_fixed_rect(66, h, area);
+        Clear.render(rect, buf);
+        let block = Block::default()
+            .title(" Revision Conflict Detected ")
+            .title_alignment(Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::error_style())
+            .style(Style::default().bg(Color::Reset));
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+
+        let mut lines = vec![
+            Line::from(Span::styled(
+                "Remote changes overlap with your local edits (targetRevisionId mismatch).",
+                theme::warning_style(),
+            )),
+            Line::from(""),
+        ];
+        for s in self.snippets.iter().take(5) {
+            lines.push(Line::from(vec![
+                Span::styled("  • ", theme::error_style()),
+                Span::styled(s.clone(), theme::text_style()),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "[R] Reload latest remote   [F] Force-save local over latest   [Esc] Keep editing",
+            theme::accent_style(),
+        )));
+
+        Paragraph::new(lines).render(
+            Rect::new(
+                inner.x + 1,
+                inner.y,
+                inner.width.saturating_sub(2),
+                inner.height,
+            ),
+            buf,
+        );
+    }
+}

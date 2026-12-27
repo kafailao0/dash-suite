@@ -4,6 +4,7 @@
 //! Comments & Cell Notes sidebar.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use dash_ui::modals::LinkItem;
@@ -15,9 +16,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::model::sheet::adapt_sheet_bg_to_dark;
+use crate::model::sheet::{adapt_sheet_bg_to_dark, GridRange};
 use crate::model::{CommentFilter, CommentSort, DriveComment, DriveFile, DriveUser};
 use crate::sheets::a1::{col_index_to_letters, format_cell_a1, format_sheet_range_a1};
+use crate::sheets::batch::SheetPendingBatch;
+use crate::sheets::editor::{
+    apply_local_cell_edit, FloatingCellEditor, SheetClipboard, SheetUndoGroup,
+};
 use crate::sheets::grid::WorkbookState;
 use crate::ui::comments::{filter_and_sort_comments, render_comments_sidebar, DisplayComment};
 use crate::ui::dashboard::truncate_str;
@@ -76,6 +81,15 @@ pub struct SheetPageState {
     pub comment_anchors: HashMap<String, (usize, usize)>,
     pub displayed_comments: Vec<DisplayComment>,
     pub chunk_in_flight: bool,
+
+    // Editing, clipboard, undo/redo, and debounced batching
+    pub cell_editor: FloatingCellEditor,
+    pub clipboard: SheetClipboard,
+    pub pending_batch: SheetPendingBatch,
+    pub undo_stack: Vec<SheetUndoGroup>,
+    pub redo_stack: Vec<SheetUndoGroup>,
+    pub last_edit_at: Option<Instant>,
+    pub saving: bool,
 }
 
 impl SheetPageState {
@@ -114,6 +128,13 @@ impl SheetPageState {
             comment_anchors: HashMap::new(),
             displayed_comments: Vec::new(),
             chunk_in_flight: false,
+            cell_editor: FloatingCellEditor::default(),
+            clipboard: SheetClipboard::default(),
+            pending_batch: SheetPendingBatch::default(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_edit_at: None,
+            saving: false,
         };
         st.recompute_comment_views(None);
         st
@@ -330,6 +351,139 @@ impl SheetPageState {
             note.clone(),
         ))
     }
+
+    /// Yank active cell or Visual range into structured clipboard (raw formulas) and return TSV.
+    pub fn yank_selection(&mut self) -> String {
+        let Some(grid) = self.workbook.active() else {
+            return String::new();
+        };
+        let (r1, c1, r2, c2) = self.selection_bounds();
+        let mut cells = Vec::new();
+        let mut tsv_rows = Vec::new();
+        for r in r1..=r2 {
+            let mut raw_row = Vec::new();
+            let mut disp_row = Vec::new();
+            for c in c1..=c2 {
+                raw_row.push(grid.editable_value(r, c));
+                disp_row.push(grid.display_value(r, c));
+            }
+            cells.push(raw_row);
+            tsv_rows.push(disp_row.join("\t"));
+        }
+        self.clipboard = SheetClipboard {
+            origin_row: r1,
+            origin_col: c1,
+            cells,
+        };
+        self.visual_anchor = None;
+        tsv_rows.join("\n")
+    }
+
+    /// Apply one or more `(row, col, new_raw_value)` cell edits with undo tracking & batch queueing.
+    pub fn apply_cell_edits(&mut self, edits: Vec<(usize, usize, String)>) {
+        if edits.is_empty() {
+            return;
+        }
+        let sheet_idx = self.workbook.active_sheet;
+        let Some(grid) = self.workbook.active_mut() else {
+            return;
+        };
+        let sheet_title = grid.title.clone();
+        let mut undo_changes = Vec::new();
+        for (r, c, new_raw) in edits {
+            let old_raw = grid.editable_value(r, c);
+            if old_raw == new_raw {
+                continue;
+            }
+            let cell = grid.cell_mut(r, c);
+            apply_local_cell_edit(cell, &new_raw);
+            self.pending_batch
+                .queue_cell_value(sheet_title.clone(), r, c, new_raw.clone());
+            undo_changes.push((r, c, old_raw, new_raw));
+        }
+        if !undo_changes.is_empty() {
+            self.undo_stack.push(SheetUndoGroup {
+                sheet_idx,
+                changes: undo_changes,
+            });
+            self.redo_stack.clear();
+            self.last_edit_at = Some(Instant::now());
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(group) = self.undo_stack.pop() else {
+            return false;
+        };
+        if let Some(grid) = self.workbook.sheets.get_mut(group.sheet_idx) {
+            let title = grid.title.clone();
+            for (r, c, old_raw, _) in &group.changes {
+                let cell = grid.cell_mut(*r, *c);
+                apply_local_cell_edit(cell, old_raw);
+                self.pending_batch
+                    .queue_cell_value(title.clone(), *r, *c, old_raw.clone());
+            }
+            self.redo_stack.push(group);
+            self.last_edit_at = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(group) = self.redo_stack.pop() else {
+            return false;
+        };
+        if let Some(grid) = self.workbook.sheets.get_mut(group.sheet_idx) {
+            let title = grid.title.clone();
+            for (r, c, _, new_raw) in &group.changes {
+                let cell = grid.cell_mut(*r, *c);
+                apply_local_cell_edit(cell, new_raw);
+                self.pending_batch
+                    .queue_cell_value(title.clone(), *r, *c, new_raw.clone());
+            }
+            self.undo_stack.push(group);
+            self.last_edit_at = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+
+    pub fn merge_selection(&mut self) -> bool {
+        let (r1, c1, r2, c2) = self.selection_bounds();
+        if r1 == r2 && c1 == c2 {
+            return false;
+        }
+        let Some(grid) = self.workbook.active_mut() else {
+            return false;
+        };
+        let sheet_id = grid.sheet_id;
+        grid.merges.push(GridRange {
+            sheet_id,
+            start_row_index: r1,
+            end_row_index: r2 + 1,
+            start_column_index: c1,
+            end_column_index: c2 + 1,
+        });
+        self.pending_batch.queue_merge(sheet_id, r1, c1, r2, c2);
+        self.visual_anchor = None;
+        self.last_edit_at = Some(Instant::now());
+        true
+    }
+
+    pub fn unmerge_selection(&mut self) -> bool {
+        let (r1, c1, r2, c2) = self.selection_bounds();
+        let Some(grid) = self.workbook.active_mut() else {
+            return false;
+        };
+        let sheet_id = grid.sheet_id;
+        let before = grid.merges.len();
+        grid.merges
+            .retain(|m| !(m.contains(r1, c1) || m.contains(r2, c2)));
+        self.pending_batch.queue_unmerge(sheet_id, r1, c1, r2, c2);
+        self.last_edit_at = Some(Instant::now());
+        grid.merges.len() != before
+    }
 }
 
 /// Render the full `SheetPage`: header + multi-tab bar + formula bar + grid + optional sidebar.
@@ -427,6 +581,17 @@ fn render_sheet_header_and_tabs(area: Rect, buf: &mut Buffer, state: &SheetPageS
         spans.push(Span::styled(
             " [Wrap:On] ",
             Style::default().fg(theme::MOCHA_TEAL),
+        ));
+    }
+    if state.saving {
+        spans.push(Span::styled(
+            " ↻ Saving... ",
+            Style::default().fg(theme::MOCHA_YELLOW),
+        ));
+    } else if !state.pending_batch.is_empty() {
+        spans.push(Span::styled(
+            " ● Unsaved ",
+            Style::default().fg(theme::MOCHA_PEACH),
         ));
     }
 
