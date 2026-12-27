@@ -63,8 +63,9 @@ use crate::ui::doc_page::{
 use crate::ui::images::{decode_and_normalize_png, ImageZoomModal, LoadedDocImage};
 use crate::ui::login::{AuthSessionStatus, LoginModal, LoginModalAction, LoginStep};
 use crate::ui::modals::{
-    ConflictAction, ConflictModal, CreateFileModal, CreateModalAction, PromptPurpose, SnoozeModal,
-    SnoozeModalAction, TextPromptAction, TextPromptModal,
+    ApiErrorModal, ApiErrorModalAction, ConflictAction, ConflictModal, CreateFileModal,
+    CreateModalAction, PromptPurpose, SnoozeModal, SnoozeModalAction, TextPromptAction,
+    TextPromptModal,
 };
 use crate::ui::sharing::{SharingAction, SharingModal};
 use crate::ui::sheet_page::{render_sheet_page, SheetPageState, SheetPaneMode};
@@ -226,6 +227,8 @@ pub struct App {
     comment_modal: CommentComposerModal,
     text_prompt: TextPromptModal,
     conflict_modal: ConflictModal,
+    api_error_modal: ApiErrorModal,
+    last_open_attempt: Option<(DriveFile, Option<i64>)>,
     pending_conflict_doc: Option<(GoogleDocument, Vec<u8>)>,
     sharing_modal: SharingModal,
     image_zoom_modal: ImageZoomModal,
@@ -306,6 +309,8 @@ impl App {
             comment_modal: CommentComposerModal::default(),
             text_prompt: TextPromptModal::default(),
             conflict_modal: ConflictModal::default(),
+            api_error_modal: ApiErrorModal::default(),
+            last_open_attempt: None,
             pending_conflict_doc: None,
             sharing_modal: SharingModal::default(),
             image_zoom_modal: ImageZoomModal::default(),
@@ -763,6 +768,7 @@ impl App {
     }
 
     fn open_file(&mut self, file: DriveFile, gid: Option<i64>) {
+        self.last_open_attempt = Some((file.clone(), gid));
         self.save_active_page_cursor();
         self.state.record_opened(&file.id);
         let _ = self.state.save(&self.paths.state_file);
@@ -1301,6 +1307,22 @@ impl App {
                         ed.saving = false;
                     }
                 }
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("403")
+                    || lower.contains("401")
+                    || lower.contains("service_disabled")
+                    || lower.contains("insufficient")
+                    || lower.contains("console.cloud.google.com")
+                    || lower.contains("failed to load doc")
+                    || lower.contains("failed to load sheet")
+                {
+                    let can_retry = self.last_open_attempt.is_some();
+                    self.api_error_modal.open_for(
+                        "Google Workspace API Error",
+                        err.clone(),
+                        can_retry,
+                    );
+                }
                 self.toast_error(err);
             }
             BgEvent::LoginStarted {
@@ -1400,6 +1422,7 @@ impl App {
             || self.comment_modal.open
             || self.text_prompt.open
             || self.conflict_modal.open
+            || self.api_error_modal.open
             || self.sharing_modal.open
             || self.image_zoom_modal.open
             || self.link_picker.open
@@ -1435,6 +1458,24 @@ impl App {
 
         if self.help_modal.open {
             self.help_modal.handle_key(key);
+            return None;
+        }
+
+        if self.api_error_modal.open {
+            match self.api_error_modal.handle_key(key) {
+                ApiErrorModalAction::OpenUrl(url) => self.open_in_browser(&url),
+                ApiErrorModalAction::CopyUrl(url) => {
+                    let _ = copy_to_clipboard(&url);
+                    self.toast_success("Copied to clipboard (OSC 52)");
+                }
+                ApiErrorModalAction::OpenLogin => self.open_login_wizard(),
+                ApiErrorModalAction::Retry => {
+                    if let Some((file, gid)) = self.last_open_attempt.clone() {
+                        self.open_file(file, gid);
+                    }
+                }
+                ApiErrorModalAction::Close | ApiErrorModalAction::None => {}
+            }
             return None;
         }
 
@@ -3096,6 +3137,9 @@ impl App {
             if self.conflict_modal.open {
                 self.conflict_modal.render(full, buf);
             }
+            if self.api_error_modal.open {
+                self.api_error_modal.render(full, buf, &mut self.hyperlinks);
+            }
             if self.sharing_modal.open {
                 desired_cursor = self.sharing_modal.render(full, buf);
             }
@@ -3165,6 +3209,7 @@ impl App {
                 || self.comment_modal.open
                 || self.link_picker.open
                 || self.conflict_modal.open
+                || self.api_error_modal.open
                 || self.text_prompt.open;
 
             if let Some(zp) = zoom_placement {

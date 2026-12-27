@@ -562,3 +562,177 @@ impl ConflictModal {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Actionable Google API Error Modal (403 SERVICE_DISABLED / Missing Scopes)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiErrorModalAction {
+    None,
+    Close,
+    OpenUrl(String),
+    CopyUrl(String),
+    OpenLogin,
+    Retry,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ApiErrorModal {
+    pub open: bool,
+    pub title: String,
+    pub message: String,
+    pub action_url: Option<String>,
+    pub needs_login: bool,
+    pub can_retry: bool,
+}
+
+impl ApiErrorModal {
+    pub fn open_for(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        can_retry: bool,
+    ) {
+        let message = message.into();
+        let lower = message.to_ascii_lowercase();
+        let action_url = crate::api::extract_first_https_url(&message);
+        let needs_login = lower.contains("insufficient")
+            || lower.contains("scope")
+            || lower.contains("unauthenticated")
+            || lower.contains("401");
+        self.open = true;
+        self.title = title.into();
+        self.message = message;
+        self.action_url = action_url;
+        self.needs_login = needs_login;
+        self.can_retry = can_retry;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> ApiErrorModalAction {
+        if !self.open {
+            return ApiErrorModalAction::None;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.open = false;
+                ApiErrorModalAction::Close
+            }
+            KeyCode::Char('o') | KeyCode::Enter => {
+                if let Some(url) = &self.action_url {
+                    ApiErrorModalAction::OpenUrl(url.clone())
+                } else if self.needs_login {
+                    self.open = false;
+                    ApiErrorModalAction::OpenLogin
+                } else {
+                    ApiErrorModalAction::None
+                }
+            }
+            KeyCode::Char('y') => {
+                if let Some(url) = &self.action_url {
+                    ApiErrorModalAction::CopyUrl(url.clone())
+                } else {
+                    ApiErrorModalAction::CopyUrl(self.message.clone())
+                }
+            }
+            KeyCode::Char('L') => {
+                self.open = false;
+                ApiErrorModalAction::OpenLogin
+            }
+            KeyCode::Char('r') if self.can_retry => {
+                self.open = false;
+                ApiErrorModalAction::Retry
+            }
+            _ => ApiErrorModalAction::None,
+        }
+    }
+
+    pub fn render(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        hyperlinks: &mut dash_ui::terminal::HyperlinkRegistry,
+    ) {
+        if !self.open {
+            return;
+        }
+        let rect = centered_fixed_rect(76, 15, area);
+        Clear.render(rect, buf);
+        let block = Block::default()
+            .title(format!(" {} ", self.title))
+            .title_alignment(Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::error_style())
+            .style(Style::default().bg(Color::Reset));
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+
+        if inner.height < 5 || inner.width < 20 {
+            return;
+        }
+
+        let mut lines = vec![Line::from(Span::styled(
+            self.message.clone(),
+            theme::text_style(),
+        ))];
+        lines.push(Line::from(""));
+
+        if let Some(url) = &self.action_url {
+            let tag = hyperlinks.register(url.clone());
+            lines.push(Line::from(vec![
+                Span::styled("  Enable / Console Link: ", theme::subtext_style()),
+                Span::styled(
+                    url.clone(),
+                    theme::accent_style()
+                        .add_modifier(Modifier::UNDERLINED)
+                        .underline_color(tag),
+                ),
+            ]));
+            lines.push(Line::from(""));
+        }
+
+        let mut hints = Vec::new();
+        if self.action_url.is_some() {
+            hints.push("[o/Enter] Open link in browser");
+            hints.push("[y] Copy URL");
+        }
+        if self.needs_login {
+            hints.push("[L] Re-authenticate (add scopes)");
+        }
+        if self.can_retry {
+            hints.push("[r] Retry");
+        }
+        hints.push("[Esc] Close");
+
+        Paragraph::new(lines)
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .render(
+                Rect::new(
+                    inner.x + 1,
+                    inner.y + 1,
+                    inner.width.saturating_sub(2),
+                    inner.height.saturating_sub(3),
+                ),
+                buf,
+            );
+
+        Paragraph::new(Line::from(Span::styled(
+            hints.join("  ·  "),
+            theme::accent_style(),
+        )))
+        .render(
+            Rect::new(
+                inner.x + 1,
+                inner.y + inner.height.saturating_sub(1),
+                inner.width.saturating_sub(2),
+                1,
+            ),
+            buf,
+        );
+    }
+}
