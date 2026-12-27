@@ -56,17 +56,18 @@ pub struct ColumnsView<'a> {
     pub preview_item: Option<&'a DriveItem>,
     pub preview_content: &'a PreviewContent,
     pub preview_scroll: usize,
+    pub show_parent: bool,
     pub icon_style: IconStyle,
     pub inline_images_enabled: bool,
     pub spinner_tick: usize,
 }
 
-/// Compute adaptive Miller column rectangles based on terminal width:
-/// - `>= 100` cols: 3 columns (`Parent | Current | Preview` in 1:3:4 ratio)
-/// - `65..99` cols: 2 columns (`Current | Preview` in 3:4 ratio)
-/// - `< 65` cols: 1 column (`Current`)
-pub fn compute_miller_layout(area: Rect) -> (Option<Rect>, Rect, Option<Rect>) {
-    if area.width >= 100 {
+/// Compute adaptive column rectangles based on terminal width and `show_parent`:
+/// - `show_parent && width >= 100`: 3 columns (`Parent | Current | Preview` in 1:3:4 ratio)
+/// - `width >= 65`: 2 columns (`Current | Preview` in 4:5 ratio, default)
+/// - `width < 65`: 1 column (`Current`)
+pub fn compute_miller_layout(area: Rect, show_parent: bool) -> (Option<Rect>, Rect, Option<Rect>) {
+    if show_parent && area.width >= 100 {
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -82,9 +83,9 @@ pub fn compute_miller_layout(area: Rect) -> (Option<Rect>, Rect, Option<Rect>) {
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Ratio(3, 7),
+                Constraint::Ratio(4, 9),
                 Constraint::Length(1),
-                Constraint::Ratio(4, 7),
+                Constraint::Ratio(5, 9),
             ])
             .split(area);
         (None, chunks[0], Some(chunks[2]))
@@ -112,7 +113,7 @@ pub fn render_columns(
         }
     }
 
-    let (parent_rect, current_rect, preview_rect) = compute_miller_layout(area);
+    let (parent_rect, current_rect, preview_rect) = compute_miller_layout(area, view.show_parent);
     metrics.parent_col = parent_rect;
     metrics.current_col = current_rect;
     metrics.preview_col = preview_rect;
@@ -864,17 +865,24 @@ mod tests {
 
     #[test]
     fn adaptive_miller_layout_collapses_at_thresholds() {
-        let (p3, c3, v3) = compute_miller_layout(Rect::new(0, 0, 120, 30));
+        // Default 2-column layout (show_parent = false)
+        let (p2_wide, c2_wide, v2_wide) = compute_miller_layout(Rect::new(0, 0, 120, 30), false);
+        assert!(p2_wide.is_none());
+        assert!(v2_wide.is_some());
+        assert!(c2_wide.width > 0);
+
+        // Optional 3-column layout (show_parent = true)
+        let (p3, c3, v3) = compute_miller_layout(Rect::new(0, 0, 120, 30), true);
         assert!(p3.is_some());
         assert!(v3.is_some());
         assert!(c3.width > 0);
 
-        let (p2, c2, v2) = compute_miller_layout(Rect::new(0, 0, 80, 30));
+        let (p2, c2, v2) = compute_miller_layout(Rect::new(0, 0, 80, 30), true);
         assert!(p2.is_none());
         assert!(v2.is_some());
         assert!(c2.width > 0);
 
-        let (p1, c1, v1) = compute_miller_layout(Rect::new(0, 0, 55, 30));
+        let (p1, c1, v1) = compute_miller_layout(Rect::new(0, 0, 55, 30), false);
         assert!(p1.is_none());
         assert!(v1.is_none());
         assert_eq!(c1.width, 55);

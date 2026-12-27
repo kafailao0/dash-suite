@@ -171,6 +171,8 @@ pub struct Config {
     pub icons: IconStyle,
     #[serde(default = "default_true")]
     pub inline_images: bool,
+    #[serde(default)]
+    pub show_parent: bool,
     #[serde(default = "default_cache_max_mb")]
     pub cache_max_mb: u64,
     #[serde(default)]
@@ -201,6 +203,7 @@ impl Default for Config {
             download_dir: None,
             icons: IconStyle::default(),
             inline_images: true,
+            show_parent: false,
             cache_max_mb: default_cache_max_mb(),
             editor: None,
             open_command: None,

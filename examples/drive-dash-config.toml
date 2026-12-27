@@ -19,6 +19,9 @@ icons = "nerd"
 # Enable Kitty graphics inline preview for images, PDFs, and Slides thumbnails
 inline_images = true
 
+# Show optional 3rd left Parent column (default false = clean 2-column Current | Preview; toggle with `z`)
+show_parent = false
+
 # Disk cache cap in megabytes (~/.cache/drive-dash/blobs)
 cache_max_mb = 200
 

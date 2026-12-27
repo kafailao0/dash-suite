@@ -855,6 +855,7 @@ impl App {
                 preview_item: preview_item.as_ref(),
                 preview_content: &self.preview_content,
                 preview_scroll: self.preview_scroll,
+                show_parent: self.config.show_parent,
                 icon_style: self.config.icons,
                 inline_images_enabled: self.config.inline_images && self.kitty_supported,
                 spinner_tick: self.footer.spinner_tick,
@@ -1522,6 +1523,15 @@ impl App {
             }
             KeyCode::Char('w') => {
                 self.tasks_modal.toggle();
+            }
+            KeyCode::Char('z') => {
+                self.config.show_parent = !self.config.show_parent;
+                let msg = if self.config.show_parent {
+                    "3-column layout (Parent | Current | Preview)"
+                } else {
+                    "2-column layout (Current | Preview)"
+                };
+                self.footer.toast = Some(Toast::info(msg));
             }
             _ => {}
         }
@@ -3515,6 +3525,7 @@ fn build_help_sections() -> Vec<HelpSection> {
                     "Copy Drive link / filename / file ID (OSC 52)",
                 ),
                 HelpEntry::new("w", "Background Tasks queue modal"),
+                HelpEntry::new("z", "Toggle 2-column / 3-column (parent) layout"),
                 HelpEntry::new(
                     "R / L / ? / q",
                     "Refresh / Google Sign-In / Help / Quit or Restart",
