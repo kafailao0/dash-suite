@@ -13,9 +13,9 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 
 ## Demo Screencast (`drive-dash` · `gdocs-dash` Docs & Sheets)
 
-[![Watch the dash-suite subtitled screencast (drive-dash, Google Docs & Google Sheets)](docs/demo/dash_suite_demo_poster.png)](docs/demo/dash_suite_demo.mp4)
+![dash-suite subtitled screencast showcasing drive-dash, Google Docs, and Google Sheets](docs/demo/dash_suite_demo.gif)
 
-> **[Watch full 59s subtitled screencast (`docs/demo/dash_suite_demo.mp4`)](docs/demo/dash_suite_demo.mp4)** — recorded from 100% synthetic offline fixtures under [`assets/demo/`](assets/demo/) showcasing:
+> Recorded from 100% synthetic offline fixtures under [`assets/demo/`](assets/demo/) (`59s`, looping) showcasing:
 > 1. **`drive-dash`** — 2-column & 3-column Miller Drive browser, CSV Sheet & Markdown Doc previews, native Kitty inline image previews, persistent root tabs, and direct `o`/`O` handoff to `gdocs-dash`.
 > 2. **`gdocs-dash` Dashboard** — Unified Docs & Sheets triage (`Needs Attention`, `Recent`, `Snoozed`), type pills (`T`), and live incremental `/` search.
 > 3. **Google Docs Reader & WYSIWYG Vim Editor** — Multi-tab pills, Smart Chips, inline suggestions, merged box-drawing tables, Kitty inline diagrams, synchronized Drive v3 comments + Filter/Outline modals (`C`, `o`), and in-place WYSIWYG Vim editing (`M`/`i`).

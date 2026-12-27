@@ -4,9 +4,9 @@ A Vim-first terminal client for browsing, searching, reading, reviewing, comment
 
 ## Demo Screencast
 
-[![Watch the dash-suite subtitled screencast (drive-dash, Google Docs & Google Sheets)](../../docs/demo/dash_suite_demo_poster.png)](../../docs/demo/dash_suite_demo.mp4)
+![dash-suite subtitled screencast showcasing drive-dash, Google Docs, and Google Sheets](../../docs/demo/dash_suite_demo.gif)
 
-> **[Watch full 59s subtitled screencast (`docs/demo/dash_suite_demo.mp4`)](../../docs/demo/dash_suite_demo.mp4)** — recorded from 100% synthetic offline fixtures showcasing `drive-dash`, the unified `gdocs-dash` triage dashboard, multi-tab Google Docs reading/commenting/WYSIWYG Vim editing, and dark-mode Google Sheets viewing & editing.
+> Recorded from 100% synthetic offline fixtures (`59s`, looping) showcasing `drive-dash`, the unified `gdocs-dash` triage dashboard, multi-tab Google Docs reading/commenting/WYSIWYG Vim editing, and dark-mode Google Sheets viewing & editing.
 
 ## Official Public APIs Only
 
