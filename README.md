@@ -11,6 +11,16 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 - **`crates/gdocs-dash`** — Vim-first terminal client for **Google Docs** and **Google Sheets** built on 100% official public Workspace REST APIs (Drive v3, Docs v1, Sheets v4), featuring an action-first triage Dashboard (`Needs Attention` / `Recent` / `Snoozed`), multi-tab Docs reader with merged box-drawing tables, Smart Chip pills, read-only inline suggestion diffs, Kitty inline images + zoom modal, synchronized Drive v3 comments sidebar, in-TUI WYSIWYG Vim editor with surgical UTF-16 `docs.batchUpdate` diffing & revision-conflict rebasing, Sheets viewer/editor with dark-mode cell fills, floating multi-line cell editor, A1-shifting formula paste, and a Sharing & Permissions modal.
 - **`crates/keep-dash`** — Single-column card-stream terminal Google Keep notes & checklists dashboard with in-place Vi editing, `$EDITOR` Markdown diff reconciliation, color-coded cards, shared Login TUI (`dash-ui::login`), and a JSON-over-stdio CLI adapter backend.
 
+## Demo Screencast (`drive-dash` · `gdocs-dash` Docs & Sheets)
+
+[![Watch the dash-suite subtitled screencast (drive-dash, Google Docs & Google Sheets)](docs/demo/dash_suite_demo_poster.png)](docs/demo/dash_suite_demo.mp4)
+
+> **[Watch full 59s subtitled screencast (`docs/demo/dash_suite_demo.mp4`)](docs/demo/dash_suite_demo.mp4)** — recorded from 100% synthetic offline fixtures under [`assets/demo/`](assets/demo/) showcasing:
+> 1. **`drive-dash`** — 2-column & 3-column Miller Drive browser, CSV Sheet & Markdown Doc previews, native Kitty inline image previews, persistent root tabs, and direct `o`/`O` handoff to `gdocs-dash`.
+> 2. **`gdocs-dash` Dashboard** — Unified Docs & Sheets triage (`Needs Attention`, `Recent`, `Snoozed`), type pills (`T`), and live incremental `/` search.
+> 3. **Google Docs Reader & WYSIWYG Vim Editor** — Multi-tab pills, Smart Chips, inline suggestions, merged box-drawing tables, Kitty inline diagrams, synchronized Drive v3 comments + Filter/Outline modals (`C`, `o`), and in-place WYSIWYG Vim editing (`M`/`i`).
+> 4. **Google Sheets Viewer & Grid Editor** — Calibrated dark-mode cell fills, frozen rows/columns, Visual range live statistics (`v`), inline formula toggle (`=`), rounded semantic Dropdown pickers (`Enter`), 1-key Checkboxes (`Space`), and cell-anchored multi-line editing.
+
 ## Screenshots
 
 ### `gmail-dash` — Inbox (Card Layout)

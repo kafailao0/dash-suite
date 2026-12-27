@@ -858,18 +858,38 @@ def main() -> None:
         bg: tuple[float, float, float] | None = None,
         note: str | None = None,
         link: str | None = None,
+        dropdown: list[str] | None = None,
+        checkbox: bool | None = None,
     ) -> dict:
         c: dict = {"formattedValue": disp}
-        if formula:
+        if checkbox is not None:
+            c["formattedValue"] = "TRUE" if checkbox else "FALSE"
+            c["userEnteredValue"] = {"boolValue": checkbox}
+            c["effectiveValue"] = {"boolValue": checkbox}
+            c["dataValidation"] = {
+                "condition": {"type": "BOOLEAN"},
+                "showCustomUi": True,
+            }
+        elif formula:
             c["userEnteredValue"] = {"formulaValue": formula}
+            if num is not None:
+                c["effectiveValue"] = {"numberValue": num}
+            else:
+                c["effectiveValue"] = {"stringValue": disp}
         elif num is not None:
             c["userEnteredValue"] = {"numberValue": num}
-        else:
-            c["userEnteredValue"] = {"stringValue": disp}
-        if num is not None:
             c["effectiveValue"] = {"numberValue": num}
         else:
+            c["userEnteredValue"] = {"stringValue": disp}
             c["effectiveValue"] = {"stringValue": disp}
+        if dropdown:
+            c["dataValidation"] = {
+                "condition": {
+                    "type": "ONE_OF_LIST",
+                    "values": [{"userEnteredValue": v} for v in dropdown],
+                },
+                "showCustomUi": True,
+            }
         fmt: dict = {}
         if bg:
             fmt["backgroundColor"] = {"red": bg[0], "green": bg[1], "blue": bg[2]}
@@ -883,6 +903,7 @@ def main() -> None:
             c["hyperlink"] = link
         return c
 
+    status_opts = ["On Track", "Approved", "In Review", "Blocked"]
     hdr_blue = (0.81, 0.89, 0.96)
     soft_green = (0.85, 0.92, 0.83)
     soft_amber = (0.99, 0.90, 0.80)
@@ -911,7 +932,7 @@ def main() -> None:
                         "startRowIndex": 0,
                         "endRowIndex": 1,
                         "startColumnIndex": 0,
-                        "endColumnIndex": 6,
+                        "endColumnIndex": 7,
                     }
                 ],
                 "data": [
@@ -935,7 +956,8 @@ def main() -> None:
                                     cell("Q2 Plan", bold=True, bg=soft_gray),
                                     cell("Q3 Forecast", bold=True, bg=soft_gray),
                                     cell("FY Total", bold=True, bg=soft_gray),
-                                    cell("Status / RFC Link", bold=True, bg=soft_gray),
+                                    cell("Status", bold=True, bg=soft_gray),
+                                    cell("Sign-off", bold=True, bg=soft_gray),
                                 ]
                             },
                             {
@@ -944,6 +966,7 @@ def main() -> None:
                                         "Compute Fleet",
                                         bold=True,
                                         note="Includes spot fallback savings & 1-yr committed-use discount starting Q3.",
+                                        link="https://docs.google.com/document/d/demo-doc-rfc/edit",
                                     ),
                                     cell("$46,500", num=46500),
                                     cell("$48,200", num=48200),
@@ -954,11 +977,8 @@ def main() -> None:
                                         formula="=SUM(B3:D3)",
                                         bold=True,
                                     ),
-                                    cell(
-                                        "On Track (See RFC)",
-                                        bg=soft_green,
-                                        link="https://docs.google.com/document/d/demo-doc-rfc/edit",
-                                    ),
+                                    cell("On Track", dropdown=status_opts),
+                                    cell("", checkbox=True),
                                 ]
                             },
                             {
@@ -968,7 +988,8 @@ def main() -> None:
                                     cell("$19,100", num=19100),
                                     cell("$19,600", num=19600),
                                     cell("$57,100", num=57100, formula="=SUM(B4:D4)", bold=True),
-                                    cell("Approved", bg=soft_green),
+                                    cell("Approved", dropdown=status_opts),
+                                    cell("", checkbox=True),
                                 ]
                             },
                             {
@@ -978,7 +999,8 @@ def main() -> None:
                                     cell("$14,200", num=14200, bg=soft_amber),
                                     cell("$13,500", num=13500),
                                     cell("$40,600", num=40600, formula="=SUM(B5:D5)", bold=True),
-                                    cell("Sampling Review", bg=soft_amber),
+                                    cell("In Review", dropdown=status_opts),
+                                    cell("", checkbox=False),
                                 ]
                             },
                             {
@@ -988,7 +1010,8 @@ def main() -> None:
                                     cell("$11,400", num=11400),
                                     cell("$14,900", num=14900, bg=soft_rose),
                                     cell("$36,100", num=36100, formula="=SUM(B6:D6)", bold=True),
-                                    cell("Needs Optimization", bg=soft_rose),
+                                    cell("Blocked", dropdown=status_opts),
+                                    cell("", checkbox=False),
                                 ]
                             },
                             {
@@ -998,7 +1021,8 @@ def main() -> None:
                                     cell("$6,400", num=6400),
                                     cell("$6,700", num=6700),
                                     cell("$19,200", num=19200, formula="=SUM(B7:D7)", bold=True),
-                                    cell("Nominal", bg=soft_green),
+                                    cell("Approved", dropdown=status_opts),
+                                    cell("", checkbox=True),
                                 ]
                             },
                             {
@@ -1008,7 +1032,8 @@ def main() -> None:
                                     cell("$99,300", num=99300, formula="=SUM(C3:C7)", bold=True, bg=hdr_blue),
                                     cell("$99,500", num=99500, formula="=SUM(D3:D7)", bold=True, bg=hdr_blue),
                                     cell("$184,200", num=184200, formula="=SUM(E3:E7)", bold=True, bg=hdr_blue),
-                                    cell("Variance: -2.4% vs FY26", bold=True, bg=hdr_blue),
+                                    cell("-2.4% vs FY26", bold=True, bg=hdr_blue),
+                                    cell("3/5", bold=True, bg=hdr_blue),
                                 ]
                             },
                         ],
