@@ -46,6 +46,7 @@ pub struct ColumnsView<'a> {
     pub parent_active_id: Option<&'a str>,
     pub current_items: &'a [DriveItem],
     pub current_loading: bool,
+    pub current_error: Option<&'a str>,
     pub cursor: usize,
     pub scroll: usize,
     pub selected_ids: &'a HashSet<String>,
@@ -126,7 +127,7 @@ pub fn render_columns(
         draw_vertical_divider(pr.x + pr.width, area.y, area.height, divider_style, buf);
     }
 
-    render_current_column(current_rect, buf, view);
+    render_current_column(current_rect, buf, view, hyperlinks);
 
     if let Some(pvr) = preview_rect {
         draw_vertical_divider(
@@ -212,23 +213,112 @@ fn render_parent_column(area: Rect, buf: &mut Buffer, view: &ColumnsView<'_>) {
     }
 }
 
-fn render_current_column(area: Rect, buf: &mut Buffer, view: &ColumnsView<'_>) {
+fn render_current_column(
+    area: Rect,
+    buf: &mut Buffer,
+    view: &ColumnsView<'_>,
+    hyperlinks: &mut HyperlinkRegistry,
+) {
     if area.width < 6 || area.height == 0 {
         return;
     }
 
     if view.current_items.is_empty() {
-        let y = area.y + 1.min(area.height.saturating_sub(1));
-        let line = if view.current_loading {
+        let pad_x = area.x + 2;
+        let text_w = area.width.saturating_sub(3);
+        let y0 = area.y + 1.min(area.height.saturating_sub(1));
+        if view.current_loading {
             let frame = SPINNER_FRAMES[view.spinner_tick % SPINNER_FRAMES.len()];
-            Line::from(Span::styled(
-                format!("  {frame} Loading folder…"),
-                theme::info_style(),
-            ))
+            buf.set_line(
+                pad_x,
+                y0,
+                &Line::from(Span::styled(
+                    format!("{frame} Loading folder…"),
+                    theme::info_style(),
+                )),
+                text_w,
+            );
+        } else if let Some(err) = view.current_error {
+            let mut y = y0;
+            buf.set_line(
+                pad_x,
+                y,
+                &Line::from(Span::styled(
+                    "Unable to load folder",
+                    theme::error_style().add_modifier(Modifier::BOLD),
+                )),
+                text_w,
+            );
+            y += 2;
+            // Word-wrap error message cleanly inside the center column
+            let max_w = usize::from(text_w).max(10);
+            let mut cur = String::new();
+            let mut activation_url: Option<String> = None;
+            for word in err.split_whitespace() {
+                if word.starts_with("https://") && activation_url.is_none() {
+                    activation_url = Some(word.trim_end_matches(['.', ',', ')', ']']).to_string());
+                }
+                if cur.is_empty() {
+                    cur.push_str(word);
+                } else if cur.width() + 1 + word.width() <= max_w {
+                    cur.push(' ');
+                    cur.push_str(word);
+                } else {
+                    if y < area.y + area.height {
+                        buf.set_line(
+                            pad_x,
+                            y,
+                            &Line::from(Span::styled(cur.clone(), theme::subtext_style())),
+                            text_w,
+                        );
+                        y += 1;
+                    }
+                    cur = word.to_string();
+                }
+            }
+            if !cur.is_empty() && y < area.y + area.height {
+                buf.set_line(
+                    pad_x,
+                    y,
+                    &Line::from(Span::styled(cur, theme::subtext_style())),
+                    text_w,
+                );
+                y += 2;
+            }
+            if let Some(url) = activation_url {
+                if y < area.y + area.height {
+                    let tag = hyperlinks.register(url);
+                    buf.set_line(
+                        pad_x,
+                        y,
+                        &Line::from(Span::styled(
+                            "Open activation link in browser ↗",
+                            theme::link_style().underline_color(tag),
+                        )),
+                        text_w,
+                    );
+                    y += 2;
+                }
+            }
+            if y < area.y + area.height {
+                buf.set_line(
+                    pad_x,
+                    y,
+                    &Line::from(Span::styled(
+                        "Press R to retry once enabled.",
+                        theme::info_style(),
+                    )),
+                    text_w,
+                );
+            }
         } else {
-            Line::from(Span::styled("  (empty folder)", theme::muted_style()))
-        };
-        buf.set_line(area.x, y, &line, area.width);
+            buf.set_line(
+                pad_x,
+                y0,
+                &Line::from(Span::styled("(empty folder)", theme::muted_style())),
+                text_w,
+            );
+        }
         return;
     }
 

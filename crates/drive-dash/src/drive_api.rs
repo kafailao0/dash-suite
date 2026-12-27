@@ -361,7 +361,21 @@ impl DriveApi {
         }
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        let brief = body.lines().take(6).collect::<Vec<_>>().join(" ");
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(msg) = v
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+            {
+                let clean = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+                bail!("{op} failed ({status}): {clean}");
+            }
+        }
+        let brief = body
+            .split_whitespace()
+            .take(30)
+            .collect::<Vec<_>>()
+            .join(" ");
         bail!("{op} failed ({status}): {brief}");
     }
 

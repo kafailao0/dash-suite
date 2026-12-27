@@ -260,6 +260,7 @@ pub struct App {
 
     // Loading & Preview state
     loading_folders: HashSet<String>,
+    folder_errors: HashMap<String, String>,
     preview_target_id: Option<String>,
     preview_content: PreviewContent,
     preview_scroll: usize,
@@ -366,6 +367,7 @@ impl App {
             clipboard: None,
             last_trashed: Vec::new(),
             loading_folders: HashSet::new(),
+            folder_errors: HashMap::new(),
             preview_target_id: None,
             preview_content: PreviewContent::None,
             preview_scroll: 0,
@@ -742,6 +744,11 @@ impl App {
         } else {
             self.loading_folders.contains(&current_folder_id)
         };
+        let current_error = if self.search.is_some() {
+            None
+        } else {
+            self.folder_errors.get(&current_folder_id).cloned()
+        };
 
         // Update footer model
         let active_tasks = self.active_tasks_count();
@@ -826,6 +833,7 @@ impl App {
                 parent_active_id: parent_active_id.as_deref(),
                 current_items: &items,
                 current_loading,
+                current_error: current_error.as_deref(),
                 cursor,
                 scroll,
                 selected_ids: &selected_ids,
@@ -3013,6 +3021,7 @@ impl App {
                 append,
             } => {
                 self.loading_folders.remove(&folder_id);
+                self.folder_errors.remove(&folder_id);
                 if append {
                     self.cache
                         .append_folder(&folder_id, items.clone(), next_page_token);
@@ -3036,6 +3045,7 @@ impl App {
             }
             AppEvent::FolderLoadFailed { folder_id, error } => {
                 self.loading_folders.remove(&folder_id);
+                self.folder_errors.insert(folder_id.clone(), error.clone());
                 if self.active_tab().current_folder_id() == folder_id {
                     self.footer.toast = Some(Toast::error(error.clone()));
                 }
