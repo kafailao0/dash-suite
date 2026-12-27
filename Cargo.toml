@@ -4,6 +4,7 @@ members = [
     "crates/dash-auth",
     "crates/dash-ui",
     "crates/drive-dash",
+    "crates/gdocs-dash",
     "crates/gmail-dash",
     "crates/keep-dash",
 ]

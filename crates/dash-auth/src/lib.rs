@@ -29,6 +29,8 @@ pub const SCOPE_GMAIL_MODIFY: &str = "https://www.googleapis.com/auth/gmail.modi
 pub const SCOPE_GMAIL_SETTINGS_BASIC: &str = "https://www.googleapis.com/auth/gmail.settings.basic";
 pub const SCOPE_CALENDAR_EVENTS: &str = "https://www.googleapis.com/auth/calendar.events";
 pub const SCOPE_DRIVE: &str = "https://www.googleapis.com/auth/drive";
+pub const SCOPE_DOCUMENTS: &str = "https://www.googleapis.com/auth/documents";
+pub const SCOPE_SPREADSHEETS: &str = "https://www.googleapis.com/auth/spreadsheets";
 pub const SCOPE_CONTACTS_READONLY: &str = "https://www.googleapis.com/auth/contacts.readonly";
 pub const SCOPE_CONTACTS_OTHER_READONLY: &str =
     "https://www.googleapis.com/auth/contacts.other.readonly";

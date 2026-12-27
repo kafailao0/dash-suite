@@ -1,0 +1,129 @@
+//! `gdocs-dash` CLI entry point and terminal lifecycle.
+
+use std::io;
+use std::process;
+
+use anyhow::Result;
+use clap::Parser;
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::execute;
+use dash_auth::run_login_flow;
+use dash_ui::terminal::{enter_terminal, install_signal_handlers};
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+
+use gdocs_dash::app::{cleanup_terminal_on_exit, exit_code_for, App, AppExit};
+use gdocs_dash::cli::Cli;
+use gdocs_dash::config::{AppPaths, Config};
+
+#[tokio::main]
+async fn main() {
+    let code = match real_main().await {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = execute!(io::stdout(), DisableMouseCapture);
+            cleanup_terminal_on_exit(AppExit::Quit);
+            eprintln!("gdocs-dash error: {err:#}");
+            1
+        }
+    };
+    if code != 0 {
+        process::exit(code);
+    }
+}
+
+async fn real_main() -> Result<i32> {
+    let cli = Cli::parse();
+    let paths = AppPaths::resolve(cli.account.as_deref())?;
+    let config_path = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| paths.config_file.clone());
+    let mut config = Config::load(&config_path)?;
+
+    if let Some(port) = cli.port {
+        config.oauth_port = port;
+    }
+    if let Some(secret) = cli.client_secret.clone() {
+        config.client_secret_path = Some(secret);
+    }
+    let poll_interval = cli.poll_interval.unwrap_or(config.poll_interval_secs);
+
+    if cli.wants_auth_status() {
+        let secret_path = config.resolved_client_secret_path(&paths);
+        println!("gdocs-dash auth status");
+        println!(
+            "  Account       : {}",
+            paths.account.as_deref().unwrap_or("default")
+        );
+        println!(
+            "  Client secret : {} ({})",
+            secret_path.display(),
+            if secret_path.exists() {
+                "present"
+            } else {
+                "missing"
+            }
+        );
+        println!(
+            "  Token file    : {} ({})",
+            paths.token_file.display(),
+            if paths.token_file.exists() {
+                "present"
+            } else {
+                "missing"
+            }
+        );
+        println!("  Scopes        : {}", config.required_scopes().join(", "));
+        return Ok(0);
+    }
+
+    if cli.wants_login() {
+        paths.ensure_dirs()?;
+        let secret_path = config.resolved_client_secret_path(&paths);
+        let scopes = config.required_scopes();
+        run_login_flow(
+            "gdocs-dash",
+            &secret_path,
+            &paths.token_file,
+            config.oauth_port,
+            &scopes,
+        )
+        .await?;
+        return Ok(0);
+    }
+
+    let launch_target = cli.resolved_target();
+
+    let should_exit = install_signal_handlers()?;
+    enter_terminal()?;
+    let _ = execute!(io::stdout(), EnableMouseCapture);
+
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+
+    let run_result = {
+        let mut app = App::new(
+            config,
+            config_path,
+            paths,
+            launch_target,
+            cli.offline,
+            poll_interval,
+        )?;
+        app.run(&mut terminal, should_exit).await
+    };
+
+    let _ = execute!(io::stdout(), DisableMouseCapture);
+
+    match run_result {
+        Ok(exit) => {
+            cleanup_terminal_on_exit(exit);
+            Ok(exit_code_for(exit))
+        }
+        Err(err) => {
+            cleanup_terminal_on_exit(AppExit::Quit);
+            Err(err)
+        }
+    }
+}
