@@ -52,10 +52,41 @@ impl DocsClient {
         Ok(format!("Bearer {token}"))
     }
 
-    /// `GET /v1/documents/{documentId}?includeTabsContent=true&suggestionsViewMode=SUGGESTIONS_INLINE`
+    /// Lightweight revision probe: `GET /v1/documents/{documentId}?fields=revisionId` (~40 bytes).
     ///
-    /// Returns `(parsed_document, raw_json_bytes)` so the caller can persist the raw JSON
-    /// directly to the local offline cache.
+    /// Used to verify whether a locally cached document is already in sync with Google Docs
+    /// before downloading the full multi-megabyte document payload.
+    pub async fn get_revision_id(&self, document_id: &str) -> Result<Option<String>> {
+        let auth = self.bearer().await?;
+        let resp = self
+            .http
+            .get(format!("{DOCS_API_BASE}/documents/{document_id}"))
+            .header(AUTHORIZATION, auth)
+            .query(&[("fields", "revisionId")])
+            .send()
+            .await
+            .context("Docs documents.get revisionId probe failed")?;
+
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .context("failed to read Docs revisionId response")?;
+        if !status.is_success() {
+            let body = String::from_utf8_lossy(&bytes);
+            return Err(format_google_api_error("Docs", status, &body));
+        }
+
+        let parsed: ApiRevisionProbe = serde_json::from_slice(&bytes)
+            .context("failed to parse Google Docs revisionId response")?;
+        Ok(parsed.revision_id)
+    }
+
+    /// `GET /v1/documents/{documentId}?includeTabsContent=true&suggestionsViewMode=SUGGESTIONS_INLINE&fields=...`
+    ///
+    /// Projects only the fields used by `GoogleDocument` (omitting unused top-level style/header
+    /// metadata) while preserving arbitrarily nested `tabs`/`childTabs`. Returns
+    /// `(parsed_document, raw_json_bytes)` so the caller can persist raw JSON directly to cache.
     pub async fn get_document(&self, document_id: &str) -> Result<(GoogleDocument, Vec<u8>)> {
         let auth = self.bearer().await?;
         let resp = self
@@ -65,6 +96,10 @@ impl DocsClient {
             .query(&[
                 ("includeTabsContent", "true"),
                 ("suggestionsViewMode", "SUGGESTIONS_INLINE"),
+                (
+                    "fields",
+                    "documentId,title,revisionId,body,lists,inlineObjects,footnotes,tabs",
+                ),
             ])
             .send()
             .await
@@ -141,6 +176,13 @@ impl DocsClient {
             revision_id: parsed.write_control.and_then(|w| w.required_revision_id),
         })
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiRevisionProbe {
+    #[serde(default)]
+    revision_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -756,7 +756,7 @@ impl ExitModal {
             )),
             Line::default(),
             Line::from(vec![
-                btn("[q] Quit", 0),
+                btn("[y] Quit", 0),
                 Span::raw("  "),
                 btn("[r] Restart", 1),
                 Span::raw("  "),
@@ -1773,6 +1773,8 @@ mod tests {
         );
         assert_eq!(EXIT_CODE_RESTART, 75);
 
+        modal.open();
+        assert_eq!(modal.handle_key(key(KeyCode::Char('y'))), ExitAction::Quit);
         modal.open();
         assert_eq!(modal.handle_key(key(KeyCode::Char('q'))), ExitAction::Quit);
     }

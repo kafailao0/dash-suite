@@ -1784,6 +1784,137 @@ fn update_text_attrs_req(
     }))
 }
 
+/// Deterministically compute exact post-`batchUpdate` UTF-16 `[orig_start_index, orig_end_index)`
+/// coordinates for every paragraph in `edited`, enabling zero-extra-roundtrip fast saves on
+/// large documents when no structural table ops occurred and `batchUpdate` returned `requiredRevisionId`.
+///
+/// Returns `None` if coordinates cannot be determined with 100% certainty (triggering a safe
+/// fallback `documents.get` refresh).
+pub fn compute_post_save_paragraphs(
+    base: &[EditableParagraph],
+    edited: &[EditableParagraph],
+) -> Option<Vec<EditableParagraph>> {
+    let base_map: HashMap<&str, &EditableParagraph> =
+        base.iter().map(|p| (p.key.as_str(), p)).collect();
+    let edited_keys: HashSet<&str> = edited.iter().map(|p| p.key.as_str()).collect();
+
+    // Events: `(anchor_index, is_insertion, utf16_delta)`
+    let mut events: Vec<(i64, bool, i64)> = Vec::new();
+
+    // 1. Deleted base paragraphs
+    for bp in base {
+        if !edited_keys.contains(bp.key.as_str()) {
+            if bp.table_cell.is_some() {
+                return None;
+            }
+            let (s, e) = (bp.orig_start_index?, bp.orig_end_index?);
+            if e <= s || s < 1 {
+                return None;
+            }
+            events.push((s, false, -(e - s)));
+        }
+    }
+
+    // 2. Modified existing paragraphs
+    let mut own_deltas: HashMap<&str, i64> = HashMap::new();
+    for ep in edited {
+        let Some(bp) = base_map.get(ep.key.as_str()) else {
+            continue;
+        };
+        let (s, e) = (bp.orig_start_index?, bp.orig_end_index?);
+        if e <= s || s < 1 {
+            return None;
+        }
+        // Conservative fallback for nested bullet tab-consumption edge cases
+        if bp.bullet_nesting != ep.bullet_nesting && ep.bullet_nesting > 0 {
+            return None;
+        }
+        let delta = utf16_len(&ep.text) - utf16_len(&bp.text);
+        if delta != 0 {
+            events.push((s, false, delta));
+        }
+        own_deltas.insert(ep.key.as_str(), delta);
+    }
+
+    // 3. Newly inserted top-level paragraphs (exact same anchor resolution as `build_surgical_batch_requests`)
+    let mut last_anchor_end = base
+        .last()
+        .and_then(|p| p.orig_end_index)
+        .unwrap_or(1)
+        .max(1);
+    let mut insertion_offsets: HashMap<usize, (i64, i64, i64)> = HashMap::new();
+    let mut group_running: HashMap<i64, i64> = HashMap::new();
+
+    for (idx, ep) in edited.iter().enumerate() {
+        if base_map.contains_key(ep.key.as_str()) {
+            if let Some(e) = ep.orig_end_index {
+                last_anchor_end = e;
+            }
+            continue;
+        }
+        if ep.table_cell.is_some() {
+            return None;
+        }
+        if ep.bullet_ordered.is_some() && ep.bullet_nesting > 0 {
+            return None;
+        }
+        let insert_at = edited[..idx]
+            .iter()
+            .rev()
+            .find_map(|p| p.orig_end_index)
+            .unwrap_or(last_anchor_end)
+            .max(1);
+        let clean_text: String = ep.text.chars().filter(|&c| c != ATOMIC_SENTINEL).collect();
+        let para_utf16 = utf16_len(&clean_text) + 1;
+        let offset = group_running.entry(insert_at).or_insert(0);
+        insertion_offsets.insert(idx, (insert_at, *offset, para_utf16));
+        *offset += para_utf16;
+    }
+    for (insert_at, total_len) in group_running {
+        if total_len > 0 {
+            events.push((insert_at, true, total_len));
+        }
+    }
+
+    // 4. Compute exact post-save coordinates for every paragraph in `edited`
+    let mut out = Vec::with_capacity(edited.len());
+    for (idx, ep) in edited.iter().enumerate() {
+        let mut updated = ep.clone();
+        if let Some(bp) = base_map.get(ep.key.as_str()) {
+            let (s, e) = (bp.orig_start_index?, bp.orig_end_index?);
+            let shift_before: i64 = events
+                .iter()
+                .filter(|&&(ev_a, is_ins, _)| ev_a < s || (is_ins && ev_a <= s))
+                .map(|&(_, _, d)| d)
+                .sum();
+            let own_delta = own_deltas.get(ep.key.as_str()).copied().unwrap_or(0);
+            let ns = s + shift_before;
+            let ne = e + shift_before + own_delta;
+            if ns < 1 || ne <= ns {
+                return None;
+            }
+            updated.orig_start_index = Some(ns);
+            updated.orig_end_index = Some(ne);
+        } else {
+            let &(insert_at, offset_in_group, para_utf16) = insertion_offsets.get(&idx)?;
+            let shift_before: i64 = events
+                .iter()
+                .filter(|&&(ev_a, _, _)| ev_a < insert_at)
+                .map(|&(_, _, d)| d)
+                .sum();
+            let ns = insert_at + shift_before + offset_in_group;
+            let ne = ns + para_utf16;
+            if ns < 1 || ne <= ns {
+                return None;
+            }
+            updated.orig_start_index = Some(ns);
+            updated.orig_end_index = Some(ne);
+        }
+        out.push(updated);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2020,5 +2151,76 @@ mod tests {
             rebase_edits_against_remote(&base, &local_conflict, &[], &remote_parsed, 0),
             RebaseOutcome::Conflict { .. }
         ));
+    }
+
+    #[test]
+    fn compute_post_save_paragraphs_matches_exact_utf16_indices_and_is_fast_on_large_doc() {
+        // Synthetic 20-page document (800 paragraphs)
+        let mut base = Vec::with_capacity(800);
+        let mut idx = 1i64;
+        for i in 0..800 {
+            let text = format!("Paragraph {i:04}: The quick brown fox jumps over the lazy dog.");
+            let len = utf16_len(&text) + 1;
+            base.push(mk_para(&format!("p:{i}"), &text, idx, idx + len));
+            idx += len;
+        }
+
+        // Small chunk edit in the middle + 1 insertion + 1 deletion
+        let mut edited = base.clone();
+        edited[400].text.push_str(" [edited]"); // +9 UTF-16 units
+        let mut inserted = EditableParagraph::new_empty("new:1".into(), None);
+        inserted.text = "Brand new line".into(); // 14 + 1 = 15 UTF-16 units
+        edited.insert(401, inserted);
+        let del_len = base[600].orig_end_index.unwrap() - base[600].orig_start_index.unwrap();
+        edited.remove(601); // original p:600 shifted to 601 after insert
+
+        let t0 = std::time::Instant::now();
+        let reqs = build_surgical_batch_requests(&base, &edited, &[], None);
+        let post = compute_post_save_paragraphs(&base, &edited).expect("fast post-save indices");
+        let elapsed = t0.elapsed();
+
+        assert!(!reqs.is_empty());
+        assert!(
+            elapsed.as_millis() < 100,
+            "800-paragraph surgical diff + index update took {:?}",
+            elapsed
+        );
+
+        // Paragraphs before 400 stay untouched
+        assert_eq!(post[399].orig_start_index, base[399].orig_start_index);
+        assert_eq!(post[399].orig_end_index, base[399].orig_end_index);
+        // Paragraph 400 expanded by +9
+        assert_eq!(post[400].orig_start_index, base[400].orig_start_index);
+        assert_eq!(
+            post[400].orig_end_index,
+            Some(base[400].orig_end_index.unwrap() + 9)
+        );
+        // Inserted paragraph sits immediately after p:400
+        assert_eq!(post[401].orig_start_index, post[400].orig_end_index);
+        assert_eq!(
+            post[401].orig_end_index,
+            Some(post[400].orig_end_index.unwrap() + 15)
+        );
+        // Original p:401 (now at 402) shifted by +9 + 15 = +24
+        assert_eq!(
+            post[402].orig_start_index,
+            Some(base[401].orig_start_index.unwrap() + 24)
+        );
+        // Original p:601 (now at 601 after removing p:600) shifted by +24 - del_len
+        assert_eq!(
+            post[601].orig_start_index,
+            Some(base[601].orig_start_index.unwrap() + 24 - del_len)
+        );
+
+        // Verify a second sequential small edit on top of `post` produces exact surgical request!
+        let mut edited2 = post.clone();
+        edited2[401].text.push('!');
+        let reqs2 = build_surgical_batch_requests(&post, &edited2, &[], None);
+        assert_eq!(reqs2.len(), 1);
+        assert_eq!(reqs2[0]["insertText"]["text"], "!");
+        assert_eq!(
+            reqs2[0]["insertText"]["location"]["index"],
+            post[401].orig_start_index.unwrap() + 14
+        );
     }
 }

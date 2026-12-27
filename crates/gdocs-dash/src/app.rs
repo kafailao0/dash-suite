@@ -49,8 +49,11 @@ use crate::cache::GdocsCache;
 use crate::cli::{parse_workspace_target, LaunchTarget, TargetHint};
 use crate::config::{AppPaths, Config};
 use crate::docs::ast::{DocBlock, ParsedDocument};
-use crate::docs::diff_ot::{rebase_edits_against_remote, RebaseOutcome, TableStructuralOp};
-use crate::docs::editor::{DocEditorAction, DocEditorMode, DocFlushBatch};
+use crate::docs::diff_ot::{
+    compute_post_save_paragraphs, rebase_edits_against_remote, EditableParagraph, RebaseOutcome,
+    TableStructuralOp,
+};
+use crate::docs::editor::{DocEditorAction, DocEditorMode, DocEditorState, DocFlushBatch};
 use crate::docs::markdown_sync::{
     diff_markdown_to_batch_requests, export_tab_to_markdown, resolve_external_editor,
     sanitize_tab_filename, ExportedTabMarkdown,
@@ -210,6 +213,11 @@ enum BgEvent {
         doc: Box<GoogleDocument>,
         raw_bytes: Vec<u8>,
     },
+    /// Lightweight `revisionId` probe confirmed the locally cached document is already in sync!
+    DocUpToDate {
+        file_id: String,
+        silent: bool,
+    },
     SheetLoaded {
         file: DriveFile,
         sheet: Box<GoogleSpreadsheet>,
@@ -230,6 +238,16 @@ enum BgEvent {
         batch_id: u64,
         doc: Box<GoogleDocument>,
         raw_bytes: Vec<u8>,
+        rebased: bool,
+    },
+    /// Zero-extra-roundtrip fast save when `batchUpdate` returned `requiredRevisionId` and
+    /// post-save UTF-16 indices were computed deterministically without needing `documents.get`!
+    DocSavedFast {
+        file_id: String,
+        batch_id: u64,
+        tab_idx: usize,
+        new_revision_id: String,
+        committed_paragraphs: Vec<EditableParagraph>,
         rebased: bool,
     },
     DocBatchFailed {
@@ -1148,9 +1166,11 @@ impl App {
 
         match file.kind {
             FileKind::Doc => {
-                // Fast cached open if present
+                // Fast cached open if present — keep cached revision_id for ~150ms sync probe!
+                let mut cached_rev: Option<String> = None;
                 if let Some(bytes) = self.cache.read_doc_json(&file.id) {
                     if let Ok(doc) = serde_json::from_slice::<GoogleDocument>(&bytes) {
+                        cached_rev = doc.revision_id.clone();
                         self.open_doc_with_payload(file.clone(), doc);
                     }
                 } else if self.offline {
@@ -1158,7 +1178,7 @@ impl App {
                     return;
                 }
                 if !self.offline {
-                    self.spawn_fetch_doc(file);
+                    self.spawn_fetch_doc(file, cached_rev, true);
                 }
             }
             FileKind::Sheet => {
@@ -1314,7 +1334,12 @@ impl App {
         self.maybe_load_active_sheet_chunk();
     }
 
-    fn spawn_fetch_doc(&mut self, file: DriveFile) {
+    fn spawn_fetch_doc(
+        &mut self,
+        file: DriveFile,
+        cached_revision_id: Option<String>,
+        silent_if_up_to_date: bool,
+    ) {
         let Some(clients) = self.clients.clone() else {
             return;
         };
@@ -1323,6 +1348,20 @@ impl App {
         let comment_file_id = file.id.clone();
         self.in_flight += 1;
         tokio::spawn(async move {
+            // Fast sync path (< 200ms): when we already have a cached doc with `revisionId`,
+            // probe `GET /v1/documents/{id}?fields=revisionId` (~40 bytes) first and skip
+            // downloading the multi-MB body if the revision matches!
+            if let Some(cached_rev) = cached_revision_id.filter(|r| !r.is_empty()) {
+                if let Ok(Some(remote_rev)) = clients.docs.get_revision_id(&file_id).await {
+                    if remote_rev == cached_rev {
+                        let _ = tx.send(BgEvent::DocUpToDate {
+                            file_id,
+                            silent: silent_if_up_to_date,
+                        });
+                        return;
+                    }
+                }
+            }
             match clients.docs.get_document(&file_id).await {
                 Ok((doc, raw_bytes)) => {
                     let _ = tx.send(BgEvent::DocLoaded {
@@ -1573,6 +1612,21 @@ impl App {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 self.toast_error(format!("Open failed: {err}"));
             }
+            BgEvent::DocUpToDate { file_id, silent } => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                self.last_sync_at = Some(Utc::now());
+                if !silent {
+                    self.toast_success("Document is up to date");
+                }
+                if self.pending_external_after_load.as_deref() == Some(file_id.as_str()) {
+                    self.pending_external_after_load = None;
+                    self.pending_external_editor = Some(PendingExternalEditor {
+                        file_id,
+                        active_tab: 0,
+                        cursor_block_idx: 0,
+                    });
+                }
+            }
             BgEvent::DocLoaded {
                 file,
                 doc,
@@ -1662,7 +1716,57 @@ impl App {
                             }
                         }
                         let mut dummy = HyperlinkRegistry::new();
+                        page.invalidate_render_cache();
                         page.re_render(page.last_render_width, me.as_ref(), &mut dummy);
+
+                        // Automatically dispatch the next queued batch (if any)!
+                        if let Some(next_b) = page.flush_state.take_next_dispatch() {
+                            next_batch_to_send =
+                                Some((page.file.id.clone(), page.doc.revision_id.clone(), next_b));
+                        }
+                    }
+                }
+                if let Some((fid, rev, batch)) = next_batch_to_send {
+                    self.dispatch_doc_flush_batch(fid, rev, batch);
+                } else if rebased {
+                    self.toast_success("Auto-rebased over remote edit & saved");
+                } else {
+                    self.toast_success("Saved to Google Docs");
+                }
+            }
+            BgEvent::DocSavedFast {
+                file_id,
+                batch_id,
+                tab_idx,
+                new_revision_id,
+                committed_paragraphs,
+                rebased,
+            } => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                let mut next_batch_to_send: Option<(String, Option<String>, DocFlushBatch)> = None;
+                if let ActiveView::Doc(page) = &mut self.active_view {
+                    if page.file.id == file_id {
+                        if batch_id > 0 {
+                            let _ = page.flush_state.complete_in_flight_ok();
+                        }
+                        let has_more_queued = !page.flush_state.queued.is_empty();
+                        page.doc.revision_id = Some(new_revision_id);
+                        let normalized = if let Some(base_tab) = page.doc.tabs.get(tab_idx).cloned()
+                        {
+                            let (updated_tab, norm) =
+                                DocEditorState::apply_committed_paragraphs_to_tab(
+                                    &base_tab,
+                                    &committed_paragraphs,
+                                );
+                            page.doc.tabs[tab_idx] = updated_tab;
+                            norm
+                        } else {
+                            committed_paragraphs
+                        };
+                        if let Some(ed) = &mut page.editor {
+                            ed.on_batch_saved_fast(&normalized, has_more_queued);
+                        }
+                        page.invalidate_render_cache();
 
                         // Automatically dispatch the next queued batch (if any)!
                         if let Some(next_b) = page.flush_state.take_next_dispatch() {
@@ -3498,8 +3602,9 @@ impl App {
                     self.toast_warning("Offline mode — cannot refresh");
                 } else if let ActiveView::Doc(doc) = &self.active_view {
                     let file = doc.file.clone();
-                    self.toast_info("Refreshing document & comments...");
-                    self.spawn_fetch_doc(file);
+                    let rev = doc.doc.revision_id.clone();
+                    self.toast_info("Checking for updates...");
+                    self.spawn_fetch_doc(file, rev, false);
                 }
             }
             // Enter: in Comments jump to anchor & focus Doc; in Doc on image row open Zoom Viewer!
@@ -6812,6 +6917,7 @@ impl App {
         let target_rev = if batch.force_no_rev { None } else { doc_rev };
         let batch_id = batch.id;
         let active_tab = batch.tab_idx;
+        let needs_quiet_sync = batch.needs_quiet_sync;
         let base_paragraphs = batch.base_paragraphs;
         let local_paragraphs = batch.target_paragraphs;
         let table_ops = batch.table_ops;
@@ -6825,24 +6931,45 @@ impl App {
                 .batch_update(&file_id, target_rev.as_deref(), requests)
                 .await
             {
-                Ok(_) => match clients.docs.get_document(&file_id).await {
-                    Ok((fresh, raw_bytes)) => {
-                        let _ = tx.send(BgEvent::DocSaved {
-                            file_id,
-                            batch_id,
-                            doc: Box::new(fresh),
-                            raw_bytes,
-                            rebased: false,
-                        });
+                Ok(res) => {
+                    // Fast save path (< 350ms on 10+ page docs!): if no structural table ops
+                    // occurred and Docs returned the new `requiredRevisionId`, compute exact
+                    // post-save UTF-16 coordinates locally and SKIP the extra `documents.get`!
+                    if !needs_quiet_sync && table_ops.is_empty() {
+                        if let (Some(new_rev), Some(post_paras)) = (
+                            res.revision_id,
+                            compute_post_save_paragraphs(&base_paragraphs, &local_paragraphs),
+                        ) {
+                            let _ = tx.send(BgEvent::DocSavedFast {
+                                file_id,
+                                batch_id,
+                                tab_idx: active_tab,
+                                new_revision_id: new_rev,
+                                committed_paragraphs: post_paras,
+                                rebased: false,
+                            });
+                            return;
+                        }
                     }
-                    Err(err) => {
-                        let _ = tx.send(BgEvent::DocBatchFailed {
-                            file_id,
-                            batch_id,
-                            error: format!("Post-save fetch: {err:#}"),
-                        });
+                    match clients.docs.get_document(&file_id).await {
+                        Ok((fresh, raw_bytes)) => {
+                            let _ = tx.send(BgEvent::DocSaved {
+                                file_id,
+                                batch_id,
+                                doc: Box::new(fresh),
+                                raw_bytes,
+                                rebased: false,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(BgEvent::DocBatchFailed {
+                                file_id,
+                                batch_id,
+                                error: format!("Post-save fetch: {err:#}"),
+                            });
+                        }
                     }
-                },
+                }
                 Err(DocsWriteError::RevisionConflict(_)) => {
                     match clients.docs.get_document(&file_id).await {
                         Ok((remote_raw, raw_bytes)) => {

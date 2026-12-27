@@ -303,6 +303,7 @@ pub struct DocEditorState {
     last_insert_at: Option<Instant>,
     pub dirty: bool,
     pub dirty_op_count: usize,
+    pub edit_version: u64,
     pub last_edit_at: Option<Instant>,
     next_new_id: usize,
 }
@@ -357,6 +358,7 @@ impl DocEditorState {
             last_insert_at: None,
             dirty: false,
             dirty_op_count: 0,
+            edit_version: 1,
             last_edit_at: None,
             next_new_id: 1,
         };
@@ -538,6 +540,55 @@ impl DocEditorState {
                 lp.table_cell = fp.table_cell;
             }
         }
+        self.edit_version = self.edit_version.wrapping_add(1);
+    }
+
+    /// Fast local reconciliation after `documents.batchUpdate` succeeds WITHOUT an extra
+    /// `documents.get` round-trip! Updates server UTF-16 anchor coordinates from deterministic
+    /// `committed_with_indices` while preserving 100% of live keystrokes typed in flight.
+    pub fn on_batch_saved_fast(
+        &mut self,
+        committed_with_indices: &[EditableParagraph],
+        has_more_queued: bool,
+    ) {
+        if committed_with_indices.is_empty() {
+            return;
+        }
+        if !has_more_queued
+            && !self.dirty
+            && self.paragraphs.len() == committed_with_indices.len()
+            && self
+                .paragraphs
+                .iter()
+                .zip(committed_with_indices.iter())
+                .all(|(a, b)| a.content_eq(b))
+        {
+            self.base_paragraphs = committed_with_indices.to_vec();
+            self.paragraphs = committed_with_indices.to_vec();
+            self.cursor_p = self.cursor_p.min(self.paragraphs.len().saturating_sub(1));
+            self.clamp_cursor_col();
+            self.edit_version = self.edit_version.wrapping_add(1);
+            return;
+        }
+
+        // User kept typing while batch was in flight: preserve live text/edits, update server
+        // anchor indices on every matching paragraph!
+        self.base_paragraphs = committed_with_indices.to_vec();
+        let mut used = vec![false; committed_with_indices.len()];
+        for lp in &mut self.paragraphs {
+            let matched = committed_with_indices
+                .iter()
+                .enumerate()
+                .find(|(fi, fp)| !used[*fi] && fp.key == lp.key);
+            if let Some((fi, fp)) = matched {
+                used[fi] = true;
+                lp.key = fp.key.clone();
+                lp.orig_start_index = fp.orig_start_index;
+                lp.orig_end_index = fp.orig_end_index;
+                lp.table_cell = fp.table_cell;
+            }
+        }
+        self.edit_version = self.edit_version.wrapping_add(1);
     }
 
     /// Re-baseline `base_paragraphs` if a failed batch is discarded (`Ctrl+X`).
@@ -550,6 +601,7 @@ impl DocEditorState {
         self.queued_table_ops.clear();
         self.dirty = false;
         self.dirty_op_count = 0;
+        self.edit_version = self.edit_version.wrapping_add(1);
         self.last_edit_at = None;
         self.cursor_p = self.cursor_p.min(self.paragraphs.len().saturating_sub(1));
         self.clamp_cursor_col();
@@ -562,154 +614,213 @@ impl DocEditorState {
         &self,
         base_tab: &ParsedDocTab,
     ) -> (ParsedDocTab, HashMap<String, usize>) {
-        // Group live paragraphs by their original key or table cell, plus newly inserted top-level paragraphs
-        type TableCellMap<'a> = HashMap<(usize, usize, usize), Vec<(usize, &'a EditableParagraph)>>;
-        let mut top_by_block: HashMap<usize, Vec<(usize, &EditableParagraph)>> = HashMap::new();
-        let mut table_cells: TableCellMap<'_> = HashMap::new();
-        let mut head_inserts: Vec<(usize, &EditableParagraph)> = Vec::new();
-        let mut last_top_block: Option<usize> = None;
+        materialize_tab_with_paragraphs(base_tab, &self.paragraphs)
+    }
 
-        for (pi, ep) in self.paragraphs.iter().enumerate() {
-            if let Some((tb, _, r, c)) = ep.table_cell {
-                table_cells.entry((tb, r, c)).or_default().push((pi, ep));
-                last_top_block = Some(tb);
-            } else if let Some(b_str) = ep.key.strip_prefix("p:") {
-                if let Ok(b_idx) = b_str.parse::<usize>() {
-                    top_by_block.entry(b_idx).or_default().push((pi, ep));
-                    last_top_block = Some(b_idx);
-                } else if let Some(prev_b) = last_top_block {
-                    top_by_block.entry(prev_b).or_default().push((pi, ep));
-                } else {
-                    head_inserts.push((pi, ep));
+    /// Materialize a [`ParsedDocTab`] from committed post-save paragraphs and normalize their
+    /// keys (`p:{b_idx}` / `t:{b_idx}:{r}:{c}:{cp_i}`) to match the new block indices.
+    pub fn apply_committed_paragraphs_to_tab(
+        base_tab: &ParsedDocTab,
+        committed: &[EditableParagraph],
+    ) -> (ParsedDocTab, Vec<EditableParagraph>) {
+        let (new_tab, key_map) = materialize_tab_with_paragraphs(base_tab, committed);
+        let mut normalized = committed.to_vec();
+        for (ast_key, pi) in key_map {
+            if let Some(ep) = normalized.get_mut(pi) {
+                if let Some(b_str) = ast_key.strip_prefix("b:") {
+                    ep.key = format!("p:{b_str}");
+                    ep.table_cell = None;
+                } else if let Some(rest) = ast_key.strip_prefix("t:") {
+                    ep.key = format!("t:{rest}");
+                    let parts: Vec<usize> = rest
+                        .split(':')
+                        .filter_map(|s| s.parse::<usize>().ok())
+                        .collect();
+                    if parts.len() == 4 {
+                        let ts = ep.table_cell.map(|t| t.1).unwrap_or(0);
+                        ep.table_cell = Some((parts[0], ts, parts[1], parts[2]));
+                    }
                 }
+            }
+        }
+        (new_tab, normalized)
+    }
+}
+
+pub fn materialize_tab_with_paragraphs(
+    base_tab: &ParsedDocTab,
+    paragraphs: &[EditableParagraph],
+) -> (ParsedDocTab, HashMap<String, usize>) {
+    // Group live paragraphs by their original key or table cell, plus newly inserted top-level paragraphs
+    type TableCellMap<'a> = HashMap<(usize, usize, usize), Vec<(usize, &'a EditableParagraph)>>;
+    let mut top_by_block: HashMap<usize, Vec<(usize, &EditableParagraph)>> = HashMap::new();
+    let mut table_cells: TableCellMap<'_> = HashMap::new();
+    let mut head_inserts: Vec<(usize, &EditableParagraph)> = Vec::new();
+    let mut last_top_block: Option<usize> = None;
+
+    for (pi, ep) in paragraphs.iter().enumerate() {
+        if let Some((tb, _, r, c)) = ep.table_cell {
+            table_cells.entry((tb, r, c)).or_default().push((pi, ep));
+            last_top_block = Some(tb);
+        } else if let Some(b_str) = ep.key.strip_prefix("p:") {
+            if let Ok(b_idx) = b_str.parse::<usize>() {
+                top_by_block.entry(b_idx).or_default().push((pi, ep));
+                last_top_block = Some(b_idx);
             } else if let Some(prev_b) = last_top_block {
                 top_by_block.entry(prev_b).or_default().push((pi, ep));
             } else {
                 head_inserts.push((pi, ep));
             }
+        } else if let Some(prev_b) = last_top_block {
+            top_by_block.entry(prev_b).or_default().push((pi, ep));
+        } else {
+            head_inserts.push((pi, ep));
         }
-
-        let mut new_blocks: Vec<DocBlock> = Vec::with_capacity(base_tab.blocks.len() + 8);
-        let mut key_to_editor_p: HashMap<String, usize> = HashMap::new();
-
-        for (pi, ep) in head_inserts {
-            let b_idx = new_blocks.len();
-            key_to_editor_p.insert(format!("b:{b_idx}"), pi);
-            new_blocks.push(DocBlock::Paragraph(ep.to_ast_paragraph(None)));
-        }
-
-        for (orig_b, block) in base_tab.blocks.iter().enumerate() {
-            match block {
-                DocBlock::Paragraph(orig_p) => {
-                    if let Some(list) = top_by_block.remove(&orig_b) {
-                        for (idx_in_list, (pi, ep)) in list.into_iter().enumerate() {
-                            let fb = if idx_in_list == 0 {
-                                orig_p.bullet.as_ref()
-                            } else {
-                                None
-                            };
-                            let b_idx = new_blocks.len();
-                            key_to_editor_p.insert(format!("b:{b_idx}"), pi);
-                            new_blocks.push(DocBlock::Paragraph(ep.to_ast_paragraph(fb)));
-                        }
-                    }
-                    // If absent from `top_by_block`, it was deleted locally -> omit!
-                }
-                DocBlock::Table {
-                    rows,
-                    col_count,
-                    start_index,
-                    end_index,
-                } => {
-                    let b_idx = new_blocks.len();
-                    // Check if local table edits altered rows/cols count for this block
-                    let mut max_r = rows.len();
-                    let mut max_c = *col_count;
-                    for &(tb, r, c) in table_cells.keys() {
-                        if tb == orig_b {
-                            max_r = max_r.max(r + 1);
-                            max_c = max_c.max(c + 1);
-                        }
-                    }
-                    let mut new_rows: Vec<Vec<TableCellAst>> = Vec::with_capacity(max_r);
-                    for r in 0..max_r {
-                        let orig_row = rows.get(r);
-                        let cols_in_row = orig_row.map(|rw| rw.len()).unwrap_or(max_c).max(1);
-                        let mut new_cells = Vec::with_capacity(cols_in_row);
-                        for c in 0..max_c {
-                            if let Some(cell_paras) = table_cells.remove(&(orig_b, r, c)) {
-                                let orig_cell = orig_row.and_then(|rw| rw.get(c));
-                                let mut ast_paras = Vec::with_capacity(cell_paras.len());
-                                for (cp_i, (pi, ep)) in cell_paras.into_iter().enumerate() {
-                                    let fb = orig_cell
-                                        .and_then(|oc| oc.paragraphs.get(cp_i))
-                                        .and_then(|op| op.bullet.as_ref());
-                                    key_to_editor_p.insert(format!("t:{b_idx}:{r}:{c}:{cp_i}"), pi);
-                                    ast_paras.push(ep.to_ast_paragraph(fb));
-                                }
-                                new_cells.push(TableCellAst {
-                                    paragraphs: ast_paras,
-                                    row_span: orig_cell.map(|oc| oc.row_span).unwrap_or(1),
-                                    col_span: orig_cell.map(|oc| oc.col_span).unwrap_or(1),
-                                    background: orig_cell.and_then(|oc| oc.background),
-                                    start_index: orig_cell.map(|oc| oc.start_index).unwrap_or(0),
-                                    end_index: orig_cell.map(|oc| oc.end_index).unwrap_or(0),
-                                });
-                            } else if let Some(orig_cell) = orig_row.and_then(|rw| rw.get(c)) {
-                                new_cells.push(orig_cell.clone());
-                            }
-                        }
-                        if !new_cells.is_empty() {
-                            new_rows.push(new_cells);
-                        }
-                    }
-                    new_blocks.push(DocBlock::Table {
-                        rows: new_rows,
-                        col_count: max_c,
-                        start_index: *start_index,
-                        end_index: *end_index,
-                    });
-                    // Any new top-level paragraphs inserted right after this table!
-                    if let Some(after_list) = top_by_block.remove(&orig_b) {
-                        for (pi, ep) in after_list {
-                            let nb_idx = new_blocks.len();
-                            key_to_editor_p.insert(format!("b:{nb_idx}"), pi);
-                            new_blocks.push(DocBlock::Paragraph(ep.to_ast_paragraph(None)));
-                        }
-                    }
-                }
-                other => {
-                    new_blocks.push(other.clone());
-                }
-            }
-        }
-
-        // Flush any remaining top-level insertions
-        let mut rem_keys: Vec<usize> = top_by_block.keys().copied().collect();
-        rem_keys.sort_unstable();
-        for k in rem_keys {
-            if let Some(list) = top_by_block.remove(&k) {
-                for (pi, ep) in list {
-                    let b_idx = new_blocks.len();
-                    key_to_editor_p.insert(format!("b:{b_idx}"), pi);
-                    new_blocks.push(DocBlock::Paragraph(ep.to_ast_paragraph(None)));
-                }
-            }
-        }
-
-        let live_tab = ParsedDocTab {
-            tab_id: base_tab.tab_id.clone(),
-            title: base_tab.title.clone(),
-            nesting_level: base_tab.nesting_level,
-            blocks: new_blocks,
-            outline: base_tab.outline.clone(),
-            images: base_tab.images.clone(),
-            links: base_tab.links.clone(),
-            footnotes: base_tab.footnotes.clone(),
-        };
-        (live_tab, key_to_editor_p)
     }
 
+    let mut new_blocks: Vec<DocBlock> = Vec::with_capacity(base_tab.blocks.len() + 8);
+    let mut key_to_editor_p: HashMap<String, usize> = HashMap::new();
+
+    for (pi, ep) in head_inserts {
+        let b_idx = new_blocks.len();
+        key_to_editor_p.insert(format!("b:{b_idx}"), pi);
+        new_blocks.push(DocBlock::Paragraph(ep.to_ast_paragraph(None)));
+    }
+
+    for (orig_b, block) in base_tab.blocks.iter().enumerate() {
+        match block {
+            DocBlock::Paragraph(orig_p) => {
+                if let Some(list) = top_by_block.remove(&orig_b) {
+                    for (idx_in_list, (pi, ep)) in list.into_iter().enumerate() {
+                        let fb = if idx_in_list == 0 {
+                            orig_p.bullet.as_ref()
+                        } else {
+                            None
+                        };
+                        let b_idx = new_blocks.len();
+                        key_to_editor_p.insert(format!("b:{b_idx}"), pi);
+                        new_blocks.push(DocBlock::Paragraph(ep.to_ast_paragraph(fb)));
+                    }
+                }
+                // If absent from `top_by_block`, it was deleted locally -> omit!
+            }
+            DocBlock::Table {
+                rows,
+                col_count,
+                start_index,
+                end_index,
+            } => {
+                let b_idx = new_blocks.len();
+                // Check if local table edits altered rows/cols count for this block
+                let mut max_r = rows.len();
+                let mut max_c = *col_count;
+                for &(tb, r, c) in table_cells.keys() {
+                    if tb == orig_b {
+                        max_r = max_r.max(r + 1);
+                        max_c = max_c.max(c + 1);
+                    }
+                }
+                let mut new_rows: Vec<Vec<TableCellAst>> = Vec::with_capacity(max_r);
+                for r in 0..max_r {
+                    let orig_row = rows.get(r);
+                    let cols_in_row = orig_row.map(|rw| rw.len()).unwrap_or(max_c).max(1);
+                    let mut new_cells = Vec::with_capacity(cols_in_row);
+                    for c in 0..max_c {
+                        if let Some(cell_paras) = table_cells.remove(&(orig_b, r, c)) {
+                            let orig_cell = orig_row.and_then(|rw| rw.get(c));
+                            let mut ast_paras = Vec::with_capacity(cell_paras.len());
+                            for (cp_i, (pi, ep)) in cell_paras.into_iter().enumerate() {
+                                let fb = orig_cell
+                                    .and_then(|oc| oc.paragraphs.get(cp_i))
+                                    .and_then(|op| op.bullet.as_ref());
+                                key_to_editor_p.insert(format!("t:{b_idx}:{r}:{c}:{cp_i}"), pi);
+                                ast_paras.push(ep.to_ast_paragraph(fb));
+                            }
+                            new_cells.push(TableCellAst {
+                                paragraphs: ast_paras,
+                                row_span: orig_cell.map(|oc| oc.row_span).unwrap_or(1),
+                                col_span: orig_cell.map(|oc| oc.col_span).unwrap_or(1),
+                                background: orig_cell.and_then(|oc| oc.background),
+                                start_index: orig_cell.map(|oc| oc.start_index).unwrap_or(0),
+                                end_index: orig_cell.map(|oc| oc.end_index).unwrap_or(0),
+                            });
+                        } else if let Some(orig_cell) = orig_row.and_then(|rw| rw.get(c)) {
+                            new_cells.push(orig_cell.clone());
+                        }
+                    }
+                    if !new_cells.is_empty() {
+                        new_rows.push(new_cells);
+                    }
+                }
+                let orig_first_p_start = rows
+                    .first()
+                    .and_then(|rw| rw.first())
+                    .and_then(|cell| cell.paragraphs.first())
+                    .map(|p| p.start_index);
+                let new_first_p_start = new_rows
+                    .first()
+                    .and_then(|rw| rw.first())
+                    .and_then(|cell| cell.paragraphs.first())
+                    .map(|p| p.start_index);
+                let table_start_delta = match (orig_first_p_start, new_first_p_start) {
+                    (Some(o), Some(n)) if o > 0 && n > 0 => n - o,
+                    _ => 0,
+                };
+                let new_table_start = (*start_index + table_start_delta).max(0);
+                let new_table_end = new_rows
+                    .last()
+                    .and_then(|rw| rw.last())
+                    .and_then(|cell| cell.paragraphs.last())
+                    .map(|p| p.end_index + 1)
+                    .unwrap_or((*end_index + table_start_delta).max(new_table_start));
+                new_blocks.push(DocBlock::Table {
+                    rows: new_rows,
+                    col_count: max_c,
+                    start_index: new_table_start,
+                    end_index: new_table_end,
+                });
+                // Any new top-level paragraphs inserted right after this table!
+                if let Some(after_list) = top_by_block.remove(&orig_b) {
+                    for (pi, ep) in after_list {
+                        let nb_idx = new_blocks.len();
+                        key_to_editor_p.insert(format!("b:{nb_idx}"), pi);
+                        new_blocks.push(DocBlock::Paragraph(ep.to_ast_paragraph(None)));
+                    }
+                }
+            }
+            other => {
+                new_blocks.push(other.clone());
+            }
+        }
+    }
+
+    // Flush any remaining top-level insertions
+    let mut rem_keys: Vec<usize> = top_by_block.keys().copied().collect();
+    rem_keys.sort_unstable();
+    for k in rem_keys {
+        if let Some(list) = top_by_block.remove(&k) {
+            for (pi, ep) in list {
+                let b_idx = new_blocks.len();
+                key_to_editor_p.insert(format!("b:{b_idx}"), pi);
+                new_blocks.push(DocBlock::Paragraph(ep.to_ast_paragraph(None)));
+            }
+        }
+    }
+
+    let live_tab = ParsedDocTab {
+        tab_id: base_tab.tab_id.clone(),
+        title: base_tab.title.clone(),
+        nesting_level: base_tab.nesting_level,
+        blocks: new_blocks,
+        outline: base_tab.outline.clone(),
+        images: base_tab.images.clone(),
+        links: base_tab.links.clone(),
+        footnotes: base_tab.footnotes.clone(),
+    };
+    (live_tab, key_to_editor_p)
+}
+
+impl DocEditorState {
     /// Apply hyperlink modal result (`text` + normalized `url`; empty `url` removes link).
     pub fn apply_hyperlink_result(
         &mut self,
@@ -3716,6 +3827,7 @@ impl DocEditorState {
     fn mark_dirty(&mut self) {
         self.dirty = true;
         self.dirty_op_count = self.dirty_op_count.saturating_add(1);
+        self.edit_version = self.edit_version.wrapping_add(1);
         self.last_edit_at = Some(Instant::now());
     }
 }

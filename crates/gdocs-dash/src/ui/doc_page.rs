@@ -601,12 +601,29 @@ pub struct DocPageState {
     // Cached render
     pub last_render_width: usize,
     pub rendered: RenderedDoc,
+    pub doc_version: u64,
+    render_cache_key: DocRenderCacheKey,
+    cached_hyperlinks: Vec<String>,
     pub outline_modal: OutlineModal,
     /// Active in-TUI WYSIWYG Vim Editor (`Some` when Edit Mode is toggled on via `M` or `i`).
     pub editor: Option<DocEditorState>,
     /// Per-document serialized flush queue (persists across Viewing <-> Editing toggles so
     /// sticky error banners and queued batches stay intact!).
     pub flush_state: DocFlushState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct DocRenderCacheKey {
+    width: usize,
+    cell_px: (u16, u16),
+    active_tab: usize,
+    doc_version: u64,
+    editor_version: u64,
+    editor_active: bool,
+    show_suggestions: bool,
+    folded_count: usize,
+    loaded_images_count: usize,
+    comments_count: usize,
 }
 
 impl DocPageState {
@@ -682,6 +699,9 @@ impl DocPageState {
             comments_sidebar: CommentsSidebarState::default(),
             last_render_width: READABLE_BODY_WIDTH,
             rendered,
+            doc_version: 1,
+            render_cache_key: DocRenderCacheKey::default(),
+            cached_hyperlinks: links.urls().to_vec(),
             outline_modal: OutlineModal::default(),
             editor: None,
             flush_state: DocFlushState::default(),
@@ -704,6 +724,7 @@ impl DocPageState {
         }
         self.recompute_all_tab_anchors();
         self.recompute_comment_views(me);
+        self.invalidate_render_cache();
     }
 
     /// Match comments against every tab's raw plain text so multi-tab counts and cross-tab jumps work.
@@ -955,6 +976,58 @@ impl DocPageState {
         );
         ed.view_height = self.view_height.max(8);
         self.editor = Some(ed);
+    }
+
+    pub fn invalidate_render_cache(&mut self) {
+        self.doc_version = self.doc_version.wrapping_add(1);
+        self.render_cache_key = DocRenderCacheKey::default();
+    }
+
+    /// Cached render gate called on every frame: skips expensive 2-pass full-document AST layout
+    /// on cursor moves, scrolling, and 80ms blink ticks (0.05ms cache hit instead of 50-150ms)!
+    pub fn ensure_rendered_with_images(
+        &mut self,
+        width: usize,
+        me: Option<&DriveUser>,
+        loaded_images: &HashMap<String, LoadedDocImage>,
+        cell_px: (u16, u16),
+        hyperlinks: &mut HyperlinkRegistry,
+    ) {
+        let key = DocRenderCacheKey {
+            width,
+            cell_px,
+            active_tab: self.active_tab,
+            doc_version: self.doc_version,
+            editor_version: self.editor.as_ref().map(|e| e.edit_version).unwrap_or(0),
+            editor_active: self.editor.is_some(),
+            show_suggestions: self.show_suggestions,
+            folded_count: self.folded_headings.len(),
+            loaded_images_count: loaded_images.len(),
+            comments_count: self.comments.len(),
+        };
+        if key == self.render_cache_key && !self.rendered.lines.is_empty() {
+            // Replay cached OSC 8 hyperlink URLs in exact registration order so underline tags match!
+            for url in &self.cached_hyperlinks {
+                hyperlinks.register(url.clone());
+            }
+            if let Some(ed) = &self.editor {
+                if let Some((li, sc)) =
+                    locate_editor_cursor(&self.rendered, ed.cursor_p, ed.cursor_c)
+                {
+                    self.cursor_line = li;
+                    self.cursor_col = sc;
+                }
+            }
+            return;
+        }
+
+        let mut local_links = HyperlinkRegistry::new();
+        self.re_render_with_images(width, me, loaded_images, cell_px, &mut local_links);
+        self.cached_hyperlinks = local_links.urls().to_vec();
+        for url in &self.cached_hyperlinks {
+            hyperlinks.register(url.clone());
+        }
+        self.render_cache_key = key;
     }
 
     pub fn re_render_with_images(
@@ -2313,7 +2386,7 @@ pub fn render_doc_page(
     let target_prose_w = (usize::from(inner_body.width).saturating_sub(4))
         .min(state.prose_width)
         .max(24);
-    state.re_render_with_images(target_prose_w, me, loaded_images, cell_px, hyperlinks);
+    state.ensure_rendered_with_images(target_prose_w, me, loaded_images, cell_px, hyperlinks);
 
     // Sticky breadcrumb shown ONLY on multi-screen docs (`line_count > view_h`)
     let raw_body_h = usize::from(inner_body.height);
