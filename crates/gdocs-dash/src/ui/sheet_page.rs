@@ -32,7 +32,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::model::doc::RgbColor;
 use crate::model::sheet::{
     adapt_sheet_bg, brighten_for_dark_bg, brighten_tab_color, CellData, CellFormat, ColorStyle,
-    GridRange, SheetCellChip, SheetTextFormat, TextLink,
+    GoogleSpreadsheet, GridRange, SheetCellChip, SheetTextFormat, TextLink,
 };
 use crate::model::{CommentBaseFilter, CommentFilterConfig, DriveComment, DriveFile, DriveUser};
 use crate::sheets::a1::{
@@ -103,6 +103,8 @@ pub struct SheetPageState {
     /// Screen rect of the active cell computed during `render_grid` (for cell-anchored editor!).
     pub active_cell_screen_rect: Option<Rect>,
     pub grid_screen_rect: Rect,
+    /// Last rendered column widths (cached so `[` / `]` width overrides start from real auto-fit width).
+    pub last_col_widths: Vec<usize>,
 
     // Search
     pub search_query: Option<String>,
@@ -165,6 +167,7 @@ impl SheetPageState {
             visual_anchor: None,
             active_cell_screen_rect: None,
             grid_screen_rect: Rect::default(),
+            last_col_widths: Vec::new(),
             search_query: None,
             search_matches: Vec::new(),
             search_match_idx: 0,
@@ -201,6 +204,60 @@ impl SheetPageState {
                 .as_ref()
                 .map(|(b, _)| b.op_count())
                 .unwrap_or(0)
+    }
+
+    /// Update workbook/grid in place on `BgEvent::SheetLoaded` (after formula/structural reload
+    /// or `R` refresh), preserving editing mode, cursor, active tab, undo/redo, clipboard, search,
+    /// column width overrides, toggles, and any new `pending_batch` edits typed while in flight.
+    pub fn update_workbook_in_place(
+        &mut self,
+        file: DriveFile,
+        ss: GoogleSpreadsheet,
+        gid: Option<i64>,
+        me: Option<&DriveUser>,
+    ) {
+        let cur_gid = gid.or_else(|| self.workbook.active().map(|g| g.sheet_id));
+        let old_overrides: HashMap<i64, HashMap<usize, usize>> = self
+            .workbook
+            .sheets
+            .iter()
+            .filter(|g| !g.col_width_overrides.is_empty())
+            .map(|g| (g.sheet_id, g.col_width_overrides.clone()))
+            .collect();
+
+        let mut new_wb = WorkbookState::from_spreadsheet(&ss, cur_gid);
+        for grid in &mut new_wb.sheets {
+            if let Some(ov) = old_overrides.get(&grid.sheet_id) {
+                grid.col_width_overrides = ov.clone();
+            }
+        }
+
+        // Re-apply any unsaved edits typed while the reload was in flight so live edits aren't lost!
+        for ((sheet_title, r, c), raw) in &self.pending_batch.cell_values {
+            if let Some(grid) = new_wb.sheets.iter_mut().find(|g| g.title == *sheet_title) {
+                apply_local_cell_edit(grid.cell_mut(*r, *c), raw);
+            }
+        }
+        if let Some((failed, _)) = &self.failed_batch {
+            for ((sheet_title, r, c), raw) in &failed.cell_values {
+                if let Some(grid) = new_wb.sheets.iter_mut().find(|g| g.title == *sheet_title) {
+                    apply_local_cell_edit(grid.cell_mut(*r, *c), raw);
+                }
+            }
+        }
+
+        self.file = file;
+        self.workbook = new_wb;
+        self.chunk_in_flight = false;
+        if let Some(grid) = self.workbook.active() {
+            self.cursor_row = self.cursor_row.min(grid.total_rows.saturating_sub(1));
+            self.cursor_col = self.cursor_col.min(grid.total_cols.saturating_sub(1));
+        }
+        if let Some(q) = self.search_query.clone() {
+            self.run_search(&q);
+        }
+        self.recompute_all_tab_anchors();
+        self.recompute_comment_views(me);
     }
 
     pub fn set_comments(&mut self, comments: Vec<DriveComment>, me: Option<&DriveUser>) {
@@ -599,16 +656,6 @@ impl SheetPageState {
         format!("{base}#gid={gid}&range={range}")
     }
 
-    pub fn active_cell_note(&self) -> Option<(String, String)> {
-        let grid = self.workbook.active()?;
-        let (ar, ac) = grid.anchor_of(self.cursor_row, self.cursor_col);
-        let note = grid.cell(ar, ac)?.note.as_ref()?;
-        if note.trim().is_empty() {
-            return None;
-        }
-        Some((format_cell_a1(ar, ac), note.clone()))
-    }
-
     /// Yank active cell or Visual range into structured clipboard (raw formulas) and return
     /// RFC4180-quoted TSV for OS clipboard!
     pub fn yank_selection(&mut self) -> String {
@@ -716,13 +763,18 @@ impl SheetPageState {
         self.last_edit_at = Some(Instant::now());
     }
 
-    /// Apply a cell hyperlink update (`Ctrl+K`) preserving other formatting!
+    /// Apply a cell hyperlink update (`Ctrl+K`) preserving other formatting + unified undo tracking!
     pub fn apply_cell_hyperlink(&mut self, row: usize, col: usize, text: &str, url: &str) {
+        let sheet_idx = self.workbook.active_sheet;
         let Some(grid) = self.workbook.active_mut() else {
             return;
         };
         let (ar, ac) = grid.anchor_of(row, col);
         let sid = grid.sheet_id;
+        let old_raw = grid.editable_value(ar, ac);
+        let old_url = grid
+            .cell(ar, ac)
+            .and_then(|c| c.hyperlink.clone().or_else(|| c.primary_url()));
         let url_opt = crate::docs::editor::normalize_link_url(url);
         let cell = grid.cell_mut(ar, ac);
         let final_text = if text.is_empty() {
@@ -730,6 +782,9 @@ impl SheetPageState {
         } else {
             text.to_string()
         };
+        if old_raw == final_text && old_url == url_opt {
+            return;
+        }
         apply_local_cell_edit(cell, &final_text);
         cell.hyperlink = url_opt.clone();
         let fmt = cell
@@ -739,6 +794,16 @@ impl SheetPageState {
         tf.link = url_opt.as_ref().map(|u| TextLink { uri: u.clone() });
         self.pending_batch
             .queue_cell_hyperlink(sid, ar, ac, &final_text, url_opt.as_deref());
+        self.undo_stack.push(SheetUndoEntry::CellHyperlink {
+            sheet_idx,
+            row: ar,
+            col: ac,
+            old_raw,
+            old_url,
+            new_raw: final_text,
+            new_url: url_opt,
+        });
+        self.redo_stack.clear();
         self.last_edit_at = Some(Instant::now());
     }
 
@@ -926,6 +991,33 @@ impl SheetPageState {
                     }
                 }
             }
+            SheetUndoEntry::CellHyperlink {
+                sheet_idx,
+                row,
+                col,
+                old_raw,
+                old_url,
+                ..
+            } => {
+                if let Some(grid) = self.workbook.sheets.get_mut(*sheet_idx) {
+                    let sid = grid.sheet_id;
+                    let cell = grid.cell_mut(*row, *col);
+                    apply_local_cell_edit(cell, old_raw);
+                    cell.hyperlink = old_url.clone();
+                    let fmt = cell
+                        .effective_format
+                        .get_or_insert_with(CellFormat::default);
+                    let tf = fmt.text_format.get_or_insert_with(SheetTextFormat::default);
+                    tf.link = old_url.as_ref().map(|u| TextLink { uri: u.clone() });
+                    self.pending_batch.queue_cell_hyperlink(
+                        sid,
+                        *row,
+                        *col,
+                        old_raw,
+                        old_url.as_deref(),
+                    );
+                }
+            }
         }
         self.redo_stack.push(entry);
         self.last_edit_at = Some(Instant::now());
@@ -978,6 +1070,33 @@ impl SheetPageState {
                             new_fmt.as_ref(),
                         );
                     }
+                }
+            }
+            SheetUndoEntry::CellHyperlink {
+                sheet_idx,
+                row,
+                col,
+                new_raw,
+                new_url,
+                ..
+            } => {
+                if let Some(grid) = self.workbook.sheets.get_mut(*sheet_idx) {
+                    let sid = grid.sheet_id;
+                    let cell = grid.cell_mut(*row, *col);
+                    apply_local_cell_edit(cell, new_raw);
+                    cell.hyperlink = new_url.clone();
+                    let fmt = cell
+                        .effective_format
+                        .get_or_insert_with(CellFormat::default);
+                    let tf = fmt.text_format.get_or_insert_with(SheetTextFormat::default);
+                    tf.link = new_url.as_ref().map(|u| TextLink { uri: u.clone() });
+                    self.pending_batch.queue_cell_hyperlink(
+                        sid,
+                        *row,
+                        *col,
+                        new_raw,
+                        new_url.as_deref(),
+                    );
                 }
             }
         }
@@ -1042,9 +1161,8 @@ fn queue_restore_format(
         .and_then(|f| f.text_format.as_ref())
         .and_then(|t| t.strikethrough)
         .unwrap_or(false);
-    let align = fmt
-        .and_then(|f| f.horizontal_alignment.as_deref())
-        .unwrap_or("LEFT");
+    let align = fmt.and_then(|f| f.horizontal_alignment.as_deref());
+    let wrap = fmt.and_then(|f| f.wrap_strategy.as_deref());
     let bg = fmt
         .and_then(|f| {
             f.background_color_style
@@ -1057,19 +1175,33 @@ fn queue_restore_format(
             green: 1.0,
             blue: 1.0,
         });
+    let mut format_obj = serde_json::Map::new();
+    format_obj.insert(
+        "textFormat".into(),
+        serde_json::json!({ "bold": bold, "italic": italic, "strikethrough": strike }),
+    );
+    if let Some(a) = align {
+        format_obj.insert("horizontalAlignment".into(), serde_json::json!(a));
+    }
+    if let Some(w) = wrap {
+        format_obj.insert("wrapStrategy".into(), serde_json::json!(w));
+    }
+    format_obj.insert(
+        "backgroundColor".into(),
+        serde_json::json!({ "red": bg.red, "green": bg.green, "blue": bg.blue }),
+    );
+    format_obj.insert(
+        "backgroundColorStyle".into(),
+        serde_json::json!({ "rgbColor": { "red": bg.red, "green": bg.green, "blue": bg.blue } }),
+    );
     batch.queue_repeat_cell_format(
         sheet_id,
         r,
         c,
         r,
         c,
-        serde_json::json!({
-            "textFormat": { "bold": bold, "italic": italic, "strikethrough": strike },
-            "horizontalAlignment": align,
-            "backgroundColor": { "red": bg.red, "green": bg.green, "blue": bg.blue },
-            "backgroundColorStyle": { "rgbColor": { "red": bg.red, "green": bg.green, "blue": bg.blue } }
-        }),
-        "userEnteredFormat.textFormat.bold,userEnteredFormat.textFormat.italic,userEnteredFormat.textFormat.strikethrough,userEnteredFormat.horizontalAlignment,userEnteredFormat.backgroundColor,userEnteredFormat.backgroundColorStyle",
+        serde_json::Value::Object(format_obj),
+        "userEnteredFormat.textFormat.bold,userEnteredFormat.textFormat.italic,userEnteredFormat.textFormat.strikethrough,userEnteredFormat.horizontalAlignment,userEnteredFormat.wrapStrategy,userEnteredFormat.backgroundColor,userEnteredFormat.backgroundColorStyle",
     );
 }
 
@@ -1525,7 +1657,7 @@ fn render_formula_bar(area: Rect, buf: &mut Buffer, state: &SheetPageState) {
                     .bg(theme::MOCHA_MANTLE),
             ));
         }
-        if is_checkbox {
+        if is_checkbox && state.can_edit() {
             spans.push(Span::styled(
                 "[☑ Space] ",
                 Style::default()
@@ -1608,6 +1740,10 @@ fn render_grid(
     let row_num_w = 5usize; // e.g. " 123 "
     let grid_w = (area.width as usize).saturating_sub(row_num_w + 1);
     let col_widths = grid.compute_col_widths(grid_w);
+    state.last_col_widths = col_widths.clone();
+    let Some(grid) = state.workbook.active() else {
+        return;
+    };
 
     let frozen_cols = grid.frozen_cols.min(grid.total_cols).min(6);
     let frozen_rows = grid
@@ -1706,6 +1842,10 @@ fn render_grid(
                 }
             }
             if let Some(cell) = grid.cell(r, c) {
+                // Dropdown pills render as single-line rounded chips `▾ Value`, never wrapped.
+                if cell.has_dropdown() && !state.show_formulas {
+                    continue;
+                }
                 let txt = cell_render_text(cell, state.show_formulas);
                 if !txt.is_empty() {
                     let lines = wrap_cell_text(&txt, w.saturating_sub(2), MAX_WRAP_LINES_PER_ROW);
@@ -1802,9 +1942,61 @@ fn render_grid(
         .style(Style::default().bg(header_bg))
         .render(Rect::new(area.x, area.y, area.width, 1), buf);
 
-    // Reserve rows for frozen rows (+ 1 heavy blue rule if frozen_rows > 0)
+    // Helper closure to draw a horizontal rule (header separator, heavy blue freeze rule, or
+    // subtle wrapped-row divider).
+    let draw_h_rule = |buf: &mut Buffer, y: u16, heavy_blue: bool| {
+        let (h_ch, v_cross, f_cross, col) = if heavy_blue {
+            ("━", "┿", "╋", theme::MOCHA_BLUE)
+        } else {
+            ("─", "┼", "╂", theme::SHEET_GRID_LINE)
+        };
+        let st = Style::default().fg(col).bg(Color::Reset);
+        let mut x = area.x;
+        let max_x = area.x + area.width;
+        for _ in 0..row_num_w {
+            if x >= max_x {
+                return;
+            }
+            buf[(x, y)].set_symbol(h_ch).set_style(st);
+            x += 1;
+        }
+        if x < max_x {
+            buf[(x, y)].set_symbol(v_cross).set_style(st);
+            x += 1;
+        }
+        for (vi, &c) in visible_cols.iter().enumerate() {
+            let w = col_widths[c];
+            for _ in 0..w {
+                if x >= max_x {
+                    return;
+                }
+                buf[(x, y)].set_symbol(h_ch).set_style(st);
+                x += 1;
+            }
+            if x < max_x {
+                let is_f = frozen_split_idx > 0 && vi + 1 == frozen_split_idx;
+                let jst = if is_f {
+                    Style::default().fg(theme::MOCHA_BLUE).bg(Color::Reset)
+                } else {
+                    st
+                };
+                buf[(x, y)]
+                    .set_symbol(if is_f { f_cross } else { v_cross })
+                    .set_style(jst);
+                x += 1;
+            }
+        }
+    };
+
+    // 1b. Crisp 1-line `─┼─` horizontal separator under column headers (A │ B │ C)
     let mut y_cursor = area.y + 1;
     let y_limit = area.y + area.height;
+    if y_cursor < y_limit {
+        draw_h_rule(buf, y_cursor, false);
+        y_cursor += 1;
+    }
+
+    // Reserve rows for frozen rows (+ 1 heavy blue rule if frozen_rows > 0)
     let mut frozen_screen_rows: Vec<(usize, usize)> = Vec::new();
     let mut frozen_lines_used = 0usize;
     for r in 0..frozen_rows {
@@ -1865,51 +2057,6 @@ fn render_grid(
             }
         }
     }
-
-    // Helper closure to draw a horizontal rule (heavy blue freeze rule OR subtle wrapped-row divider)
-    let draw_h_rule = |buf: &mut Buffer, y: u16, heavy_blue: bool| {
-        let (h_ch, v_cross, f_cross, col) = if heavy_blue {
-            ("━", "┿", "╋", theme::MOCHA_BLUE)
-        } else {
-            ("─", "┼", "╂", theme::SHEET_GRID_LINE)
-        };
-        let st = Style::default().fg(col).bg(Color::Reset);
-        let mut x = area.x;
-        let max_x = area.x + area.width;
-        for _ in 0..row_num_w {
-            if x >= max_x {
-                return;
-            }
-            buf[(x, y)].set_symbol(h_ch).set_style(st);
-            x += 1;
-        }
-        if x < max_x {
-            buf[(x, y)].set_symbol(v_cross).set_style(st);
-            x += 1;
-        }
-        for (vi, &c) in visible_cols.iter().enumerate() {
-            let w = col_widths[c];
-            for _ in 0..w {
-                if x >= max_x {
-                    return;
-                }
-                buf[(x, y)].set_symbol(h_ch).set_style(st);
-                x += 1;
-            }
-            if x < max_x {
-                let is_f = frozen_split_idx > 0 && vi + 1 == frozen_split_idx;
-                let jst = if is_f {
-                    Style::default().fg(theme::MOCHA_BLUE).bg(Color::Reset)
-                } else {
-                    st
-                };
-                buf[(x, y)]
-                    .set_symbol(if is_f { f_cross } else { v_cross })
-                    .set_style(jst);
-                x += 1;
-            }
-        }
-    };
 
     // Build ordered list of visible rows to render: (row_idx, row_height, is_frozen, is_first_data_row)
     let mut rows_to_draw: Vec<(usize, usize, bool, bool)> = Vec::new();
@@ -2068,10 +2215,11 @@ fn render_grid(
                 let is_active_search = active_search_cell == Some((row_idx, c));
 
                 if is_cursor && sub_y == 0 {
+                    let avail_w = (area.x + area.width).saturating_sub(cur_screen_x);
                     state.active_cell_screen_rect = Some(Rect::new(
                         cur_screen_x,
                         y,
-                        (merged_w as u16).min(area.x + area.width - cur_screen_x),
+                        (merged_w as u16).min(avail_w),
                         rh as u16,
                     ));
                 }
@@ -2196,18 +2344,31 @@ fn render_grid(
                     String::new()
                 };
                 let cell_is_empty = raw_cell_text.is_empty();
-                let inner_w = merged_w.saturating_sub(2).max(1);
 
-                // In-cell badges on subline 0: comment (`` yellow) and/or note (`󰎞` teal)
-                let has_comment_badge = sub_y == 0 && commented_cells.contains(&(row_idx, c));
-                let has_note_badge = sub_y == 0
+                // In-cell badges on subline 0: comment (`` yellow) and/or note (`󰎞` teal).
+                // Only draw badges that strictly fit within `merged_w` so later columns never shift!
+                let want_comment_badge = sub_y == 0 && commented_cells.contains(&(row_idx, c));
+                let want_note_badge = sub_y == 0
                     && show_merge_text
                     && cell_opt
                         .and_then(|cd| cd.note.as_deref())
                         .is_some_and(|n| !n.trim().is_empty());
-                let badge_reserve =
-                    usize::from(has_comment_badge) * 2 + usize::from(has_note_badge) * 2;
-                let text_budget = inner_w.saturating_sub(badge_reserve).max(1);
+                let mut badge_reserve = 0usize;
+                let has_comment_badge = if want_comment_badge && merged_w >= badge_reserve + 2 {
+                    badge_reserve += 2;
+                    true
+                } else {
+                    false
+                };
+                let has_note_badge = if want_note_badge && merged_w >= badge_reserve + 2 {
+                    badge_reserve += 2;
+                    true
+                } else {
+                    false
+                };
+                let max_content_w = merged_w.saturating_sub(badge_reserve);
+                let inner_w = merged_w.saturating_sub(2);
+                let text_budget = inner_w.saturating_sub(badge_reserve).min(max_content_w);
 
                 // Alignment
                 let align_str = cell_opt.and_then(CellData::horizontal_alignment);
@@ -2218,12 +2379,34 @@ fn render_grid(
                 };
                 let is_center_align = matches!(align_str, Some("CENTER"));
 
+                let use_dropdown_pill = has_dropdown
+                    && !cell_is_empty
+                    && sub_y == 0
+                    && !state.show_formulas
+                    && max_content_w >= 5;
+
                 let mut is_overflow_receiver = false;
-                let line_text = if !cell_is_empty {
+                let line_text = if max_content_w == 0 {
+                    if !cell_is_empty {
+                        overflow_remaining.clear();
+                    }
+                    String::new()
+                } else if !cell_is_empty {
                     overflow_remaining.clear();
-                    if state.wrap_cells {
-                        let wrapped = wrap_cell_text(&raw_cell_text, text_budget, rh);
-                        wrapped.get(sub_y).cloned().unwrap_or_default()
+                    let eff_budget = if use_dropdown_pill {
+                        // Reserve 2 cols for powerline `` + `` caps!
+                        text_budget.saturating_sub(2).max(1)
+                    } else {
+                        text_budget.max(1).min(max_content_w)
+                    };
+                    if use_dropdown_pill {
+                        truncate_str(&raw_cell_text.replace('\n', " "), eff_budget)
+                    } else if has_dropdown && !state.show_formulas && sub_y > 0 {
+                        String::new()
+                    } else if state.wrap_cells {
+                        let wrapped = wrap_cell_text(&raw_cell_text, eff_budget, rh);
+                        let s = wrapped.get(sub_y).cloned().unwrap_or_default();
+                        truncate_str(&s, max_content_w)
                     } else if sub_y == 0 {
                         let one_line = raw_cell_text.replace('\n', " ");
                         let can_overflow = merge.is_none()
@@ -2233,15 +2416,15 @@ fn render_grid(
                             && !cell_opt.is_some_and(CellData::is_numeric)
                             && !has_dropdown
                             && !is_checkbox
-                            && one_line.width() > text_budget;
+                            && one_line.width() > eff_budget;
                         if can_overflow {
-                            let (fit, rest) = split_at_display_width(&one_line, text_budget);
+                            let (fit, rest) = split_at_display_width(&one_line, eff_budget);
                             overflow_remaining = rest;
                             overflow_style = st;
                             overflow_from_frozen = in_frozen_col;
                             fit
                         } else {
-                            truncate_str(&one_line, text_budget)
+                            truncate_str(&one_line, eff_budget)
                         }
                     } else {
                         String::new()
@@ -2257,7 +2440,8 @@ fn render_grid(
                         String::new()
                     } else {
                         is_overflow_receiver = true;
-                        let (fit, rest) = split_at_display_width(&overflow_remaining, merged_w);
+                        let (fit, rest) =
+                            split_at_display_width(&overflow_remaining, max_content_w);
                         overflow_remaining = rest;
                         fit
                     }
@@ -2265,15 +2449,12 @@ fn render_grid(
                     String::new()
                 };
 
-                let draw_st = if is_overflow_receiver {
-                    overflow_style.bg(bg)
-                } else if has_dropdown && !cell_is_empty && sub_y == 0 && !is_cursor {
-                    st.bg(theme::MOCHA_SURFACE1)
+                let pill_extra_w = if use_dropdown_pill && !line_text.is_empty() {
+                    2
                 } else {
-                    st
+                    0
                 };
-
-                let tw = line_text.width();
+                let tw = line_text.width() + pill_extra_w;
                 let avail_pad = merged_w.saturating_sub(tw + badge_reserve);
                 let (left_pad, right_pad) = if is_overflow_receiver {
                     (0, avail_pad)
@@ -2291,7 +2472,29 @@ fn render_grid(
                     spans.push(Span::styled(" ".repeat(left_pad), st));
                 }
                 if !line_text.is_empty() {
-                    spans.push(Span::styled(line_text, draw_st));
+                    if use_dropdown_pill {
+                        let base_val = cell_opt.map(CellData::display_value).unwrap_or_default();
+                        let pill_bg = dropdown_semantic_color(&base_val);
+                        spans.push(Span::styled(PILL_LEFT, Style::default().fg(pill_bg).bg(bg)));
+                        spans.push(Span::styled(
+                            line_text,
+                            Style::default()
+                                .fg(theme::MOCHA_CRUST)
+                                .bg(pill_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        spans.push(Span::styled(
+                            PILL_RIGHT,
+                            Style::default().fg(pill_bg).bg(bg),
+                        ));
+                    } else {
+                        let draw_st = if is_overflow_receiver {
+                            overflow_style.bg(bg)
+                        } else {
+                            st
+                        };
+                        spans.push(Span::styled(line_text, draw_st));
+                    }
                 }
                 if right_pad > 0 {
                     spans.push(Span::styled(" ".repeat(right_pad), st));
@@ -2367,6 +2570,72 @@ fn render_grid(
             draw_h_rule(buf, y_cursor, false);
             y_cursor += 1;
         }
+    }
+}
+
+/// Semantic Mocha/Latte pill accent color for Google Sheets dropdown status chips.
+pub fn dropdown_semantic_color(val: &str) -> Color {
+    let lower = val.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "done"
+            | "complete"
+            | "completed"
+            | "approved"
+            | "pass"
+            | "passed"
+            | "yes"
+            | "active"
+            | "shipped"
+            | "launched"
+            | "ok"
+            | "resolved"
+            | "low"
+            | "on track"
+            | "green"
+    ) {
+        theme::MOCHA_GREEN
+    } else if matches!(
+        lower.as_str(),
+        "in progress"
+            | "wip"
+            | "pending"
+            | "review"
+            | "in review"
+            | "waiting"
+            | "medium"
+            | "draft"
+            | "planning"
+            | "todo"
+            | "to do"
+            | "yellow"
+            | "amber"
+            | "needs review"
+    ) {
+        theme::MOCHA_YELLOW
+    } else if matches!(
+        lower.as_str(),
+        "blocked"
+            | "fail"
+            | "failed"
+            | "no"
+            | "rejected"
+            | "cancelled"
+            | "canceled"
+            | "high"
+            | "critical"
+            | "urgent"
+            | "error"
+            | "at risk"
+            | "overdue"
+            | "red"
+            | "p0"
+    ) {
+        theme::MOCHA_RED
+    } else if matches!(lower.as_str(), "p1" | "warning" | "orange" | "paused") {
+        theme::MOCHA_PEACH
+    } else {
+        theme::MOCHA_LAVENDER
     }
 }
 
@@ -2508,11 +2777,253 @@ fn split_at_display_width(s: &str, max_w: usize) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::sheet::{
+        BooleanCondition, ConditionValue, DataValidationRule, ExtendedValue, GridData,
+        GridProperties, RowData, SheetPayload, SheetProperties, SpreadsheetProperties,
+    };
+    use crate::model::FileKind;
+
+    fn sample_sheet_state() -> (DriveFile, GoogleSpreadsheet, SheetPageState) {
+        let file = DriveFile {
+            id: "sheet-1".into(),
+            name: "OKRs".into(),
+            mime_type: FileKind::Sheet.mime_type().into(),
+            kind: FileKind::Sheet,
+            modified_time: None,
+            viewed_by_me_time: None,
+            shared_with_me_time: None,
+            created_time: None,
+            starred: false,
+            shared: false,
+            owned_by_me: true,
+            owners: vec![],
+            last_modifying_user: None,
+            web_view_link: None,
+            parents: vec![],
+            capabilities: crate::model::DriveCapabilities {
+                can_edit: true,
+                can_comment: true,
+                can_share: true,
+                can_rename: true,
+                can_trash: true,
+            },
+        };
+        let ss = GoogleSpreadsheet {
+            spreadsheet_id: "sheet-1".into(),
+            properties: SpreadsheetProperties {
+                title: "OKRs".into(),
+                ..Default::default()
+            },
+            sheets: vec![SheetPayload {
+                properties: SheetProperties {
+                    sheet_id: 10,
+                    title: "Q4".into(),
+                    index: 0,
+                    hidden: false,
+                    grid_properties: GridProperties {
+                        row_count: 10,
+                        column_count: 4,
+                        frozen_row_count: 0,
+                        frozen_column_count: 0,
+                    },
+                    tab_color: None,
+                    tab_color_style: None,
+                },
+                data: vec![GridData {
+                    start_row: 0,
+                    start_column: 0,
+                    row_data: vec![RowData {
+                        values: vec![
+                            CellData {
+                                formatted_value: Some("Done".into()),
+                                data_validation: Some(DataValidationRule {
+                                    condition: Some(BooleanCondition {
+                                        condition_type: "ONE_OF_LIST".into(),
+                                        values: vec![
+                                            ConditionValue {
+                                                user_entered_value: Some("Done".into()),
+                                            },
+                                            ConditionValue {
+                                                user_entered_value: Some("Blocked".into()),
+                                            },
+                                        ],
+                                    }),
+                                    show_custom_ui: Some(true),
+                                }),
+                                note: Some("Shipped!".into()),
+                                ..Default::default()
+                            },
+                            CellData {
+                                formatted_value: Some("42".into()),
+                                effective_value: Some(ExtendedValue {
+                                    number_value: Some(42.0),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        ],
+                    }],
+                    row_metadata: vec![],
+                    column_metadata: vec![],
+                }],
+                merges: vec![],
+                basic_filter: None,
+                charts: vec![],
+            }],
+        };
+        let wb = WorkbookState::from_spreadsheet(&ss, None);
+        let state = SheetPageState::new(file.clone(), wb, vec![], true, 0, 0);
+        (file, ss, state)
+    }
 
     #[test]
     fn wrap_cell_text_wraps_multiline_up_to_cap() {
         let lines = wrap_cell_text("alpha beta gamma delta epsilon zeta", 10, 4);
         assert!(lines.len() >= 2 && lines.len() <= 4);
         assert!(lines.iter().all(|l| l.width() <= 10));
+    }
+
+    #[test]
+    fn update_workbook_in_place_preserves_live_state_and_pending_edits() {
+        let (file, ss, mut state) = sample_sheet_state();
+        state.editing = true;
+        state.cursor_row = 3;
+        state.cursor_col = 2;
+        state.show_formulas = true;
+        state
+            .workbook
+            .active_mut()
+            .unwrap()
+            .col_width_overrides
+            .insert(1, 24);
+        state.apply_cell_edits(vec![(0, 1, "99".into())]);
+        assert_eq!(state.undo_stack.len(), 1);
+
+        state.update_workbook_in_place(file, ss, Some(10), None);
+        assert!(state.editing);
+        assert_eq!((state.cursor_row, state.cursor_col), (3, 2));
+        assert!(state.show_formulas);
+        assert_eq!(state.undo_stack.len(), 1);
+        assert_eq!(
+            state.workbook.active().unwrap().col_width_overrides.get(&1),
+            Some(&24)
+        );
+        // Live pending edit typed during reload was preserved onto the refreshed grid!
+        assert_eq!(state.workbook.active().unwrap().display_value(0, 1), "99");
+    }
+
+    #[test]
+    fn hyperlink_undo_redo_and_format_restore_preserves_wrap_and_default_alignment() {
+        let (_, _, mut state) = sample_sheet_state();
+
+        // 1. Hyperlink undo/redo
+        state.apply_cell_hyperlink(0, 1, "Spec", "https://example.com");
+        assert_eq!(
+            state
+                .workbook
+                .active()
+                .unwrap()
+                .cell(0, 1)
+                .unwrap()
+                .hyperlink
+                .as_deref(),
+            Some("https://example.com")
+        );
+        assert!(state.undo());
+        assert_eq!(state.workbook.active().unwrap().display_value(0, 1), "42");
+        assert!(state
+            .workbook
+            .active()
+            .unwrap()
+            .cell(0, 1)
+            .unwrap()
+            .hyperlink
+            .is_none());
+        assert!(state.redo());
+        assert_eq!(
+            state
+                .workbook
+                .active()
+                .unwrap()
+                .cell(0, 1)
+                .unwrap()
+                .hyperlink
+                .as_deref(),
+            Some("https://example.com")
+        );
+
+        // 2. Format undo includes wrapStrategy & omits horizontalAlignment when None
+        state.cursor_row = 0;
+        state.cursor_col = 1;
+        state.pending_batch.struct_requests.clear();
+        state.apply_selection_format(crate::ui::modals::SheetFormatAction::ToggleWrap);
+        state.pending_batch.struct_requests.clear();
+        assert!(state.undo());
+        let req = state.pending_batch.struct_requests.last().unwrap();
+        let fields = req["repeatCell"]["fields"].as_str().unwrap();
+        assert!(fields.contains("userEnteredFormat.wrapStrategy"));
+        assert!(fields.contains("userEnteredFormat.horizontalAlignment"));
+        // Original cell had horizontal_alignment == None, so horizontalAlignment is omitted (reset to auto)
+        assert!(req["repeatCell"]["cell"]["userEnteredFormat"]
+            .get("horizontalAlignment")
+            .is_none());
+    }
+
+    #[test]
+    fn render_grid_narrow_badges_dropdown_pills_and_header_separator() {
+        let (_, _, mut state) = sample_sheet_state();
+        state
+            .workbook
+            .active_mut()
+            .unwrap()
+            .col_width_overrides
+            .insert(0, 12);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 14));
+        let mut links = HyperlinkRegistry::new();
+        render_sheet_page(
+            Rect::new(0, 0, 80, 14),
+            &mut buf,
+            &mut state,
+            0,
+            false,
+            Utc::now(),
+            &mut links,
+        );
+        assert!(!state.last_col_widths.is_empty());
+        assert_eq!(dropdown_semantic_color("Done"), theme::MOCHA_GREEN);
+        assert_eq!(dropdown_semantic_color("In Progress"), theme::MOCHA_YELLOW);
+        assert_eq!(dropdown_semantic_color("Blocked"), theme::MOCHA_RED);
+
+        // Verify header separator (`─┼─`) is drawn right below column header row (y = 4: 2 header + 1 formula + 1 col header)
+        let sep_row: String = (0..80).map(|x| buf[(x, 4)].symbol()).collect();
+        assert!(
+            sep_row.contains("─┼─"),
+            "expected header separator rule, got: {sep_row}"
+        );
+
+        // Verify rounded dropdown pill (`▾ Done`) rendered on row 1 (y = 5)
+        let data_row: String = (0..80).map(|x| buf[(x, 5)].symbol()).collect();
+        assert!(
+            data_row.contains("▾ Done"),
+            "expected dropdown pill, got: {data_row}"
+        );
+
+        // Narrow column width (`merged_w = 2`) with note badge never panics or underflows!
+        state
+            .workbook
+            .active_mut()
+            .unwrap()
+            .col_width_overrides
+            .insert(0, 2);
+        let mut small_buf = Buffer::empty(Rect::new(0, 0, 30, 10));
+        render_sheet_page(
+            Rect::new(0, 0, 30, 10),
+            &mut small_buf,
+            &mut state,
+            0,
+            false,
+            Utc::now(),
+            &mut links,
+        );
     }
 }

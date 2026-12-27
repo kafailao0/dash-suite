@@ -78,9 +78,7 @@ impl FloatingCellEditor {
         if !clear_existing && !initial_value.is_empty() {
             self.input.insert_str(initial_value);
             if cursor_at_start {
-                let _ = self
-                    .input
-                    .handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+                self.input.set_cursor(0, 0);
             }
         }
     }
@@ -123,7 +121,7 @@ impl FloatingCellEditor {
                     return CellEditorAction::None;
                 }
                 KeyCode::Char('u') => {
-                    // Clear to start of current line
+                    // Clear to start of current line, preserving row `r`!
                     let (r, c) = self.input.cursor();
                     if c > 0 {
                         let lines = self.input.lines().to_vec();
@@ -133,9 +131,7 @@ impl FloatingCellEditor {
                             new_lines[r] = rest;
                             self.input.set_text(&new_lines.join("\n"));
                             self.input.set_mode(ViMode::Insert);
-                            let _ = self
-                                .input
-                                .handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+                            self.input.set_cursor(r, 0);
                         }
                     }
                     return CellEditorAction::None;
@@ -374,6 +370,15 @@ pub enum SheetUndoEntry {
         sheet_idx: usize,
         changes: Vec<(usize, usize, Option<CellFormat>, Option<CellFormat>)>,
     },
+    CellHyperlink {
+        sheet_idx: usize,
+        row: usize,
+        col: usize,
+        old_raw: String,
+        old_url: Option<String>,
+        new_raw: String,
+        new_url: Option<String>,
+    },
 }
 
 #[cfg(test)]
@@ -420,5 +425,30 @@ mod tests {
         let a3 = ed.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(a3, CellEditorAction::Cancel);
         assert!(!ed.open);
+    }
+
+    #[test]
+    fn floating_cell_editor_ctrl_w_ctrl_u_and_i_multiline_cursor() {
+        let mut ed = FloatingCellEditor::default();
+
+        // `I` (cursor_at_start=true) on multi-line cell lands at (0, 0), not last line col 0!
+        ed.open_cell_with_opts(0, 0, "first line\nsecond line", true, false);
+        assert_eq!(ed.input.cursor(), (0, 0));
+
+        // `Ctrl+W` deletes previous word before cursor
+        ed.open_cell(0, 0, "alpha beta gamma");
+        ed.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(ed.input.text(), "alpha beta ");
+
+        // `Ctrl+U` on line 1 deletes to start of line 1 and keeps cursor at (1, 0)!
+        ed.open_cell(0, 0, "row0\nfoo bar");
+        // Move cursor left 3 chars (before "bar") on row 1
+        for _ in 0..3 {
+            ed.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        }
+        assert_eq!(ed.input.cursor(), (1, 4));
+        ed.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(ed.input.text(), "row0\nbar");
+        assert_eq!(ed.input.cursor(), (1, 0));
     }
 }

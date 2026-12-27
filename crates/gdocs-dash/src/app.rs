@@ -229,7 +229,12 @@ enum BgEvent {
     SheetChunkLoaded {
         spreadsheet_id: String,
         sheet_id: i64,
+        requested_end_row: usize,
         data: GridData,
+    },
+    SheetChunkFailed {
+        spreadsheet_id: String,
+        error: String,
     },
     CommentMutated {
         file_id: String,
@@ -593,11 +598,11 @@ impl App {
 
         loop {
             if should_restart.load(AtomicOrdering::Relaxed) {
-                self.persist_on_exit(AppExit::Restart);
+                self.persist_on_exit(AppExit::Restart).await;
                 return Ok(AppExit::Restart);
             }
             if should_exit.load(AtomicOrdering::Relaxed) {
-                self.persist_on_exit(AppExit::Quit);
+                self.persist_on_exit(AppExit::Quit).await;
                 return Ok(AppExit::Quit);
             }
 
@@ -625,7 +630,7 @@ impl App {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         if let Some(exit) = self.handle_key(key) {
-                            self.persist_on_exit(exit);
+                            self.persist_on_exit(exit).await;
                             return Ok(exit);
                         }
                     }
@@ -647,10 +652,37 @@ impl App {
         }
     }
 
-    fn persist_on_exit(&mut self, exit: AppExit) {
+    fn has_active_save_in_flight(&self) -> bool {
+        match &self.active_view {
+            ActiveView::Sheet(s) => s.saving,
+            ActiveView::Doc(d) => d.flush_state.in_flight.is_some(),
+            ActiveView::Dashboard => false,
+        }
+    }
+
+    async fn persist_on_exit(&mut self, exit: AppExit) {
         if matches!(&self.active_view, ActiveView::Sheet(s) if !s.pending_batch.is_empty() && s.failed_batch.is_none())
         {
             self.spawn_flush_active_sheet();
+        }
+        if matches!(
+            &self.active_view,
+            ActiveView::Doc(d) if d.editor.as_ref().is_some_and(|ed| ed.dirty) && !d.flush_state.has_failed()
+        ) {
+            self.enqueue_and_dispatch_doc_flush(false, false);
+        }
+        // Await any in-flight Sheet or Doc flush (bounded at 5s) before exiting/restarting so
+        // pending edits are not killed mid-HTTP request!
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.has_active_save_in_flight() {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match tokio::time::timeout(deadline - now, self.bg_rx.recv()).await {
+                Ok(Some(ev)) => self.handle_bg_event(ev),
+                _ => break,
+            }
         }
         self.save_active_page_cursor();
         self.state.restart_restore = match (exit, &self.active_view) {
@@ -1410,7 +1442,7 @@ impl App {
         tokio::spawn(async move {
             match clients
                 .sheets
-                .get_spreadsheet_initial(&file_id, SHEET_CHUNK_ROWS)
+                .get_spreadsheet_initial(&file_id, SHEET_CHUNK_ROWS, gid)
                 .await
             {
                 Ok((sheet, raw_bytes)) => {
@@ -1499,11 +1531,15 @@ impl App {
                     let _ = tx.send(BgEvent::SheetChunkLoaded {
                         spreadsheet_id,
                         sheet_id,
+                        requested_end_row: end_row_1based,
                         data,
                     });
                 }
                 Err(err) => {
-                    let _ = tx.send(BgEvent::ApiError(format!("Sheet chunk error: {err:#}")));
+                    let _ = tx.send(BgEvent::SheetChunkFailed {
+                        spreadsheet_id,
+                        error: format!("Sheet chunk error: {err:#}"),
+                    });
                 }
             }
         });
@@ -1707,15 +1743,37 @@ impl App {
             } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 let _ = self.cache.write_sheet_json(&file.id, &raw_bytes);
-                self.open_sheet_with_payload(file, *sheet, gid);
+                let me = self.current_user().cloned();
+                let updated_in_place = if let ActiveView::Sheet(page) = &mut self.active_view {
+                    if page.file.id == file.id {
+                        page.update_workbook_in_place(
+                            file.clone(),
+                            *sheet.clone(),
+                            gid,
+                            me.as_ref(),
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if updated_in_place {
+                    self.maybe_load_active_sheet_chunk();
+                } else {
+                    self.open_sheet_with_payload(file, *sheet, gid);
+                }
             }
             BgEvent::SheetChunkLoaded {
                 spreadsheet_id,
                 sheet_id,
+                requested_end_row,
                 data,
             } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 let me = self.current_user().cloned();
+                let mut should_continue_loading = false;
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     if sheet.workbook.spreadsheet_id == spreadsheet_id {
                         sheet.chunk_in_flight = false;
@@ -1725,11 +1783,27 @@ impl App {
                             .iter_mut()
                             .find(|g| g.sheet_id == sheet_id)
                         {
-                            grid.apply_grid_data(&data);
+                            grid.apply_grid_data_for_range(&data, Some(requested_end_row));
                         }
                         sheet.recompute_comment_views(me.as_ref());
+                        should_continue_loading = true;
                     }
                 }
+                if should_continue_loading {
+                    self.maybe_load_active_sheet_chunk();
+                }
+            }
+            BgEvent::SheetChunkFailed {
+                spreadsheet_id,
+                error,
+            } => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                    if sheet.workbook.spreadsheet_id == spreadsheet_id {
+                        sheet.chunk_in_flight = false;
+                    }
+                }
+                self.toast_error(error);
             }
             BgEvent::CommentMutated { file_id, message } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
@@ -2112,7 +2186,7 @@ impl App {
             self.apply_login_action(action);
         } else if self.sharing_modal.open && self.sharing_modal.focus == ShareFocus::AddInput {
             self.sharing_modal.email_input.insert_str(pasted.trim());
-        } else if self.cell_note_modal.open {
+        } else if self.cell_note_modal.open && !self.cell_note_modal.read_only {
             self.cell_note_modal.input.insert_str(pasted);
         } else if self.sheet_goto_active {
             self.sheet_goto_input.insert_str(pasted.trim());
@@ -4252,6 +4326,9 @@ impl App {
                     if let Some(grid) = sheet.workbook.active_mut() {
                         let target = (cur_r + 1).min(grid.rows.len());
                         grid.rows.insert(target, Vec::new());
+                        if grid.row_hidden.len() < target {
+                            grid.row_hidden.resize(target, false);
+                        }
                         grid.row_hidden.insert(target, false);
                         grid.loaded_rows += 1;
                         grid.total_rows += 1;
@@ -4264,6 +4341,9 @@ impl App {
                     if let Some(grid) = sheet.workbook.active_mut() {
                         let target = cur_r.min(grid.rows.len());
                         grid.rows.insert(target, Vec::new());
+                        if grid.row_hidden.len() < target {
+                            grid.row_hidden.resize(target, false);
+                        }
                         grid.row_hidden.insert(target, false);
                         grid.loaded_rows += 1;
                         grid.total_rows += 1;
@@ -5417,12 +5497,13 @@ impl App {
                     });
                 }
             }
-            // Column width manual overrides (`[` / `]` ±4)
+            // Column width manual overrides (`[` narrows / `]` widens ±4 from actual displayed width)
             KeyCode::Char('[') => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     let c = sheet.cursor_col;
+                    let base_w = sheet.last_col_widths.get(c).copied().unwrap_or(16);
                     if let Some(grid) = sheet.workbook.active_mut() {
-                        let cur = grid.col_width_overrides.get(&c).copied().unwrap_or(16);
+                        let cur = grid.col_width_overrides.get(&c).copied().unwrap_or(base_w);
                         let next = cur.saturating_sub(4).max(6);
                         grid.col_width_overrides.insert(c, next);
                     }
@@ -5431,8 +5512,9 @@ impl App {
             KeyCode::Char(']') => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     let c = sheet.cursor_col;
+                    let base_w = sheet.last_col_widths.get(c).copied().unwrap_or(16);
                     if let Some(grid) = sheet.workbook.active_mut() {
-                        let cur = grid.col_width_overrides.get(&c).copied().unwrap_or(16);
+                        let cur = grid.col_width_overrides.get(&c).copied().unwrap_or(base_w);
                         let next = (cur + 4).min(80);
                         grid.col_width_overrides.insert(c, next);
                     }
@@ -5487,18 +5569,44 @@ impl App {
                         .open_with(entries, sheet.workbook.active_sheet);
                 }
             }
-            // Refresh active sheet from API (`R`)
+            // Refresh active sheet from API (`R`) — guard failed_batch & flush pending edits first!
             KeyCode::Char('R') => {
                 if self.offline {
                     self.toast_warning("Offline mode — cannot refresh from Google Sheets");
-                } else if let ActiveView::Sheet(sheet) = &self.active_view {
-                    let file = sheet.file.clone();
-                    let gid = sheet.workbook.active().map(|g| g.sheet_id);
-                    self.toast_info("Refreshing spreadsheet...");
-                    self.spawn_fetch_sheet(file, gid);
+                } else {
+                    let refresh_state = if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        if sheet.failed_batch.is_some() {
+                            Some(Err(
+                                "Unsaved failed edits — press Ctrl+S to retry or Ctrl+Q to discard before refreshing",
+                            ))
+                        } else if !sheet.pending_batch.is_empty() {
+                            sheet.pending_batch.structural_reload = true;
+                            Some(Ok(None))
+                        } else {
+                            Some(Ok(Some((
+                                sheet.file.clone(),
+                                sheet.workbook.active().map(|g| g.sheet_id),
+                            ))))
+                        }
+                    } else {
+                        None
+                    };
+                    match refresh_state {
+                        Some(Err(msg)) => self.toast_warning(msg),
+                        Some(Ok(None)) => {
+                            self.toast_info("Flushing pending edits before refresh...");
+                            self.spawn_flush_active_sheet();
+                        }
+                        Some(Ok(Some((file, gid)))) => {
+                            self.toast_info("Refreshing spreadsheet...");
+                            self.spawn_fetch_sheet(file, gid);
+                        }
+                        None => {}
+                    }
                 }
             }
-            // Search navigation (`n`, and `N` in Viewing mode)
+            // Search navigation (`n`, and `N` in Viewing mode when search matches exist;
+            // otherwise `N` in Viewing opens Cell Note modal read-only or editable!)
             KeyCode::Char('n') => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     sheet.next_search_match(true);
@@ -5506,10 +5614,31 @@ impl App {
                 self.maybe_load_active_sheet_chunk();
             }
             KeyCode::Char('N') if !editing => {
-                if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    sheet.next_search_match(false);
+                let has_matches = matches!(
+                    &self.active_view,
+                    ActiveView::Sheet(s) if !s.search_matches.is_empty()
+                );
+                if has_matches {
+                    if let ActiveView::Sheet(sheet) = &mut self.active_view {
+                        sheet.next_search_match(false);
+                    }
+                    self.maybe_load_active_sheet_chunk();
+                } else if let ActiveView::Sheet(sheet) = &self.active_view {
+                    let (r, c) = sheet
+                        .workbook
+                        .active()
+                        .map(|g| g.anchor_of(sheet.cursor_row, sheet.cursor_col))
+                        .unwrap_or((sheet.cursor_row, sheet.cursor_col));
+                    let existing = sheet
+                        .workbook
+                        .active()
+                        .and_then(|g| g.cell(r, c))
+                        .and_then(|cd| cd.note.as_deref())
+                        .unwrap_or("");
+                    let read_only = !sheet.can_edit() && !self.offline;
+                    self.cell_note_modal
+                        .open_for(r, c, format_cell_a1(r, c), existing, read_only);
                 }
-                self.maybe_load_active_sheet_chunk();
             }
             // Links (`O`), Browser (`B`), Yank (`y`), Deep-link (`Y`), Snooze (`z`), Share (`p` in Viewing)
             KeyCode::Char('O') => {
@@ -5571,10 +5700,10 @@ impl App {
             }
             // Cell-anchored Floating Editor triggers & Checkbox/Dropdown interactive widgets
             KeyCode::Enter => self.open_sheet_cell_editor(false, false, true),
-            KeyCode::Char(' ') if editing => {
+            KeyCode::Char(' ') => {
                 let is_cb = matches!(
                     &self.active_view,
-                    ActiveView::Sheet(s) if s.workbook.active().and_then(|g| {
+                    ActiveView::Sheet(s) if (s.can_edit() || self.offline) && s.workbook.active().and_then(|g| {
                         let (ar, ac) = g.anchor_of(s.cursor_row, s.cursor_col);
                         g.cell(ar, ac)
                     }).is_some_and(|c| c.is_checkbox())
@@ -5615,7 +5744,7 @@ impl App {
                         .and_then(|cd| cd.note.as_deref())
                         .unwrap_or("");
                     self.cell_note_modal
-                        .open_for(r, c, format_cell_a1(r, c), existing);
+                        .open_for(r, c, format_cell_a1(r, c), existing, false);
                 }
             }
             // Paste (`p`/`P` in Editing), Cut (`d` in Editing), Clear (`x`/`Delete` in Editing), Undo/Redo (`u`/`Ctrl+r` in Editing)
@@ -6830,21 +6959,6 @@ impl App {
                     }
                 }
             }
-            PromptPurpose::SheetCellNote { row, col } => {
-                if let ActiveView::Sheet(sheet) = &mut self.active_view {
-                    if let Some(grid) = sheet.workbook.active_mut() {
-                        let sid = grid.sheet_id;
-                        grid.cell_mut(row, col).note = if value.is_empty() {
-                            None
-                        } else {
-                            Some(value.clone())
-                        };
-                        sheet.pending_batch.queue_cell_note(sid, row, col, &value);
-                        sheet.last_edit_at = Some(Instant::now());
-                    }
-                    self.toast_info("Updated cell note (auto-saving)");
-                }
-            }
             PromptPurpose::SheetAddTab => {
                 if !value.is_empty() {
                     if let ActiveView::Sheet(sheet) = &mut self.active_view {
@@ -7702,7 +7816,7 @@ impl App {
         self.spawn_flush_active_sheet();
     }
 
-    fn dispatch_sheet_batch(&mut self, file_id: String, snapshot: SheetPendingBatch) {
+    fn dispatch_sheet_batch(&mut self, file_id: String, mut snapshot: SheetPendingBatch) {
         if self.offline {
             self.toast_warning("Offline mode — cannot save to Google Sheets");
             if let ActiveView::Sheet(sheet) = &mut self.active_view {
@@ -7740,6 +7854,9 @@ impl App {
                     });
                     return;
                 }
+                // Clear already-succeeded structural requests so a subsequent `values_batch_update`
+                // failure + retry will NOT double-execute `insertDimension`/`deleteDimension`/`addSheet`!
+                snapshot.struct_requests.clear();
             }
             if !values.is_empty() {
                 if let Err(err) = clients.sheets.values_batch_update(&file_id, values).await {
@@ -8335,7 +8452,7 @@ fn sheet_help_sections() -> Vec<HelpSection> {
                 ),
                 HelpEntry::new(
                     "[ / ]",
-                    "Widen / narrow active col ±4 (Comments: resize split)",
+                    "Narrow / widen active col ±4 (Comments: resize split)",
                 ),
                 HelpEntry::new(
                     "/ / n / N",

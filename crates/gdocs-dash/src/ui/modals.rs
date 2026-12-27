@@ -637,7 +637,6 @@ pub enum PromptPurpose {
     DocLink,
     SheetAddTab,
     SheetRenameTab { sheet_id: i64 },
-    SheetCellNote { row: usize, col: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2029,6 +2028,7 @@ impl DropdownPickerModal {
             } else {
                 ""
             };
+            let pill_bg = crate::ui::sheet_page::dropdown_semantic_color(opt);
             lines.push(Line::from(vec![
                 Span::styled(
                     if sel { " ▶ " } else { "   " },
@@ -2041,7 +2041,21 @@ impl DropdownPickerModal {
                         .bg(bg)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(opt.clone(), theme::text_style().bg(bg)),
+                Span::styled(
+                    crate::ui::dashboard::PILL_LEFT,
+                    Style::default().fg(pill_bg).bg(bg),
+                ),
+                Span::styled(
+                    format!("▾ {opt}"),
+                    Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(pill_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    crate::ui::dashboard::PILL_RIGHT,
+                    Style::default().fg(pill_bg).bg(bg),
+                ),
                 Span::styled(cur_mark, Style::default().fg(theme::MOCHA_GREEN).bg(bg)),
             ]));
         }
@@ -2452,6 +2466,7 @@ pub enum CellNoteModalAction {
 #[derive(Debug, Clone)]
 pub struct CellNoteModal {
     pub open: bool,
+    pub read_only: bool,
     pub row: usize,
     pub col: usize,
     pub cell_a1: String,
@@ -2463,6 +2478,7 @@ impl Default for CellNoteModal {
     fn default() -> Self {
         Self {
             open: false,
+            read_only: false,
             row: 0,
             col: 0,
             cell_a1: String::new(),
@@ -2474,14 +2490,26 @@ impl Default for CellNoteModal {
 }
 
 impl CellNoteModal {
-    pub fn open_for(&mut self, row: usize, col: usize, cell_a1: String, existing: &str) {
+    pub fn open_for(
+        &mut self,
+        row: usize,
+        col: usize,
+        cell_a1: String,
+        existing: &str,
+        read_only: bool,
+    ) {
         self.open = true;
+        self.read_only = read_only;
         self.row = row;
         self.col = col;
         self.cell_a1 = cell_a1;
         self.initial_note = existing.to_string();
         self.input.set_text(existing);
-        self.input.set_mode(ViMode::Insert);
+        self.input.set_mode(if read_only {
+            ViMode::Normal
+        } else {
+            ViMode::Insert
+        });
     }
 
     pub fn close(&mut self) {
@@ -2489,7 +2517,7 @@ impl CellNoteModal {
     }
 
     pub fn has_changes(&self) -> bool {
-        self.input.text() != self.initial_note
+        !self.read_only && self.input.text() != self.initial_note
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> CellNoteModalAction {
@@ -2497,6 +2525,23 @@ impl CellNoteModal {
             return CellNoteModalAction::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.read_only {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.open = false;
+                    return CellNoteModalAction::Cancel;
+                }
+                KeyCode::Char('c') if ctrl => {
+                    self.open = false;
+                    return CellNoteModalAction::Cancel;
+                }
+                KeyCode::Char('j') | KeyCode::Down | KeyCode::Char('k') | KeyCode::Up => {
+                    let _ = self.input.handle_key(key);
+                }
+                _ => {}
+            }
+            return CellNoteModalAction::None;
+        }
         if ctrl && key.code == KeyCode::Char('s') {
             self.open = false;
             return CellNoteModalAction::Save {
@@ -2538,9 +2583,14 @@ impl CellNoteModal {
         }
         let rect = centered_fixed_rect(64, 13, area);
         Clear.render(rect, buf);
+        let title = if self.read_only {
+            format!(" \u{f039e} Cell Note ({}) [Read-Only] ", self.cell_a1)
+        } else {
+            format!(" \u{f039e} Cell Note ({}) ", self.cell_a1)
+        };
         let block = Block::default()
             .title(Span::styled(
-                format!(" \u{f039e} Cell Note ({}) ", self.cell_a1),
+                title,
                 Style::default()
                     .fg(theme::MOCHA_BLUE)
                     .add_modifier(Modifier::BOLD),
@@ -2561,12 +2611,13 @@ impl CellNoteModal {
             inner.width.saturating_sub(2),
             inner.height.saturating_sub(2),
         );
-        let cursor = self.input.render(input_area, buf, true);
-        Paragraph::new(Line::from(Span::styled(
-            "Ctrl+S: Save Note (empty clears) · Enter: Newline · Esc: Cancel",
-            theme::dim_style(),
-        )))
-        .render(
+        let cursor = self.input.render(input_area, buf, !self.read_only);
+        let hint = if self.read_only {
+            "j/k: Scroll · Esc: Close"
+        } else {
+            "Ctrl+S: Save (empty clears) · Enter: Newline · Esc: Cancel"
+        };
+        Paragraph::new(Line::from(Span::styled(hint, theme::dim_style()))).render(
             Rect::new(
                 inner.x + 1,
                 inner.y + inner.height.saturating_sub(1),
@@ -2575,6 +2626,10 @@ impl CellNoteModal {
             ),
             buf,
         );
-        cursor
+        if self.read_only {
+            None
+        } else {
+            cursor
+        }
     }
 }

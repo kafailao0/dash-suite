@@ -30,11 +30,12 @@ impl SheetsClient {
         Ok(format!("Bearer {token}"))
     }
 
-    /// Fetch spreadsheet metadata + initial grid chunk (first 200 rows) for fast open.
+    /// Fetch spreadsheet metadata + initial grid chunk for the target `gid` (or first tab) for fast open.
     pub async fn get_spreadsheet_initial(
         &self,
         spreadsheet_id: &str,
         initial_rows: usize,
+        target_gid: Option<i64>,
     ) -> Result<(GoogleSpreadsheet, Vec<u8>)> {
         let auth = self.bearer().await?;
 
@@ -58,20 +59,38 @@ impl SheetsClient {
         let mut sheet: GoogleSpreadsheet = serde_json::from_slice(&meta_bytes)
             .context("failed to parse Google Sheets metadata")?;
 
-        // Step 2: fetch initial row chunk for the first sheet (others load on tab switch)
-        if let Some(first) = sheet.sheets.first_mut() {
-            let max_row = first
+        // Step 2: fetch initial row chunk for the requested target tab (or first sheet)
+        let target_idx = target_gid
+            .and_then(|gid| {
+                sheet
+                    .sheets
+                    .iter()
+                    .position(|s| s.properties.sheet_id == gid)
+            })
+            .unwrap_or(0);
+        if let Some(target_sheet) = sheet.sheets.get_mut(target_idx) {
+            let max_row = target_sheet
                 .properties
                 .grid_properties
                 .row_count
                 .min(initial_rows)
                 .max(1);
-            let max_col = first.properties.grid_properties.column_count.clamp(1, 80);
+            let max_col = target_sheet
+                .properties
+                .grid_properties
+                .column_count
+                .clamp(1, 80);
             if let Ok(grid_data) = self
-                .get_sheet_chunk(spreadsheet_id, &first.properties.title, 1, max_row, max_col)
+                .get_sheet_chunk(
+                    spreadsheet_id,
+                    &target_sheet.properties.title,
+                    1,
+                    max_row,
+                    max_col,
+                )
                 .await
             {
-                first.data = vec![grid_data];
+                target_sheet.data = vec![grid_data];
             }
         }
 

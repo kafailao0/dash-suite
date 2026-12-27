@@ -112,6 +112,12 @@ impl WorksheetGrid {
 
     /// Merge a fetched `GridData` chunk into `self.rows` (plus row/col hidden metadata).
     pub fn apply_grid_data(&mut self, gd: &GridData) {
+        self.apply_grid_data_for_range(gd, None);
+    }
+
+    /// Merge a fetched `GridData` chunk for a requested 1-based inclusive end row so trailing
+    /// blank rows omitted by the Sheets API still advance `loaded_rows` without looping forever.
+    pub fn apply_grid_data_for_range(&mut self, gd: &GridData, requested_end_row: Option<usize>) {
         self.has_loaded_initial = true;
         if self.column_pixel_widths.is_empty() && !gd.column_metadata.is_empty() {
             self.column_pixel_widths = gd
@@ -154,7 +160,9 @@ impl WorksheetGrid {
             }
             self.total_cols = self.total_cols.max(need_cols);
         }
-        self.loaded_rows = self.loaded_rows.max(end_row);
+        let data_end = gd.start_row + gd.row_data.len().max(gd.row_metadata.len());
+        let req_end = requested_end_row.unwrap_or(0).min(self.total_rows);
+        self.loaded_rows = self.loaded_rows.max(data_end).max(req_end);
         self.total_rows = self.total_rows.max(self.loaded_rows);
     }
 
@@ -384,11 +392,11 @@ impl WorksheetGrid {
             non_empty_widths.sort_unstable();
             let p85_idx = ((non_empty_widths.len() - 1) * 85) / 100;
             let p85_w = non_empty_widths[p85_idx];
-            // Preserve short column headers/values (<= 16 cols) without mid-word breaks
+            // Preserve short column headers/values & dropdown pills (<= 20 cols) without truncation
             let short_max = non_empty_widths
                 .iter()
                 .copied()
-                .filter(|&w| w <= 16)
+                .filter(|&w| w <= 20)
                 .max()
                 .unwrap_or(0);
 
@@ -639,5 +647,59 @@ mod tests {
         assert!((stats.sum - 200000.0).abs() < 1e-6);
         assert!((stats.min - 80000.0).abs() < 1e-6);
         assert!((stats.max - 120000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_grid_data_for_range_advances_loaded_rows_on_sparse_tail() {
+        let mut grid = WorksheetGrid::from_payload(&SheetPayload {
+            properties: SheetProperties {
+                sheet_id: 1,
+                title: "Sparse".into(),
+                index: 0,
+                hidden: false,
+                grid_properties: crate::model::sheet::GridProperties {
+                    row_count: 1000,
+                    column_count: 5,
+                    frozen_row_count: 0,
+                    frozen_column_count: 0,
+                },
+                tab_color: None,
+                tab_color_style: None,
+            },
+            data: vec![],
+            merges: vec![],
+            basic_filter: None,
+            charts: vec![],
+        });
+
+        // Simulate Sheets API omitting trailing blank rows (start_row=0, only 3 populated rows
+        // returned for requested [1..=500]).
+        grid.apply_grid_data_for_range(
+            &GridData {
+                start_row: 0,
+                start_column: 0,
+                row_data: vec![RowData::default(); 3],
+                row_metadata: vec![],
+                column_metadata: vec![],
+            },
+            Some(500),
+        );
+        assert_eq!(grid.loaded_rows, 500);
+        assert!(!grid.needs_more_rows(400));
+        assert!(grid.needs_more_rows(450));
+
+        // Second chunk [501..=1000] returns empty `row_data` (all blank tail) — still advances to 1000!
+        grid.apply_grid_data_for_range(
+            &GridData {
+                start_row: 500,
+                start_column: 0,
+                row_data: vec![],
+                row_metadata: vec![],
+                column_metadata: vec![],
+            },
+            Some(1000),
+        );
+        assert_eq!(grid.loaded_rows, 1000);
+        assert!(!grid.needs_more_rows(999));
     }
 }

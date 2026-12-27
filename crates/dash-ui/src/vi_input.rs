@@ -163,6 +163,13 @@ impl ViInput {
         (self.row, self.col)
     }
 
+    /// Move cursor to `(row, col)` clamped to valid buffer bounds.
+    pub fn set_cursor(&mut self, row: usize, col: usize) {
+        self.row = row.min(self.lines.len().saturating_sub(1));
+        self.col = col;
+        self.clamp_cursor();
+    }
+
     /// Whether the buffer contains no text.
     pub fn is_empty(&self) -> bool {
         self.lines.len() == 1 && self.lines[0].is_empty()
@@ -523,6 +530,26 @@ impl ViInput {
             }
             KeyCode::End => {
                 self.col = char_len(&self.lines[self.row]);
+                ViAction::Handled
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.col > 0 {
+                    let chars: Vec<char> = self.lines[self.row].chars().collect();
+                    let mut start = self.col.min(chars.len());
+                    while start > 0 && chars[start - 1].is_whitespace() {
+                        start -= 1;
+                    }
+                    while start > 0 && !chars[start - 1].is_whitespace() {
+                        start -= 1;
+                    }
+                    if start < self.col {
+                        self.push_undo();
+                        let b_start = char_to_byte_idx(&self.lines[self.row], start);
+                        let b_end = char_to_byte_idx(&self.lines[self.row], self.col);
+                        self.lines[self.row].replace_range(b_start..b_end, "");
+                        self.col = start;
+                    }
+                }
                 ViAction::Handled
             }
             KeyCode::Char(ch) => {
