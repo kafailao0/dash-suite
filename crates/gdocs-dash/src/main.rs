@@ -11,7 +11,9 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use dash_auth::run_login_flow;
-use dash_ui::terminal::{enter_terminal, install_signal_handlers, is_kitty};
+use dash_ui::terminal::{
+    enter_terminal, exec_self_restart, install_signal_handlers_with_restart, is_kitty,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -98,7 +100,7 @@ async fn real_main() -> Result<i32> {
 
     let launch_target = cli.resolved_target();
 
-    let should_exit = install_signal_handlers()?;
+    let signals = install_signal_handlers_with_restart()?;
     enter_terminal()?;
     let _ = execute!(io::stdout(), EnableMouseCapture);
     let kitty_kbd = is_kitty();
@@ -121,7 +123,8 @@ async fn real_main() -> Result<i32> {
             cli.offline,
             poll_interval,
         )?;
-        app.run(&mut terminal, should_exit).await
+        app.run(&mut terminal, signals.should_exit, signals.should_restart)
+            .await
     };
 
     if kitty_kbd {
@@ -130,6 +133,11 @@ async fn real_main() -> Result<i32> {
     let _ = execute!(io::stdout(), DisableMouseCapture);
 
     match run_result {
+        Ok(AppExit::Restart) => {
+            cleanup_terminal_on_exit(AppExit::Restart);
+            let _ = exec_self_restart();
+            Ok(exit_code_for(AppExit::Restart))
+        }
         Ok(exit) => {
             cleanup_terminal_on_exit(exit);
             Ok(exit_code_for(exit))

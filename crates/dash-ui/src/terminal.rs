@@ -796,16 +796,24 @@ pub fn run_external_editor(file_path: &Path, editor_override: Option<&str>) -> R
     Ok(())
 }
 
-/// Install signal handlers for `SIGHUP`, `SIGINT`, and `SIGTERM` plus a panic hook
-/// that restores the terminal and clears terminal badges cleanly.
-///
-/// Returns an `Arc<AtomicBool>` that flips to `true` when any termination signal is received.
-pub fn install_signal_handlers() -> Result<Arc<AtomicBool>> {
+/// Atomic signal flags registered by [`install_signal_handlers_with_restart`].
+#[derive(Debug, Clone)]
+pub struct SignalFlags {
+    /// Flips to `true` on `SIGHUP`, `SIGINT`, or `SIGTERM`.
+    pub should_exit: Arc<AtomicBool>,
+    /// Flips to `true` on `SIGUSR1` (clean live restart).
+    pub should_restart: Arc<AtomicBool>,
+}
+
+/// Install signal handlers for `SIGHUP`, `SIGINT`, `SIGTERM` (exit) and `SIGUSR1` (restart),
+/// plus a panic hook that restores the terminal and clears terminal badges cleanly.
+pub fn install_signal_handlers_with_restart() -> Result<SignalFlags> {
     let should_exit = Arc::new(AtomicBool::new(false));
+    let should_restart = Arc::new(AtomicBool::new(false));
 
     #[cfg(unix)]
     {
-        use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+        use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
         use signal_hook::flag;
 
         flag::register(SIGHUP, Arc::clone(&should_exit))
@@ -814,6 +822,8 @@ pub fn install_signal_handlers() -> Result<Arc<AtomicBool>> {
             .context("failed to register SIGINT handler")?;
         flag::register(SIGTERM, Arc::clone(&should_exit))
             .context("failed to register SIGTERM handler")?;
+        flag::register(SIGUSR1, Arc::clone(&should_restart))
+            .context("failed to register SIGUSR1 handler")?;
     }
 
     let prev_hook = std::panic::take_hook();
@@ -824,13 +834,71 @@ pub fn install_signal_handlers() -> Result<Arc<AtomicBool>> {
         prev_hook(info);
     }));
 
-    Ok(should_exit)
+    Ok(SignalFlags {
+        should_exit,
+        should_restart,
+    })
+}
+
+/// Install signal handlers for `SIGHUP`, `SIGINT`, and `SIGTERM` plus a panic hook
+/// that restores the terminal and clears terminal badges cleanly.
+///
+/// Returns an `Arc<AtomicBool>` that flips to `true` when any termination signal is received.
+pub fn install_signal_handlers() -> Result<Arc<AtomicBool>> {
+    Ok(install_signal_handlers_with_restart()?.should_exit)
+}
+
+/// Normalize a `current_exe()` path that Linux marked with `" (deleted)"` after an atomic
+/// `mv -f` upgrade so re-exec launches the newly installed binary at the same path.
+pub fn resolve_restart_exe_path(exe: &Path) -> std::path::PathBuf {
+    if let Some(s) = exe.to_str() {
+        if let Some(stripped) = s.strip_suffix(" (deleted)") {
+            return std::path::PathBuf::from(stripped);
+        }
+    }
+    exe.to_path_buf()
+}
+
+/// Replace the current process image with a fresh launch of the same binary (picking up
+/// atomically installed upgrades on disk) and the same CLI arguments.
+///
+/// Only returns `Err` if `exec` fails (or on non-Unix platforms); callers can fall back to
+/// exiting with `EXIT_CODE_RESTART` (75).
+pub fn exec_self_restart() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        let raw_exe = std::env::current_exe().context("failed to resolve current_exe")?;
+        let exe = resolve_restart_exe_path(&raw_exe);
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let err = Command::new(&exe).args(&args).exec();
+        Err(anyhow::anyhow!(
+            "failed to exec {} for restart: {err}",
+            exe.display()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        anyhow::bail!("in-place exec restart is only supported on Unix");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::layout::Rect;
+
+    #[test]
+    fn resolve_restart_exe_path_strips_deleted_suffix() {
+        let p = Path::new("/home/user/.local/bin/gdocs-dash (deleted)");
+        assert_eq!(
+            resolve_restart_exe_path(p),
+            std::path::PathBuf::from("/home/user/.local/bin/gdocs-dash")
+        );
+        let clean = Path::new("/home/user/.local/bin/gdocs-dash");
+        assert_eq!(resolve_restart_exe_path(clean), clean);
+    }
 
     #[test]
     fn osc52_encodes_direct_and_tmux_passthrough() {

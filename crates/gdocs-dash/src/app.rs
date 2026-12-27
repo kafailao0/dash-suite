@@ -25,8 +25,8 @@ use dash_ui::modals::{
 use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, compute_image_cell_size,
     copy_to_clipboard, delete_kitty_images, emit_kitty_placements, emit_osc8_overlay_with_cursor,
-    encode_kitty_transmit_png, is_kitty, query_terminal_cell_size, restore_terminal, set_pin_icon,
-    set_window_title, HyperlinkRegistry, KittyPlacement,
+    encode_kitty_transmit_png, is_kitty, is_kmux_managed, query_terminal_cell_size,
+    restore_terminal, set_pin_icon, set_window_title, HyperlinkRegistry, KittyPlacement,
 };
 use dash_ui::theme::{self, ThemeMode, ThemeWatcher};
 use dash_ui::vi_input::{emit_cursor_shape, ViAction, ViInput, ViMode};
@@ -364,6 +364,7 @@ impl App {
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
         should_exit: Arc<AtomicBool>,
+        should_restart: Arc<AtomicBool>,
     ) -> Result<AppExit> {
         let mut stdout = io::stdout();
         let _ = set_window_title(&mut stdout, "gdocs-dash");
@@ -379,6 +380,10 @@ impl App {
         let mut last_tick = Instant::now();
 
         loop {
+            if should_restart.load(AtomicOrdering::Relaxed) {
+                self.persist_on_exit();
+                return Ok(AppExit::Restart);
+            }
             if should_exit.load(AtomicOrdering::Relaxed) {
                 self.persist_on_exit();
                 return Ok(AppExit::Quit);
@@ -1316,12 +1321,16 @@ impl App {
                     || lower.contains("failed to load doc")
                     || lower.contains("failed to load sheet")
                 {
+                    let title =
+                        if lower.contains("sheets api") && lower.contains("service_disabled") {
+                            "Google Sheets API Disabled (403)"
+                        } else if lower.contains("docs api") && lower.contains("service_disabled") {
+                            "Google Docs API Disabled (403)"
+                        } else {
+                            "Google Workspace API Error"
+                        };
                     let can_retry = self.last_open_attempt.is_some();
-                    self.api_error_modal.open_for(
-                        "Google Workspace API Error",
-                        err.clone(),
-                        can_retry,
-                    );
+                    self.api_error_modal.open_for(title, err.clone(), can_retry);
                 }
                 self.toast_error(err);
             }
@@ -1825,9 +1834,6 @@ impl App {
         );
 
         match key.code {
-            KeyCode::Char('q') => {
-                self.return_to_dashboard();
-            }
             KeyCode::Esc => {
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if doc.visual != DocVisualMode::None {
@@ -2254,7 +2260,6 @@ impl App {
         );
 
         match key.code {
-            KeyCode::Char('q') => self.return_to_dashboard(),
             KeyCode::Esc => {
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     if sheet.visual_anchor.is_some() {
@@ -2732,13 +2737,12 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('q') => {
-                self.exit_modal.open();
-            }
             KeyCode::Esc => {
                 if self.active_search_query.take().is_some() {
                     self.rebuild_dashboard_rows();
                     self.refresh_active_list();
+                } else {
+                    self.exit_modal.open();
                 }
             }
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
@@ -2800,7 +2804,17 @@ impl App {
                     self.open_sharing_modal(file);
                 }
             }
-            KeyCode::Char('o') => {
+            KeyCode::Char('o') | KeyCode::Enter => {
+                if let Some(file) = self.selected_file().cloned() {
+                    self.open_file(file, None);
+                }
+            }
+            KeyCode::Char('O') => {
+                if let Some(file) = self.selected_file().cloned() {
+                    self.open_file_in_new_tab(file);
+                }
+            }
+            KeyCode::Char('B') => {
                 if let Some(file) = self.selected_file().cloned() {
                     self.open_in_browser(&file.web_url());
                 }
@@ -2811,15 +2825,8 @@ impl App {
                     self.toast_success("Copied link to clipboard");
                 }
             }
-            KeyCode::Char('L') => {
-                if !self.offline {
-                    self.open_login_wizard();
-                }
-            }
-            KeyCode::Enter => {
-                if let Some(file) = self.selected_file().cloned() {
-                    self.open_file(file, None);
-                }
+            KeyCode::Char('L') if !self.offline => {
+                self.open_login_wizard();
             }
             _ => {}
         }
@@ -2882,6 +2889,56 @@ impl App {
                 }
             }
         });
+    }
+
+    fn open_file_in_new_tab(&mut self, file: DriveFile) {
+        if !is_kmux_managed() {
+            self.open_file(file, None);
+            return;
+        }
+        let flag = match file.kind {
+            FileKind::Doc => "--doc",
+            FileKind::Sheet => "--sheet",
+        };
+        let mut args = vec![flag.to_string(), file.id.clone()];
+        if let Some(acct) = &self.paths.account {
+            args.push("--account".to_string());
+            args.push(acct.clone());
+        }
+        if self.offline {
+            args.push("--offline".to_string());
+        }
+        let self_bin = std::env::current_exe()
+            .map(|p| dash_ui::terminal::resolve_restart_exe_path(&p))
+            .unwrap_or_else(|_| PathBuf::from("gdocs-dash"));
+        let kmux_bin = dirs::home_dir()
+            .map(|h| h.join(".local/bin/kmux"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("kmux"));
+        let tab_title: String = file.name.chars().take(28).collect();
+        let status = std::process::Command::new(&kmux_bin)
+            .args([
+                "new-tab",
+                "--location",
+                "after",
+                "--title",
+                &tab_title,
+                "--",
+            ])
+            .arg(&self_bin)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match status {
+            Ok(st) if st.success() => {
+                self.toast_success(format!("Opened \"{}\" in new kmux tab", file.name));
+            }
+            _ => {
+                self.open_file(file, None);
+            }
+        }
     }
 
     fn open_in_browser(&mut self, url: &str) {
@@ -3278,14 +3335,15 @@ impl App {
                     self.state.type_filter.label()
                 );
                 self.footer.hints = vec![
-                    KeyHint::enabled("Enter", "Open"),
+                    KeyHint::enabled("o/Enter", "Open"),
+                    KeyHint::enabled("O", "New Tab"),
                     KeyHint::enabled("1-4/Tab", "Tabs"),
                     KeyHint::enabled("T", "Type"),
                     KeyHint::enabled("/", "Search"),
-                    KeyHint::enabled("n/N", "New Doc/Sheet"),
-                    KeyHint::enabled("s", "Star"),
-                    KeyHint::enabled("z", "Snooze"),
-                    KeyHint::enabled("q", "Quit"),
+                    KeyHint::enabled("n/N", "New"),
+                    KeyHint::enabled("s/z", "Star/Snooze"),
+                    KeyHint::enabled("B", "Browser"),
+                    KeyHint::enabled("Esc", "Quit"),
                 ];
             }
             ActiveView::Doc(doc) => {
@@ -3302,7 +3360,7 @@ impl App {
                         KeyHint::enabled("Ctrl+B/I/`/K", "Format"),
                         KeyHint::enabled("u/Ctrl+R", "Undo/Redo"),
                         KeyHint::enabled("Alt+r/c/m", "Table"),
-                        KeyHint::enabled("M/q", "Read Mode"),
+                        KeyHint::enabled("M/Esc", "Read Mode"),
                     ];
                 } else {
                     let pane_lbl = match doc.pane_mode {
@@ -3325,7 +3383,7 @@ impl App {
                             KeyHint::enabled("f", "Filter"),
                             KeyHint::enabled("S", "Sort"),
                             KeyHint::enabled("c/C", "New"),
-                            KeyHint::enabled("q", "Back"),
+                            KeyHint::enabled("Esc", "Back"),
                         ]
                     } else {
                         vec![
@@ -3337,7 +3395,7 @@ impl App {
                             KeyHint::enabled("c/C", "Comment"),
                             KeyHint::enabled("/", "Search"),
                             KeyHint::enabled("O", "Links"),
-                            KeyHint::enabled("q", "Back"),
+                            KeyHint::enabled("Esc", "Back"),
                         ]
                     };
                 }
@@ -3361,7 +3419,7 @@ impl App {
                         KeyHint::enabled("x", "Resolve"),
                         KeyHint::enabled("f", "Filter"),
                         KeyHint::enabled("S", "Sort"),
-                        KeyHint::enabled("q", "Back"),
+                        KeyHint::enabled("Esc", "Back"),
                     ]
                 } else {
                     vec![
@@ -3372,7 +3430,7 @@ impl App {
                         KeyHint::enabled("[/]/+", "Tabs"),
                         KeyHint::enabled("Tab", "Comments"),
                         KeyHint::enabled("E", "Note"),
-                        KeyHint::enabled("q", "Back"),
+                        KeyHint::enabled("Esc", "Back"),
                     ]
                 };
             }
@@ -3827,22 +3885,23 @@ fn dashboard_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("Ctrl+d / Ctrl+u", "Page down / up"),
                 HelpEntry::new("1-4 / Tab / h / l", "Switch triage tabs"),
                 HelpEntry::new("T", "Cycle type filter (All → Docs → Sheets)"),
-                HelpEntry::new("Enter", "Open selected Doc or Sheet"),
+                HelpEntry::new("o / Enter", "Open selected Doc or Sheet in gdocs-dash"),
+                HelpEntry::new("O", "Open selected Doc or Sheet in new kmux tab"),
             ],
         ),
         HelpSection::new(
             "Actions & Triage",
             vec![
                 HelpEntry::new("/", "Search Drive (Docs & Sheets)"),
-                HelpEntry::new("Esc", "Clear active search"),
+                HelpEntry::new("Esc", "Clear active search, or open Exit / Restart (Esc→r)"),
                 HelpEntry::new("n / N", "Create new Google Doc / Google Sheet"),
                 HelpEntry::new("s", "Toggle Star via Drive API"),
                 HelpEntry::new("z", "Snooze / Unsnooze locally"),
                 HelpEntry::new("p", "Sharing & Permissions modal"),
-                HelpEntry::new("o / y", "Open in browser / Copy link (OSC 52)"),
+                HelpEntry::new("B / y", "Open in browser / Copy link (OSC 52)"),
                 HelpEntry::new("r", "Refresh files & open comments"),
                 HelpEntry::new("L", "Open Google OAuth login wizard"),
-                HelpEntry::new("? / q", "Toggle Help / Quit"),
+                HelpEntry::new("?", "Toggle Help"),
             ],
         ),
     ]
@@ -3904,7 +3963,7 @@ fn doc_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("H", "Toggle inline suggested edits visibility"),
                 HelpEntry::new("z / Z", "Zoom embedded image viewer modal"),
                 HelpEntry::new("p", "Sharing & Permissions modal"),
-                HelpEntry::new("q / Esc", "Return to Dashboard"),
+                HelpEntry::new("Esc", "Return to Dashboard (Esc→r on Dashboard to restart)"),
             ],
         ),
     ]
@@ -3953,7 +4012,7 @@ fn sheet_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("r / e / x", "Reply / Edit / Resolve-Reopen (in Comments)"),
                 HelpEntry::new("f / S", "Cycle filter / Toggle sort"),
                 HelpEntry::new("P", "Sharing & Permissions modal"),
-                HelpEntry::new("q / Esc", "Return to Dashboard"),
+                HelpEntry::new("Esc", "Return to Dashboard (Esc→r on Dashboard to restart)"),
             ],
         ),
     ]

@@ -457,7 +457,7 @@ impl DocEditorState {
         }
 
         match key.code {
-            KeyCode::Char('M') | KeyCode::Char('q') => return DocEditorAction::ExitToReader,
+            KeyCode::Char('M') | KeyCode::Esc => return DocEditorAction::ExitToReader,
             KeyCode::Char('i') => {
                 self.mode = DocEditorMode::Insert;
             }

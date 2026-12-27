@@ -57,11 +57,12 @@ Press `?` in any view for the searchable contextual help overlay.
 | `j` / `k`, `gg` / `G`, `Ctrl+d` / `Ctrl+u` | Navigate grouped files (`Needs Attention` / `Recent` / `Snoozed`) |
 | `1`–`4`, `Tab` / `Shift+Tab`, `h` / `l` | Switch tabs (`Action & Recent`, `Owned`, `Shared`, `Starred`) |
 | `T` | Cycle type filter (`All → Docs → Sheets`) |
-| `/` / `Esc` | Search Drive / clear active search |
-| `Enter` | Open selected Doc or Sheet |
+| `/` / `Esc` | Search Drive / clear active search, or open Exit / Restart modal (`Esc → r` restarts; `SIGUSR1` also restarts cleanly in place) |
+| `o` / `Enter` | Open selected Doc or Sheet in `gdocs-dash` |
+| `O` | Open selected Doc or Sheet in a new `kmux` tab |
 | `n` / `N` | Create new Google Doc / Google Sheet |
 | `s` / `z` / `p` | Star / Snooze locally / Sharing & Permissions modal |
-| `o` / `y` / `r` | Open in browser / Copy link (OSC 52) / Refresh |
+| `B` / `y` / `r` | Open in browser / Copy link (OSC 52) / Refresh |
 
 ### Google Docs (`DocPage`)
 | Key | Action |

@@ -418,6 +418,7 @@ impl App {
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
         should_exit: Arc<AtomicBool>,
+        should_restart: Arc<AtomicBool>,
     ) -> Result<AppExit> {
         {
             let mut stdout = io::stdout();
@@ -452,6 +453,10 @@ impl App {
         let tick_rate = Duration::from_millis(40);
 
         loop {
+            if should_restart.load(AtomicOrdering::Relaxed) {
+                self.persist_state();
+                return Ok(AppExit::Restart);
+            }
             if should_exit.load(AtomicOrdering::Relaxed) {
                 self.persist_state();
                 return Ok(AppExit::Quit);
@@ -981,7 +986,7 @@ impl App {
         if self.api.is_none() && !self.offline {
             return vec![
                 KeyHint::enabled("L", "Sign In"),
-                KeyHint::enabled("q", "Quit"),
+                KeyHint::enabled("Esc", "Exit"),
             ];
         }
         let has_item = item.is_some();
@@ -1263,9 +1268,6 @@ impl App {
             KeyCode::Char('?') => {
                 self.help_modal.toggle();
             }
-            KeyCode::Char('q') => {
-                self.exit_modal.open();
-            }
             KeyCode::Char('L') => {
                 self.open_login_wizard();
             }
@@ -1275,8 +1277,12 @@ impl App {
                     self.preview_target_id = None;
                 } else if !self.active_tab().local_filter.is_empty() {
                     self.active_tab_mut().local_filter.clear();
-                } else {
+                } else if !self.active_tab().selected_ids.is_empty()
+                    || self.active_tab().visual_anchor.is_some()
+                {
                     self.clear_selection();
+                } else {
+                    self.exit_modal.open();
                 }
             }
             // Root tab switching
@@ -3726,8 +3732,8 @@ fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("w", "Background Tasks queue modal"),
                 HelpEntry::new("z", "Toggle 2-column / 3-column (parent) layout"),
                 HelpEntry::new(
-                    "R / L / ? / q",
-                    "Refresh / Google Sign-In / Help / Quit or Restart",
+                    "R / L / ? / Esc",
+                    "Refresh / Google Sign-In / Help / Clear or Exit (Esc→r Restart)",
                 ),
             ],
         ),
