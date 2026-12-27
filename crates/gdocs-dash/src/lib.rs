@@ -6,6 +6,8 @@ pub mod app;
 pub mod cache;
 pub mod cli;
 pub mod config;
+pub mod docs;
 pub mod model;
+pub mod sheets;
 pub mod state;
 pub mod ui;

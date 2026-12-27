@@ -1,6 +1,8 @@
 //! Official public Google Workspace REST API clients (Drive v3, Docs v1, Sheets v4).
 
+pub mod docs;
 pub mod drive;
+pub mod sheets;
 
 use anyhow::anyhow;
 use reqwest::StatusCode;
