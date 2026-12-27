@@ -261,6 +261,7 @@ pub struct App {
     // Loading & Preview state
     loading_folders: HashSet<String>,
     folder_errors: HashMap<String, String>,
+    about_loading: bool,
     preview_target_id: Option<String>,
     preview_content: PreviewContent,
     preview_scroll: usize,
@@ -368,6 +369,7 @@ impl App {
             last_trashed: Vec::new(),
             loading_folders: HashSet::new(),
             folder_errors: HashMap::new(),
+            about_loading: false,
             preview_target_id: None,
             preview_content: PreviewContent::None,
             preview_scroll: 0,
@@ -1381,6 +1383,10 @@ impl App {
             }
             KeyCode::Char('R') => {
                 self.preview_target_id = None;
+                self.about_loading = false;
+                if self.cache.data.about.is_none() {
+                    self.fetch_about();
+                }
                 self.fetch_current_folder(true);
                 self.footer.toast = Some(Toast::info("Refreshing folder…"));
             }
@@ -1646,10 +1652,14 @@ impl App {
     // Backend Fetches & Preview Pipeline
     // -----------------------------------------------------------------------
 
-    fn fetch_about(&self) {
+    fn fetch_about(&mut self) {
+        if self.about_loading || self.offline {
+            return;
+        }
         let Some(api) = self.api.clone() else {
             return;
         };
+        self.about_loading = true;
         let tx = self.tx.clone();
         tokio::spawn(async move {
             if let Ok(about) = api.get_about().await {
@@ -1806,13 +1816,23 @@ impl App {
 
         tokio::spawn(async move {
             if wants_kitty_img {
-                let raw_res = if item.is_image()
+                // Prefer Drive's pre-generated =s800 thumbnail for instant previews (avoids
+                // downloading & PNG-encoding multi-megapixel camera JPEGs), falling back to raw bytes.
+                let raw_res = if let Some(ref thumb) = item.thumbnail_link {
+                    match api.fetch_thumbnail(thumb).await {
+                        Ok(bytes) => Ok(bytes),
+                        Err(_)
+                            if item.is_image()
+                                && item.size.unwrap_or(0) <= PREVIEW_IMAGE_CAP_BYTES as u64 =>
+                        {
+                            api.download_bytes(&eff_id, None).await
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else if item.is_image()
                     && item.size.unwrap_or(0) <= PREVIEW_IMAGE_CAP_BYTES as u64
                 {
-                    api.download_bytes(&eff_id, Some(PREVIEW_IMAGE_CAP_BYTES))
-                        .await
-                } else if let Some(ref thumb) = item.thumbnail_link {
-                    api.fetch_thumbnail(thumb).await
+                    api.download_bytes(&eff_id, None).await
                 } else {
                     Err(anyhow::anyhow!("no thumbnail available"))
                 };
@@ -1822,9 +1842,15 @@ impl App {
                         let decode =
                             tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, u32, u32)> {
                                 let img = image::load_from_memory(&raw)?;
-                                let (w, h) = (img.width(), img.height());
+                                let (orig_w, orig_h) = (img.width(), img.height());
+                                let scaled = if orig_w > 1024 || orig_h > 1024 {
+                                    img.thumbnail(1024, 1024)
+                                } else {
+                                    img
+                                };
+                                let (w, h) = (scaled.width(), scaled.height());
                                 let mut png_out = Vec::new();
-                                img.write_to(
+                                scaled.write_to(
                                     &mut std::io::Cursor::new(&mut png_out),
                                     ImageFormat::Png,
                                 )?;
@@ -3035,6 +3061,9 @@ impl App {
                         .set_folder(folder_id.clone(), items.clone(), next_page_token);
                 }
                 self.last_sync_at = Some(Instant::now());
+                if self.cache.data.about.is_none() {
+                    self.fetch_about();
+                }
 
                 // Update preview pane if we are currently previewing this folder
                 if let Some(cur_item) = self.current_item() {
@@ -3061,6 +3090,7 @@ impl App {
                 }
             }
             AppEvent::AboutLoaded(about) => {
+                self.about_loading = false;
                 self.cache.data.about = Some(about);
             }
             AppEvent::SearchLoaded { query, items } => {

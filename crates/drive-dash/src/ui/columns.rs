@@ -395,8 +395,8 @@ fn render_current_column(
                 .modified_time
                 .map(|t| format_compact_time(t, now))
                 .unwrap_or_default();
-            if max_w >= 46 && !date_str.is_empty() {
-                right_str = format!(" {size_or_kind:>5}  {date_str:>6} ");
+            if max_w >= 50 && !date_str.is_empty() {
+                right_str = format!(" {size_or_kind:>5}  {date_str:>10} ");
             } else {
                 right_str = format!(" {size_or_kind:>5} ");
             }
