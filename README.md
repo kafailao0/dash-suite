@@ -4,8 +4,10 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 
 ## Workspace Layout
 
+- **`crates/dash-auth`** — Shared Google OAuth 2.0 PKCE (`S256`) authentication crate with a unified credential store at `~/.config/dash-suite/google/` (and per-account isolation under `accounts/<name>/`), incremental scope merging (`include_granted_scopes=true`), shared-disk token reload, and automatic one-time migration from legacy `~/.config/gmail-dash/` credentials.
 - **`crates/dash-ui`** — Shared terminal UI library: Catppuccin Mocha/Latte theming with live `~/.cache/theme-mode` switching, 2-row context-sensitive footer, reusable single/multi-line `ViInput` editor, shared transparent Login modal (`dash-ui::login`), floating modals (Help, Exit/Restart, Discard, Link Picker), and terminal integrations (OSC 8 hyperlinks, OSC 52 clipboard, OSC 1337 user vars, Kitty graphics inline images, `$EDITOR` round-trip, and signal/panic cleanup).
 - **`crates/gmail-dash`** — Full-width, two-screen terminal Gmail client featuring incremental Gmail History API sync, local caching, three cycleable inbox layouts, structured HTML/Markdown/table rendering, Calendar RSVP & Google Docs comment cards, docked Markdown composer with contact autocomplete, and multi-account XDG isolation.
+- **`crates/drive-dash`** — Yazi-inspired 2-column (`Current | Preview`, optional 3-column parent toggle via `z`) terminal Google Drive file manager sharing Google OAuth login with `gmail-dash`, featuring persistent root tabs (`My Drive`, `Shared`, `Drives`, `Starred`, `Recent`, `Trash`), rich Markdown/CSV/code/Kitty inline image & PDF previews, background upload/download task queue, `$EDITOR` edit-and-sync-back with conflict checks, and a full Sharing & Permissions modal.
 - **`crates/keep-dash`** — Single-column card-stream terminal Google Keep notes & checklists dashboard with in-place Vi editing, `$EDITOR` Markdown diff reconciliation, color-coded cards, shared Login TUI (`dash-ui::login`), and a JSON-over-stdio CLI adapter backend.
 
 ## Screenshots
@@ -16,6 +18,12 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 ### `gmail-dash` — Thread Detail (Tables, OSC 8 Links & Folded Quotes)
 ![gmail-dash thread detail](docs/screenshots/gmail-thread.png)
 
+### `drive-dash` — Google Drive File Manager (2-Column Browser & Sheet CSV Preview)
+![drive-dash browser](docs/screenshots/drive-browser.png)
+
+### `drive-dash` — Kitty Inline Image Preview & Persistent Root Tabs
+![drive-dash kitty image preview](docs/screenshots/drive-preview.png)
+
 ### `keep-dash` — Google Keep Card Stream (Pill Tabs, Color Cards & CJK Alignment)
 ![keep-dash card stream](docs/screenshots/keep-stream.png)
 
@@ -23,23 +31,25 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 
 ## Google Cloud Console OAuth 2.0 Setup
 
-`gmail-dash` authenticates directly with Google APIs using your own OAuth 2.0 Desktop App credentials (no third-party relay server):
+`gmail-dash` and `drive-dash` authenticate directly with Google APIs using your own OAuth 2.0 Desktop App credentials and **share a single Google login** via `dash-auth` (`~/.config/dash-suite/google/`, no third-party relay server):
 
 1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a project.
-2. Enable the **Gmail API** under *APIs & Services → Library*.
-   - Optional APIs (only if you enable those integrations): **Google Calendar API**, **Google Drive API**, and **People API**.
+2. Enable the APIs you want under *APIs & Services → Library*:
+   - **Gmail API** (for `gmail-dash`)
+   - **Google Drive API** (for `drive-dash`, and for Docs comment reply/resolve in `gmail-dash`)
+   - Optional APIs: **Google Calendar API** and **People API**.
 3. Configure the **OAuth consent screen** (*External* or *Internal*) and add your Google account under *Test users* if the app is in Testing mode.
 4. Go to *APIs & Services → Credentials → Create Credentials → OAuth client ID*, choose **Desktop app**, and copy your **Client ID** / **Client Secret** (or download the JSON file).
-5. Either paste them directly into the in-app OAuth wizard on first launch (which writes `~/.config/gmail-dash/client_secret.json` with `0600` permissions automatically — no `scp` required), or save the file manually with restricted permissions:
+5. Either paste them directly into the in-app OAuth wizard on first launch (which writes `~/.config/dash-suite/google/client_secret.json` with `0600` permissions automatically — no `scp` required), or save the file manually with restricted permissions:
 
 ```bash
-mkdir -p ~/.config/gmail-dash
-chmod 700 ~/.config/gmail-dash
-cp /path/to/downloaded_client_secret.json ~/.config/gmail-dash/client_secret.json
-chmod 600 ~/.config/gmail-dash/client_secret.json
+mkdir -p ~/.config/dash-suite/google
+chmod 700 ~/.config/dash-suite/google
+cp /path/to/downloaded_client_secret.json ~/.config/dash-suite/google/client_secret.json
+chmod 600 ~/.config/dash-suite/google/client_secret.json
 ```
 
-Tokens are persisted to `~/.config/gmail-dash/token.json` with `0600` permissions (or under `~/.config/gmail-dash/accounts/<name>/token.json` when using `--account`).
+Tokens are persisted to `~/.config/dash-suite/google/token.json` with `0600` permissions (or under `~/.config/dash-suite/google/accounts/<name>/token.json` when using `--account`). Legacy credentials in `~/.config/gmail-dash/` are automatically moved into `~/.config/dash-suite/google/` on first run.
 
 ## Login & CLI Usage
 
@@ -89,7 +99,7 @@ See [examples/gmail-dash-config.toml](examples/gmail-dash-config.toml) for a com
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `client_secret_path` | `~/.config/gmail-dash/client_secret.json` | Path to Google OAuth Desktop credentials JSON (`~/` expanded) |
+| `client_secret_path` | `~/.config/dash-suite/google/client_secret.json` | Path to shared Google OAuth Desktop credentials JSON (`~/` expanded) |
 | `oauth_port` | `8765` | Loopback port for OAuth 2.0 PKCE callback |
 | `open_command` | *(unset)* | Command for opening links/attachments (falls back to `xdg-open`/`open`) |
 | `editor` | *(unset)* | External editor override (falls back to `$VISUAL` → `$EDITOR` → `nvim`) |
@@ -180,6 +190,56 @@ The 2-row dynamic footer always displays only the keybindings valid in the curre
 - **OSC 1337 Badges (`kitty-mux` / Kitty)**: Publishes unread counts for `badge_tab` via ST-terminated `SetUserVar` (`pin_badge`, `tab_badge`, `pin_icon`, `tab_name`, `notify_priority`) plus OSC 2 window title, and clears them cleanly on exit.
 - **Kitty Graphics Protocol**: Lazily downloads and previews inline images/attachments (`i`) inside Kitty, falling back to saving/opening via `open_command` on other terminals.
 - **`$EDITOR` Round-Trip**: Cleanly suspends raw mode and alternate screen to edit drafts in `$EDITOR` (default `nvim`), then restores the TUI and reloads changes.
+
+## drive-dash (Google Drive File Manager)
+
+`drive-dash` is a Yazi-inspired Google Drive TUI that shares Google OAuth 2.0 credentials with `gmail-dash` via `~/.config/dash-suite/google/`. It defaults to a spacious **2-column (`Current | Preview`)** layout (press `z` anytime or set `show_parent = true` for Yazi's 3-column `Parent | Current | Preview` view) and adapts automatically on narrow panes.
+
+### Configuration (`config.toml`)
+
+See [examples/drive-dash-config.toml](examples/drive-dash-config.toml) for a commented template (`~/.config/drive-dash/config.toml` by default):
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `client_secret_path` | `~/.config/dash-suite/google/client_secret.json` | Shared Google OAuth Desktop credentials JSON (`~/` expanded) |
+| `download_dir` | `~/Downloads` | Default local download directory (`s`) |
+| `icons` | `"nerd"` | Icon set: `"nerd"`, `"unicode"`, or `"ascii"` |
+| `inline_images` | `true` | Kitty graphics inline previews for images, PDFs, and Slides thumbnails |
+| `show_parent` | `false` | Show optional 3rd left Parent column (toggle live with `z`) |
+| `cache_max_mb` | `200` | Disk cache LRU cap (`~/.cache/drive-dash/blobs/`) |
+| `export_formats` | `pdf` / `xlsx` / `pdf` | Default download export formats for Docs / Sheets / Slides |
+
+### CLI Options
+
+| Flag | Description |
+| --- | --- |
+| `--login` | Run OAuth 2.0 PKCE login and save to shared `~/.config/dash-suite/google/token.json` |
+| `--account <name>` | Isolate credentials, cache, and UI state under `accounts/<name>/` |
+| `--open <id-or-url>` | Jump directly to a Google Drive file/folder ID or URL on startup |
+| `--offline` | Browse cached Drive listings and previews without network calls |
+| `--config <path>` | Use a custom `config.toml` path |
+
+### Keybindings
+
+| Keys | Action |
+| --- | --- |
+| `j` / `k`, `Ctrl-d` / `Ctrl-u`, `gg` / `G` | Move cursor / half-page scroll / top & bottom |
+| `h` / `l` / `Enter` | Parent folder / Enter folder, open Workspace doc in browser, or open viewer |
+| `J` / `K`, `PgDn` / `PgUp` | Scroll right-hand preview pane |
+| `1`–`6`, `Tab` / `Shift-Tab`, `gm`/`gs`/`gd`/`g*`/`gr`/`gt` | Switch persistent root tabs (`My Drive`, `Shared`, `Drives`, `Starred`, `Recent`, `Trash`) |
+| `gf` | Jump to selected item's parent folder (from Search, Recent, or Starred) |
+| `Space` / `v` / `Ctrl-a` | Toggle select / Visual range select / Select all |
+| `s` / `U` | Download (with Workspace export format picker) / Upload (`Tab` complete, `Ctrl-f` visual picker) |
+| `e` | Edit non-Workspace file in `$EDITOR` with remote `modifiedTime` conflict check & sync-back |
+| `a` / `r` / `y` / `x` / `p` | Create (`/` folder, file, or `Tab` for Doc/Sheet/Slides) / Rename / Copy / Cut / Paste |
+| `*` / `d` / `u` / `D` | Toggle Star / Move to Trash / Undo or Restore / Permanent Delete (confirmed) |
+| `f` / `/` / `o` / `z` | Live local filter / Global Drive search (`type:pdf`, `starred`, `owner:me`) / Sort / Toggle 2-col vs 3-col |
+| `i` / `P` / `O` / `cc`/`cn`/`ci` | Inspector modal / Sharing & Permissions modal / Open in browser / Copy link, name, or ID |
+| `w` / `R` / `L` / `?` / `q` | Background Tasks queue / Refresh / OAuth Login wizard / Help / Exit or Restart |
+
+### Terminal Badges (`kitty-mux` / Kitty)
+
+`drive-dash` sets OSC 1337 `pin_icon` to `󰊶` (`\u{f02b6}`) and window title `drive-dash`.
 
 ## keep-dash (Google Keep Notes & Checklists)
 
@@ -291,14 +351,15 @@ else:
 ## Build & Install
 
 ```bash
-cargo build --release -p gmail-dash -p keep-dash
+cargo build --release --workspace
 install -Dm755 target/release/gmail-dash ~/.local/bin/gmail-dash
+install -Dm755 target/release/drive-dash ~/.local/bin/drive-dash
 install -Dm755 target/release/keep-dash ~/.local/bin/keep-dash
 ```
 
 ### Optional Restart Wrapper (Exit Code `75`)
 
-Choosing **Restart** (`r`) in the Exit modal exits cleanly with code `75`. To have your shell automatically relaunch `gmail-dash` or `keep-dash` (for example after rebuilding or changing configuration), wrap them in a small function:
+Choosing **Restart** (`r`) in the Exit modal exits cleanly with code `75`. To have your shell automatically relaunch `gmail-dash`, `drive-dash`, or `keep-dash` (for example after rebuilding or changing configuration), wrap them in a small function:
 
 ```bash
 dash-loop() {
@@ -309,7 +370,7 @@ dash-loop() {
     [ "$rc" -eq 75 ] || return "$rc"
   done
 }
-# Usage: dash-loop gmail-dash   or   dash-loop keep-dash
+# Usage: dash-loop gmail-dash  |  dash-loop drive-dash  |  dash-loop keep-dash
 ```
 
 ## License

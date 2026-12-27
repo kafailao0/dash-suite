@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Launch gmail-dash or keep-dash against 100% synthetic demo fixtures in isolated
-# temporary XDG directories (never touches your real ~/.config, ~/.cache, or ~/.local/share).
+# Launch gmail-dash, drive-dash, or keep-dash against 100% synthetic demo fixtures
+# in isolated temporary XDG directories (never touches your real ~/.config, ~/.cache,
+# or ~/.local/share).
 #
 # Usage:
 #   ./scripts/capture-screenshots.sh gmail
+#   ./scripts/capture-screenshots.sh drive
 #   ./scripts/capture-screenshots.sh keep
 set -euo pipefail
 
@@ -11,8 +13,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEMO_DIR="$REPO_ROOT/assets/demo"
 MODE="${1:-}"
 
-if [[ "$MODE" != "gmail" && "$MODE" != "keep" ]]; then
-  echo "Usage: $0 <gmail|keep>" >&2
+if [[ "$MODE" != "gmail" && "$MODE" != "drive" && "$MODE" != "keep" ]]; then
+  echo "Usage: $0 <gmail|drive|keep>" >&2
   exit 1
 fi
 
@@ -26,6 +28,16 @@ if [[ "$MODE" == "gmail" ]]; then
 
   BIN="$REPO_ROOT/target/release/gmail-dash"
   [[ -x "$BIN" ]] || BIN="gmail-dash"
+
+  XDG_CACHE_HOME="$TMP_ROOT/cache" \
+  XDG_DATA_HOME="$TMP_ROOT/data" \
+  XDG_CONFIG_HOME="$TMP_ROOT/config" \
+    "$BIN" --offline
+elif [[ "$MODE" == "drive" ]]; then
+  python3 "$DEMO_DIR/drive-demo-setup.py" "$TMP_ROOT"
+
+  BIN="$REPO_ROOT/target/release/drive-dash"
+  [[ -x "$BIN" ]] || BIN="drive-dash"
 
   XDG_CACHE_HOME="$TMP_ROOT/cache" \
   XDG_DATA_HOME="$TMP_ROOT/data" \
