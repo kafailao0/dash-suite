@@ -652,7 +652,7 @@ fn render_formula_bar(area: Rect, buf: &mut Buffer, state: &SheetPageState) {
 fn render_grid(area: Rect, buf: &mut Buffer, state: &mut SheetPageState) {
     let focused = state.pane_mode != SheetPaneMode::CommentsSplit;
     let border_style = if focused {
-        theme::accent_style()
+        theme::focused_border_style()
     } else {
         theme::border_style()
     };

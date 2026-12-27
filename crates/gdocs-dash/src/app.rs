@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
@@ -19,8 +19,8 @@ use dash_auth::{
 use dash_ui::focus::FocusState;
 use dash_ui::footer::{DynamicFooter, FooterModel, KeyHint, Toast};
 use dash_ui::modals::{
-    open_url, ExitAction, ExitModal, HelpEntry, HelpModal, HelpSection, LinkPickerAction,
-    LinkPickerModal, OpenUrlStatus, EXIT_CODE_RESTART,
+    open_url, DiscardAction, DiscardModal, ExitAction, ExitModal, HelpEntry, HelpModal,
+    HelpSection, LinkPickerAction, LinkPickerModal, OpenUrlStatus, EXIT_CODE_RESTART,
 };
 use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, compute_image_cell_size,
@@ -49,25 +49,29 @@ use crate::docs::editor::{DocEditorAction, DocEditorState};
 use crate::model::doc::GoogleDocument;
 use crate::model::sheet::{GoogleSpreadsheet, GridData};
 use crate::model::{
-    DashboardTab, DriveAbout, DriveCapabilities, DriveComment, DriveFile, DrivePermission,
-    DriveUser, FileKind, TypeFilter, MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET,
+    format_relative_time, DashboardTab, DriveAbout, DriveCapabilities, DriveComment, DriveFile,
+    DrivePermission, DriveUser, FileKind, TriageGroup, TypeFilter, MIME_GOOGLE_DOC,
+    MIME_GOOGLE_SHEET,
 };
 use crate::sheets::editor::{CellCommitMove, CellEditorAction};
 use crate::sheets::grid::{WorkbookState, SHEET_CHUNK_ROWS};
-use crate::state::{AppState, SheetCursorMemory};
+use crate::state::{AppState, RestartViewState, SheetCursorMemory};
 use crate::ui::comments::{CommentComposerModal, CommentModalAction, CommentModalKind};
-use crate::ui::dashboard::{build_triage_rows, render_dashboard, DashboardRow, DashboardView};
+use crate::ui::dashboard::{
+    build_triage_rows, compute_file_attention, compute_tab_counts, render_dashboard, DashboardRow,
+    DashboardView, TabCounts,
+};
 use crate::ui::doc_page::{
     render_doc_page, DocPageState, DocPaneMode, DocVisualMode, OutlineModalAction,
 };
 use crate::ui::images::{decode_and_normalize_png, ImageZoomModal, LoadedDocImage};
 use crate::ui::login::{AuthSessionStatus, LoginModal, LoginModalAction, LoginStep};
 use crate::ui::modals::{
-    ApiErrorModal, ApiErrorModalAction, ConflictAction, ConflictModal, CreateFileModal,
-    CreateModalAction, PromptPurpose, SnoozeModal, SnoozeModalAction, TextPromptAction,
-    TextPromptModal,
+    ApiErrorModal, ApiErrorModalAction, ConflictAction, ConflictModal, CreateFieldFocus,
+    CreateFileModal, CreateModalAction, PromptPurpose, SnoozeModal, SnoozeModalAction,
+    TextPromptAction, TextPromptModal,
 };
-use crate::ui::sharing::{SharingAction, SharingModal};
+use crate::ui::sharing::{ShareFocus, SharingAction, SharingModal};
 use crate::ui::sheet_page::{render_sheet_page, SheetPageState, SheetPaneMode};
 
 /// Material Design document glyph for pinned tabs.
@@ -127,10 +131,16 @@ enum BgEvent {
         comments: Vec<DriveComment>,
     },
     FileUpdated(DriveFile),
+    StarUpdateFailed {
+        file_id: String,
+        revert_starred: bool,
+        error: String,
+    },
     FileCreated(DriveFile),
     DirectFileLoaded {
         res: Result<DriveFile, String>,
         gid: Option<i64>,
+        doc_tab_id: Option<String>,
     },
     DocLoaded {
         file: DriveFile,
@@ -194,6 +204,14 @@ enum BgEvent {
     LoginComplete(Result<(), String>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscardTarget {
+    CreateModal,
+    SharingModal,
+    CommentModal,
+    TextPrompt,
+}
+
 pub struct App {
     config: Config,
     config_path: PathBuf,
@@ -206,11 +224,15 @@ pub struct App {
 
     active_view: ActiveView,
     pending_target: Option<LaunchTarget>,
+    pending_doc_tab_id: Option<String>,
+    single_file_mode: bool,
 
     // Dashboard state
     rows: Vec<DashboardRow>,
     cursor: usize,
     scroll: usize,
+    marked_ids: HashSet<String>,
+    snooze_target_ids: Vec<String>,
     search_active: bool,
     search_input: ViInput,
     active_search_query: Option<String>,
@@ -228,6 +250,8 @@ pub struct App {
     text_prompt: TextPromptModal,
     conflict_modal: ConflictModal,
     api_error_modal: ApiErrorModal,
+    discard_modal: DiscardModal,
+    discard_target: Option<DiscardTarget>,
     last_open_attempt: Option<(DriveFile, Option<i64>)>,
     pending_conflict_doc: Option<(GoogleDocument, Vec<u8>)>,
     sharing_modal: SharingModal,
@@ -252,7 +276,7 @@ pub struct App {
     login_manual_tx: Option<oneshot::Sender<String>>,
     in_flight: usize,
     last_poll: Instant,
-    last_sync_label: Option<String>,
+    last_sync_at: Option<DateTime<Utc>>,
 }
 
 impl App {
@@ -265,7 +289,7 @@ impl App {
         poll_interval_secs: u64,
     ) -> Result<Self> {
         let _ = paths.ensure_dirs();
-        let state = AppState::load(&paths.state_file);
+        let mut state = AppState::load(&paths.state_file);
         let cache = GdocsCache::load(
             paths.metadata_cache_file.clone(),
             paths.docs_cache_dir.clone(),
@@ -281,6 +305,41 @@ impl App {
             Self::try_build_clients(&config, &paths).ok()
         };
 
+        // Restore active view state saved across `Esc -> r` or `SIGUSR1` live restart.
+        let mut single_file_mode = launch_target.is_some();
+        let mut resolved_launch = launch_target;
+        if let Some(restore) = state.restart_restore.take() {
+            let _ = state.save(&paths.state_file);
+            if let Some(tab_idx) = restore.doc_tab_idx {
+                state.doc_tabs.insert(restore.file_id.clone(), tab_idx);
+            }
+            if let Some(line) = restore.doc_cursor_line {
+                state.doc_cursors.insert(restore.file_id.clone(), line);
+            }
+            if let Some(gid) = restore.sheet_gid {
+                state.sheet_cursors.insert(
+                    restore.file_id.clone(),
+                    SheetCursorMemory {
+                        sheet_id: gid,
+                        row: restore.sheet_row.unwrap_or(0),
+                        col: restore.sheet_col.unwrap_or(0),
+                    },
+                );
+            }
+            if resolved_launch.is_none() {
+                single_file_mode = restore.single_file_mode;
+                resolved_launch = Some(LaunchTarget {
+                    file_id: restore.file_id,
+                    hint: match restore.kind {
+                        FileKind::Doc => TargetHint::Doc,
+                        FileKind::Sheet => TargetHint::Sheet,
+                    },
+                    gid: restore.sheet_gid,
+                    doc_tab_id: None,
+                });
+            }
+        }
+
         let mut app = Self {
             config,
             config_path,
@@ -291,13 +350,17 @@ impl App {
             offline,
             poll_interval: Duration::from_secs(poll_interval_secs),
             active_view: ActiveView::Dashboard,
-            pending_target: launch_target,
+            pending_target: resolved_launch,
+            pending_doc_tab_id: None,
+            single_file_mode,
             rows: Vec::new(),
             cursor: 0,
             scroll: 0,
+            marked_ids: HashSet::new(),
+            snooze_target_ids: Vec::new(),
             search_active: false,
             search_input: ViInput::new(false, ViMode::Insert)
-                .with_placeholder("Search Google Docs & Sheets..."),
+                .with_placeholder("Filter or paste Google Doc/Sheet URL or ID..."),
             active_search_query: None,
             hydrated_comment_ids: HashSet::new(),
             pending_g_chord: false,
@@ -310,6 +373,8 @@ impl App {
             text_prompt: TextPromptModal::default(),
             conflict_modal: ConflictModal::default(),
             api_error_modal: ApiErrorModal::default(),
+            discard_modal: DiscardModal::default(),
+            discard_target: None,
             last_open_attempt: None,
             pending_conflict_doc: None,
             sharing_modal: SharingModal::default(),
@@ -320,7 +385,7 @@ impl App {
             link_picker: LinkPickerModal::default(),
             login_modal: LoginModal::default(),
             help_modal: HelpModal::new(dashboard_help_sections()),
-            exit_modal: ExitModal::default(),
+            exit_modal: ExitModal::with_title(" Exit gdocs-dash "),
             footer: FooterModel::default(),
             hyperlinks: HyperlinkRegistry::new(),
             theme_watcher: ThemeWatcher::new(),
@@ -332,7 +397,7 @@ impl App {
             login_manual_tx: None,
             in_flight: 0,
             last_poll: Instant::now(),
-            last_sync_label: None,
+            last_sync_at: None,
         };
 
         app.rebuild_dashboard_rows();
@@ -381,11 +446,11 @@ impl App {
 
         loop {
             if should_restart.load(AtomicOrdering::Relaxed) {
-                self.persist_on_exit();
+                self.persist_on_exit(AppExit::Restart);
                 return Ok(AppExit::Restart);
             }
             if should_exit.load(AtomicOrdering::Relaxed) {
-                self.persist_on_exit();
+                self.persist_on_exit(AppExit::Quit);
                 return Ok(AppExit::Quit);
             }
 
@@ -405,7 +470,7 @@ impl App {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         if let Some(exit) = self.handle_key(key) {
-                            self.persist_on_exit();
+                            self.persist_on_exit(exit);
                             return Ok(exit);
                         }
                     }
@@ -427,8 +492,31 @@ impl App {
         }
     }
 
-    fn persist_on_exit(&mut self) {
+    fn persist_on_exit(&mut self, exit: AppExit) {
         self.save_active_page_cursor();
+        self.state.restart_restore = match (exit, &self.active_view) {
+            (AppExit::Restart, ActiveView::Doc(doc)) => Some(RestartViewState {
+                file_id: doc.file.id.clone(),
+                kind: FileKind::Doc,
+                single_file_mode: self.single_file_mode,
+                doc_tab_idx: Some(doc.active_tab),
+                doc_cursor_line: Some(doc.cursor_line),
+                sheet_gid: None,
+                sheet_row: None,
+                sheet_col: None,
+            }),
+            (AppExit::Restart, ActiveView::Sheet(sheet)) => Some(RestartViewState {
+                file_id: sheet.file.id.clone(),
+                kind: FileKind::Sheet,
+                single_file_mode: self.single_file_mode,
+                doc_tab_idx: None,
+                doc_cursor_line: None,
+                sheet_gid: sheet.workbook.active().map(|g| g.sheet_id),
+                sheet_row: Some(sheet.cursor_row),
+                sheet_col: Some(sheet.cursor_col),
+            }),
+            _ => None,
+        };
         let _ = self.state.save(&self.paths.state_file);
         let _ = self.cache.save_metadata();
     }
@@ -439,6 +527,9 @@ impl App {
                 self.state
                     .doc_cursors
                     .insert(doc.file.id.clone(), doc.cursor_line);
+                self.state
+                    .doc_tabs
+                    .insert(doc.file.id.clone(), doc.active_tab);
             }
             ActiveView::Sheet(sheet) => {
                 if let Some(grid) = sheet.workbook.active() {
@@ -462,7 +553,9 @@ impl App {
         }
 
         if self.offline {
-            self.rebuild_dashboard_rows();
+            if !self.single_file_mode {
+                self.rebuild_dashboard_rows();
+            }
             return;
         }
 
@@ -473,10 +566,14 @@ impl App {
                 let _ = tx.send(BgEvent::AboutLoaded(res));
             });
         }
-        self.refresh_active_list();
+        // True single-file mode skips dashboard full-list syncs & background list hydration.
+        if !self.single_file_mode {
+            self.refresh_active_list();
+        }
     }
 
     fn open_launch_target(&mut self, target: LaunchTarget) {
+        self.pending_doc_tab_id = target.doc_tab_id.clone();
         if let Some(file) = self.cache.get_file(&target.file_id).cloned() {
             self.open_file(file, target.gid);
             return;
@@ -518,6 +615,7 @@ impl App {
             let tx = self.bg_tx.clone();
             let file_id = target.file_id;
             let gid = target.gid;
+            let doc_tab_id = target.doc_tab_id;
             self.in_flight += 1;
             tokio::spawn(async move {
                 let res = clients
@@ -525,7 +623,11 @@ impl App {
                     .get_file(&file_id)
                     .await
                     .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(BgEvent::DirectFileLoaded { res, gid });
+                let _ = tx.send(BgEvent::DirectFileLoaded {
+                    res,
+                    gid,
+                    doc_tab_id,
+                });
             });
         }
     }
@@ -545,6 +647,7 @@ impl App {
         }
 
         if !self.offline
+            && !self.single_file_mode
             && !self.poll_interval.is_zero()
             && self.focus.is_focused
             && self.clients.is_some()
@@ -658,7 +761,7 @@ impl App {
     }
 
     fn hydrate_top_comments(&mut self) {
-        if self.offline {
+        if self.offline || self.single_file_mode {
             return;
         }
         let Some(clients) = self.clients.clone() else {
@@ -701,24 +804,81 @@ impl App {
         });
     }
 
+    fn compute_all_tab_counts(&self, now: DateTime<Utc>) -> [TabCounts; 4] {
+        let me = self.current_user();
+        let mut counts = [TabCounts::default(); 4];
+        for (idx, tab) in DashboardTab::ALL.iter().enumerate() {
+            if let Some(list) = self.cache.get_list(tab.cache_key()) {
+                counts[idx] = compute_tab_counts(
+                    &list.files,
+                    self.state.type_filter,
+                    &|id| self.cache.get_comments(id),
+                    &self.state,
+                    me,
+                    now,
+                );
+            }
+        }
+        counts
+    }
+
+    fn active_live_filter(&self) -> Option<String> {
+        if self.search_active {
+            let s = self.search_input.text();
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            self.active_search_query.clone()
+        }
+    }
+
     fn rebuild_dashboard_rows(&mut self) {
         let selected_id = self.selected_file().map(|f| f.id.clone());
-        let key = self.current_list_cache_key();
-        let files: Vec<DriveFile> = self
-            .cache
-            .get_list(&key)
-            .map(|l| l.files.clone())
-            .unwrap_or_default();
+        let selected_group = self
+            .rows
+            .get(self.cursor)
+            .and_then(DashboardRow::collapsible_group);
+
+        let live_filter = self.active_live_filter();
+        let files: Vec<DriveFile> = if let Some(ref q) = self.active_search_query {
+            // Merge remote search results with matching local cached files across the active tab
+            let search_key = format!("search:{}", q.trim().to_ascii_lowercase());
+            let mut merged: Vec<DriveFile> = self
+                .cache
+                .get_list(&search_key)
+                .map(|l| l.files.clone())
+                .unwrap_or_default();
+            let mut seen: HashSet<String> = merged.iter().map(|f| f.id.clone()).collect();
+            if let Some(tab_list) = self.cache.get_list(self.state.active_tab.cache_key()) {
+                for f in &tab_list.files {
+                    if seen.insert(f.id.clone()) {
+                        merged.push(f.clone());
+                    }
+                }
+            }
+            merged
+        } else {
+            self.cache
+                .get_list(self.state.active_tab.cache_key())
+                .map(|l| l.files.clone())
+                .unwrap_or_default()
+        };
 
         let now = Utc::now();
-        let show_groups = self.active_search_query.is_none()
-            && self.state.active_tab == DashboardTab::ActionRecent;
+        let me = self.current_user().cloned();
         self.rows = build_triage_rows(
             &files,
             self.state.type_filter,
+            live_filter.as_deref(),
             &|id| self.cache.comment_summary(id),
-            &|id| self.state.snooze_until(id, now),
-            show_groups,
+            &|id| self.cache.get_comments(id),
+            &self.state,
+            me.as_ref(),
+            now,
         );
 
         if let Some(prev_id) = selected_id {
@@ -731,10 +891,20 @@ impl App {
                 return;
             }
         }
+        if let Some(grp) = selected_group {
+            if let Some(pos) = self
+                .rows
+                .iter()
+                .position(|r| r.collapsible_group() == Some(grp))
+            {
+                self.cursor = pos;
+                return;
+            }
+        }
         self.cursor = self
             .rows
             .iter()
-            .position(|r| r.file().is_some())
+            .position(DashboardRow::is_selectable)
             .unwrap_or(0);
     }
 
@@ -747,28 +917,79 @@ impl App {
             return;
         }
         let len = self.rows.len() as isize;
+        let step = if delta >= 0 { 1 } else { -1 };
+        let steps = delta.unsigned_abs().max(1);
         let mut idx = self.cursor as isize;
-        for _ in 0..self.rows.len() {
-            idx = (idx + delta).clamp(0, len - 1);
-            if self.rows[idx as usize].file().is_some() {
-                self.cursor = idx as usize;
-                return;
+        let mut moved = 0usize;
+        while moved < steps {
+            let mut next = idx + step;
+            let mut found = None;
+            while next >= 0 && next < len {
+                if self.rows[next as usize].is_selectable() {
+                    found = Some(next);
+                    break;
+                }
+                next += step;
             }
-            if idx == 0 || idx == len - 1 {
+            if let Some(n) = found {
+                idx = n;
+                moved += 1;
+            } else {
                 break;
             }
         }
+        self.cursor = idx as usize;
     }
 
     fn move_cursor_top(&mut self) {
-        if let Some(pos) = self.rows.iter().position(|r| r.file().is_some()) {
+        if let Some(pos) = self.rows.iter().position(DashboardRow::is_selectable) {
             self.cursor = pos;
         }
     }
 
     fn move_cursor_bottom(&mut self) {
-        if let Some(pos) = self.rows.iter().rposition(|r| r.file().is_some()) {
+        if let Some(pos) = self.rows.iter().rposition(DashboardRow::is_selectable) {
             self.cursor = pos;
+        }
+    }
+
+    /// Jump to next (`forward = true`, `J`) or previous (`forward = false`, `K`) section header.
+    fn jump_section(&mut self, forward: bool) {
+        if self.rows.is_empty() {
+            return;
+        }
+        // Collect selectable landing index for each section (header itself if collapsible, else first file in section)
+        let mut stops: Vec<usize> = Vec::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            if let DashboardRow::GroupHeader { collapsible, .. } = row {
+                if *collapsible {
+                    stops.push(i);
+                } else if let Some(first_file) = self
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .skip(i + 1)
+                    .take_while(|(_, r)| !matches!(r, DashboardRow::GroupHeader { .. }))
+                    .find(|(_, r)| r.is_selectable())
+                    .map(|(idx, _)| idx)
+                {
+                    stops.push(first_file);
+                }
+            }
+        }
+        if stops.is_empty() {
+            return;
+        }
+        if forward {
+            if let Some(&next) = stops.iter().find(|&&s| s > self.cursor) {
+                self.cursor = next;
+            } else {
+                self.cursor = stops[0];
+            }
+        } else if let Some(&prev) = stops.iter().rev().find(|&&s| s < self.cursor) {
+            self.cursor = prev;
+        } else {
+            self.cursor = *stops.last().unwrap();
         }
     }
 
@@ -776,7 +997,14 @@ impl App {
         self.last_open_attempt = Some((file.clone(), gid));
         self.save_active_page_cursor();
         self.state.record_opened(&file.id);
+        let me = self.current_user().cloned();
+        let comments_copy = self.cache.get_comments(&file.id).map(|c| c.to_vec());
+        self.state
+            .mark_read(&file.id, comments_copy.as_deref(), me.as_ref(), Utc::now());
         let _ = self.state.save(&self.paths.state_file);
+
+        let mut stdout = io::stdout();
+        let _ = set_window_title(&mut stdout, &format!("{} {}", file.kind.glyph(), file.name));
 
         match file.kind {
             FileKind::Doc => {
@@ -810,6 +1038,9 @@ impl App {
     }
 
     fn open_doc_with_payload(&mut self, file: DriveFile, doc: GoogleDocument) {
+        let mut stdout = io::stdout();
+        let _ = set_window_title(&mut stdout, &format!("{} {}", file.kind.glyph(), file.name));
+
         let parsed = ParsedDocument::from_google_doc(&doc);
         let comments = self
             .cache
@@ -817,6 +1048,8 @@ impl App {
             .map(|c| c.to_vec())
             .unwrap_or_default();
         let initial_line = self.state.doc_cursors.get(&file.id).copied().unwrap_or(0);
+        let saved_tab_idx = self.state.doc_tabs.get(&file.id).copied();
+        let requested_tab_id = self.pending_doc_tab_id.take();
         let mut page = DocPageState::new(
             file,
             parsed,
@@ -825,6 +1058,17 @@ impl App {
             initial_line,
         );
         let me = self.current_user().cloned();
+        if let Some(tab_id) = requested_tab_id {
+            if let Some(idx) = page.doc.tabs.iter().position(|t| t.tab_id == tab_id) {
+                if idx != page.active_tab {
+                    page.switch_tab(idx, me.as_ref());
+                }
+            }
+        } else if let Some(idx) = saved_tab_idx {
+            if idx < page.doc.tabs.len() && idx != page.active_tab {
+                page.switch_tab(idx, me.as_ref());
+            }
+        }
         page.recompute_comment_views(me.as_ref());
         let doc_images: Vec<(String, Option<String>)> = page
             .doc
@@ -902,6 +1146,9 @@ impl App {
         ss: GoogleSpreadsheet,
         gid: Option<i64>,
     ) {
+        let mut stdout = io::stdout();
+        let _ = set_window_title(&mut stdout, &format!("{} {}", file.kind.glyph(), file.name));
+
         let saved = self.state.sheet_cursors.get(&file.id).cloned();
         let target_gid = gid.or_else(|| saved.as_ref().map(|s| s.sheet_id));
         let wb = WorkbookState::from_spreadsheet(&ss, target_gid);
@@ -1064,9 +1311,12 @@ impl App {
     fn return_to_dashboard(&mut self) {
         self.save_active_page_cursor();
         let _ = self.state.save(&self.paths.state_file);
+        self.single_file_mode = false;
         self.page_search_active = false;
         self.help_modal = HelpModal::new(dashboard_help_sections());
         self.active_view = ActiveView::Dashboard;
+        let mut stdout = io::stdout();
+        let _ = set_window_title(&mut stdout, "gdocs-dash");
         self.rebuild_dashboard_rows();
     }
 
@@ -1086,9 +1336,12 @@ impl App {
                 next_page_token,
             } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
+                if self.state.auto_wake_updated_files(&files, Utc::now()) {
+                    let _ = self.state.save(&self.paths.state_file);
+                }
                 self.cache.set_list(cache_key, files, next_page_token);
                 let _ = self.cache.save_metadata();
-                self.last_sync_label = Some(format!("synced {}", Utc::now().format("%H:%M")));
+                self.last_sync_at = Some(Utc::now());
                 self.rebuild_dashboard_rows();
                 self.hydrate_top_comments();
             }
@@ -1117,16 +1370,36 @@ impl App {
                 let _ = self.cache.save_metadata();
                 self.rebuild_dashboard_rows();
             }
+            BgEvent::StarUpdateFailed {
+                file_id,
+                revert_starred,
+                error,
+            } => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                if let Some(mut existing) = self.cache.get_file(&file_id).cloned() {
+                    existing.starred = revert_starred;
+                    self.cache.upsert_file(existing);
+                    self.rebuild_dashboard_rows();
+                }
+                self.toast_error(format!("Star update failed: {error}"));
+            }
             BgEvent::FileCreated(file) => {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 let name = file.name.clone();
                 self.cache.upsert_file(file.clone());
-                self.refresh_active_list();
+                if !self.single_file_mode {
+                    self.refresh_active_list();
+                }
                 self.toast_success(format!("Created \"{name}\""));
                 self.open_file(file, None);
             }
-            BgEvent::DirectFileLoaded { res: Ok(file), gid } => {
+            BgEvent::DirectFileLoaded {
+                res: Ok(file),
+                gid,
+                doc_tab_id,
+            } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
+                self.pending_doc_tab_id = doc_tab_id;
                 self.cache.upsert_file(file.clone());
                 self.open_file(file, gid);
             }
@@ -1294,7 +1567,7 @@ impl App {
                 changed_ids,
             } => {
                 self.cache.data.changes_page_token = Some(new_token);
-                if !changed_ids.is_empty() {
+                if !changed_ids.is_empty() && !self.single_file_mode {
                     for id in &changed_ids {
                         self.hydrated_comment_ids.remove(id);
                     }
@@ -1372,7 +1645,7 @@ impl App {
         if self.login_modal.open {
             let action = self.login_modal.handle_paste(pasted);
             self.apply_login_action(action);
-        } else if self.sharing_modal.open && self.sharing_modal.adding {
+        } else if self.sharing_modal.open && self.sharing_modal.focus == ShareFocus::AddInput {
             self.sharing_modal.email_input.insert_str(pasted.trim());
         } else if self.comment_modal.open {
             self.comment_modal.input.insert_str(pasted);
@@ -1380,10 +1653,16 @@ impl App {
             self.text_prompt.input.insert_str(pasted.trim());
         } else if self.search_active {
             self.search_input.insert_str(pasted.trim());
+            self.rebuild_dashboard_rows();
         } else if self.page_search_active {
             self.page_search_input.insert_str(pasted.trim());
         } else if self.create_modal.open {
-            self.create_modal.title_input.insert_str(pasted.trim());
+            match self.create_modal.focus {
+                CreateFieldFocus::Title => self.create_modal.title_input.insert_str(pasted.trim()),
+                CreateFieldFocus::MarkdownContent => {
+                    self.create_modal.content_input.insert_str(pasted)
+                }
+            }
         } else if let ActiveView::Sheet(sheet) = &mut self.active_view {
             if sheet.cell_editor.open {
                 sheet.cell_editor.input.insert_str(pasted);
@@ -1432,6 +1711,7 @@ impl App {
             || self.text_prompt.open
             || self.conflict_modal.open
             || self.api_error_modal.open
+            || self.discard_modal.open
             || self.sharing_modal.open
             || self.image_zoom_modal.open
             || self.link_picker.open
@@ -1457,6 +1737,26 @@ impl App {
                 ExitAction::Restart => return Some(AppExit::Restart),
                 ExitAction::Cancel | ExitAction::None => return None,
             }
+        }
+
+        if self.discard_modal.open {
+            match self.discard_modal.handle_key(key) {
+                DiscardAction::Discard => {
+                    if let Some(target) = self.discard_target.take() {
+                        match target {
+                            DiscardTarget::CreateModal => self.create_modal.close(),
+                            DiscardTarget::SharingModal => self.sharing_modal.close(),
+                            DiscardTarget::CommentModal => self.comment_modal.close(),
+                            DiscardTarget::TextPrompt => self.text_prompt.close(),
+                        }
+                    }
+                }
+                DiscardAction::Cancel => {
+                    self.discard_target = None;
+                }
+                DiscardAction::None => {}
+            }
+            return None;
         }
 
         if self.login_modal.open {
@@ -1495,16 +1795,23 @@ impl App {
 
         if self.sharing_modal.open {
             let action = self.sharing_modal.handle_key(key);
-            self.apply_sharing_action(action);
+            if action == SharingAction::RequestDiscard {
+                self.discard_target = Some(DiscardTarget::SharingModal);
+                self.discard_modal
+                    .open_with_message("Discard unsent collaborator invite(s)?");
+            } else {
+                self.apply_sharing_action(action);
+            }
             return None;
         }
 
         if self.link_picker.open {
             match self.link_picker.handle_key(key) {
                 LinkPickerAction::Open(url) => self.follow_link_or_cross_open(&url),
-                LinkPickerAction::Copy(url) => {
-                    let _ = copy_to_clipboard(&url);
-                    self.toast_success("Copied URL to clipboard");
+                LinkPickerAction::OpenInBrowser(url) => self.open_in_browser(&url),
+                LinkPickerAction::OpenNewTab(url) => self.follow_link_in_new_tab(&url),
+                LinkPickerAction::Copy(_) => {
+                    self.toast_success("Copied URL to clipboard (OSC 52)");
                 }
                 LinkPickerAction::Close | LinkPickerAction::None => {}
             }
@@ -1543,47 +1850,98 @@ impl App {
         }
 
         if self.text_prompt.open {
-            if let TextPromptAction::Submit { purpose, value } = self.text_prompt.handle_key(key) {
-                self.handle_text_prompt_submit(purpose, value);
+            match self.text_prompt.handle_key(key) {
+                TextPromptAction::Submit { purpose, value } => {
+                    self.handle_text_prompt_submit(purpose, value);
+                }
+                TextPromptAction::RequestDiscard => {
+                    self.discard_target = Some(DiscardTarget::TextPrompt);
+                    self.discard_modal
+                        .open_with_message("Discard entered text?");
+                }
+                TextPromptAction::Cancel | TextPromptAction::None => {}
             }
             return None;
         }
 
         if self.comment_modal.open {
-            if let CommentModalAction::Submit { kind, content } = self.comment_modal.handle_key(key)
-            {
-                self.submit_comment_mutation(kind, content);
+            match self.comment_modal.handle_key(key) {
+                CommentModalAction::Submit { kind, content } => {
+                    self.submit_comment_mutation(kind, content);
+                }
+                CommentModalAction::RequestDiscard => {
+                    self.discard_target = Some(DiscardTarget::CommentModal);
+                    self.discard_modal
+                        .open_with_message("Discard draft comment?");
+                }
+                CommentModalAction::Cancel | CommentModalAction::None => {}
             }
             return None;
         }
 
         if self.create_modal.open {
-            if let CreateModalAction::Create { title, kind } = self.create_modal.handle_key(key) {
-                self.spawn_create_file(title, kind);
+            match self.create_modal.handle_key(key) {
+                CreateModalAction::Create {
+                    title,
+                    kind,
+                    initial_markdown,
+                } => {
+                    self.spawn_create_file(title, kind, initial_markdown);
+                }
+                CreateModalAction::RequestDiscard => {
+                    self.discard_target = Some(DiscardTarget::CreateModal);
+                    self.discard_modal
+                        .open_with_message("Discard new document draft?");
+                }
+                CreateModalAction::Cancel | CreateModalAction::None => {}
             }
             return None;
         }
 
         if self.snooze_modal.open {
             match self.snooze_modal.handle_key(key) {
-                SnoozeModalAction::Snooze(preset) => {
-                    if let Some(file) = self.selected_file().cloned() {
-                        let wake = preset.wake_time(Utc::now());
-                        self.state.snooze(&file.id, wake);
-                        let _ = self.state.save(&self.paths.state_file);
-                        self.rebuild_dashboard_rows();
-                        self.toast_info(format!("Snoozed \"{}\" ({})", file.name, preset.label()));
+                SnoozeModalAction::Snooze {
+                    preset,
+                    wake_on_updates,
+                } => {
+                    let targets = std::mem::take(&mut self.snooze_target_ids);
+                    let now = Utc::now();
+                    let wake = preset.wake_time(now);
+                    let count = targets.len();
+                    for id in &targets {
+                        let mod_time = self.cache.get_file(id).and_then(|f| f.modified_time);
+                        self.state
+                            .snooze(id.clone(), wake, wake_on_updates, mod_time);
+                        self.marked_ids.remove(id);
+                    }
+                    let _ = self.state.save(&self.paths.state_file);
+                    self.rebuild_dashboard_rows();
+                    if count == 1 {
+                        let name = self
+                            .cache
+                            .get_file(&targets[0])
+                            .map(|f| f.name.as_str())
+                            .unwrap_or("file");
+                        self.toast_success(format!("Snoozed \"{name}\" ({})", preset.label()));
+                    } else if count > 1 {
+                        self.toast_success(format!("Snoozed {count} files ({})", preset.label()));
                     }
                 }
                 SnoozeModalAction::Unsnooze => {
-                    if let Some(file) = self.selected_file().cloned() {
-                        self.state.unsnooze(&file.id);
-                        let _ = self.state.save(&self.paths.state_file);
-                        self.rebuild_dashboard_rows();
-                        self.toast_info(format!("Unsnoozed \"{}\"", file.name));
+                    let targets = std::mem::take(&mut self.snooze_target_ids);
+                    let count = targets.len();
+                    for id in &targets {
+                        self.state.unsnooze(id);
+                        self.marked_ids.remove(id);
                     }
+                    let _ = self.state.save(&self.paths.state_file);
+                    self.rebuild_dashboard_rows();
+                    self.toast_success(format!("Unsnoozed {count} file(s)"));
                 }
-                SnoozeModalAction::Cancel | SnoozeModalAction::None => {}
+                SnoozeModalAction::Cancel => {
+                    self.snooze_target_ids.clear();
+                }
+                SnoozeModalAction::None => {}
             }
             return None;
         }
@@ -1625,6 +1983,27 @@ impl App {
                     target.file_id
                 ));
                 self.open_launch_target(target);
+                return;
+            }
+        }
+        self.open_in_browser(url);
+    }
+
+    fn follow_link_in_new_tab(&mut self, url: &str) {
+        if let Some(target) = parse_workspace_target(url) {
+            if matches!(target.hint, TargetHint::Doc | TargetHint::Sheet) {
+                let kind = match target.hint {
+                    TargetHint::Sheet => FileKind::Sheet,
+                    _ => FileKind::Doc,
+                };
+                let synth = self
+                    .cache
+                    .get_file(&target.file_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        synthetic_drive_file(&target.file_id, &target.file_id, kind)
+                    });
+                self.open_file_in_new_tab(synth);
                 return;
             }
         }
@@ -1835,6 +2214,7 @@ impl App {
 
         match key.code {
             KeyCode::Esc => {
+                let mut should_back = false;
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if doc.visual != DocVisualMode::None {
                         doc.visual = DocVisualMode::None;
@@ -1842,8 +2222,22 @@ impl App {
                         doc.search_query = None;
                         doc.search_matches.clear();
                     } else {
+                        should_back = true;
+                    }
+                }
+                if should_back {
+                    if self.single_file_mode {
+                        self.exit_modal.open();
+                    } else {
                         self.return_to_dashboard();
                     }
+                }
+            }
+            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let ActiveView::Doc(doc) = &self.active_view {
+                    let file = doc.file.clone();
+                    self.open_file_in_new_tab(file);
+                    self.return_to_dashboard();
                 }
             }
             KeyCode::Tab => {
@@ -1997,6 +2391,13 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('Y') => {
+                if let ActiveView::Doc(doc) = &self.active_view {
+                    let md = format!("[{}]({})", doc.file.name, doc.file.web_url());
+                    let _ = copy_to_clipboard(&md);
+                    self.toast_success("Copied Markdown link to clipboard (OSC 52)");
+                }
+            }
             KeyCode::Char('/') => {
                 self.page_search_active = true;
                 self.page_search_input.clear();
@@ -2111,7 +2512,13 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('z') | KeyCode::Char('Z') if !in_comments => {
+            KeyCode::Char('z') if !in_comments => {
+                if let ActiveView::Doc(doc) = &self.active_view {
+                    let file = doc.file.clone();
+                    self.trigger_snooze_for_files(vec![file]);
+                }
+            }
+            KeyCode::Char('Z') if !in_comments => {
                 if let ActiveView::Doc(doc) = &self.active_view {
                     if let Some(tab) = doc.doc.tabs.get(doc.active_tab) {
                         if tab.images.is_empty() {
@@ -2261,6 +2668,7 @@ impl App {
 
         match key.code {
             KeyCode::Esc => {
+                let mut should_back = false;
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     if sheet.visual_anchor.is_some() {
                         sheet.visual_anchor = None;
@@ -2268,8 +2676,22 @@ impl App {
                         sheet.search_query = None;
                         sheet.search_matches.clear();
                     } else {
+                        should_back = true;
+                    }
+                }
+                if should_back {
+                    if self.single_file_mode {
+                        self.exit_modal.open();
+                    } else {
                         self.return_to_dashboard();
                     }
+                }
+            }
+            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let ActiveView::Sheet(sheet) = &self.active_view {
+                    let file = sheet.file.clone();
+                    self.open_file_in_new_tab(file);
+                    self.return_to_dashboard();
                 }
             }
             KeyCode::Tab => {
@@ -2419,6 +2841,13 @@ impl App {
                     let tsv = sheet.yank_selection();
                     let _ = copy_to_clipboard(&tsv);
                     self.toast_success("Yanked cell/range (formulas ready for A1-shifted `p`)");
+                }
+            }
+            KeyCode::Char('Y') => {
+                if let ActiveView::Sheet(sheet) = &self.active_view {
+                    let md = format!("[{}]({})", sheet.file.name, sheet.file.web_url());
+                    let _ = copy_to_clipboard(&md);
+                    self.toast_success("Copied Markdown link to clipboard (OSC 52)");
                 }
             }
             KeyCode::Char('p') if !in_comments => {
@@ -2700,13 +3129,23 @@ impl App {
 
     fn handle_dashboard_key(&mut self, key: KeyEvent) -> Option<AppExit> {
         if self.search_active {
-            if key.code == KeyCode::Esc && self.search_input.mode() == ViMode::Normal {
+            // Single Esc cancels search bar cleanly even in Insert mode.
+            if key.code == KeyCode::Esc {
                 self.search_active = false;
+                self.search_input.clear();
+                self.rebuild_dashboard_rows();
                 return None;
             }
             if key.code == KeyCode::Enter {
                 let q = self.search_input.text().trim().to_string();
                 self.search_active = false;
+                if let Some(target) = detect_pasted_workspace_target(&q) {
+                    self.search_input.clear();
+                    self.active_search_query = None;
+                    self.toast_info(format!("Opening `{}`...", target.file_id));
+                    self.open_launch_target(target);
+                    return None;
+                }
                 self.active_search_query = if q.is_empty() { None } else { Some(q) };
                 self.rebuild_dashboard_rows();
                 self.refresh_active_list();
@@ -2716,14 +3155,26 @@ impl App {
                 ViAction::Submit => {
                     let q = self.search_input.text().trim().to_string();
                     self.search_active = false;
+                    if let Some(target) = detect_pasted_workspace_target(&q) {
+                        self.search_input.clear();
+                        self.active_search_query = None;
+                        self.toast_info(format!("Opening `{}`...", target.file_id));
+                        self.open_launch_target(target);
+                        return None;
+                    }
                     self.active_search_query = if q.is_empty() { None } else { Some(q) };
                     self.rebuild_dashboard_rows();
                     self.refresh_active_list();
                 }
                 ViAction::Escape => {
                     self.search_active = false;
+                    self.search_input.clear();
+                    self.rebuild_dashboard_rows();
                 }
-                _ => {}
+                _ => {
+                    // Live incremental local filtering as you type
+                    self.rebuild_dashboard_rows();
+                }
             }
             return None;
         }
@@ -2736,9 +3187,14 @@ impl App {
             }
         }
 
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => {
-                if self.active_search_query.take().is_some() {
+                if !self.marked_ids.is_empty() {
+                    self.marked_ids.clear();
+                    self.toast_info("Cleared marked files");
+                } else if self.active_search_query.take().is_some() {
+                    self.search_input.clear();
                     self.rebuild_dashboard_rows();
                     self.refresh_active_list();
                 } else {
@@ -2747,12 +3203,18 @@ impl App {
             }
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('J') => self.jump_section(true),
+            KeyCode::Char('K') => self.jump_section(false),
+            KeyCode::Char('d') if ctrl || key.modifiers.is_empty() => {
                 self.move_cursor(10);
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('u') if ctrl || key.modifiers.is_empty() => {
                 self.move_cursor(-10);
             }
+            KeyCode::PageDown => self.move_cursor(15),
+            KeyCode::PageUp => self.move_cursor(-15),
+            KeyCode::Home => self.move_cursor_top(),
+            KeyCode::End => self.move_cursor_bottom(),
             KeyCode::Char('g') => self.pending_g_chord = true,
             KeyCode::Char('G') => self.move_cursor_bottom(),
             KeyCode::Char('1') => self.switch_tab(DashboardTab::ActionRecent),
@@ -2772,17 +3234,59 @@ impl App {
             }
             KeyCode::Char('/') => {
                 self.search_active = true;
+                if let Some(q) = &self.active_search_query {
+                    self.search_input.set_text(q);
+                } else {
+                    self.search_input.clear();
+                }
                 self.search_input.set_mode(ViMode::Insert);
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('R') | KeyCode::Char('r') => {
                 self.hydrated_comment_ids.clear();
                 self.refresh_active_list();
             }
-            KeyCode::Char('s') => self.toggle_selected_star(),
+            KeyCode::Char('*') | KeyCode::Char('s') => self.toggle_star_targets(),
+            KeyCode::Char('m') => self.toggle_read_unread_targets(),
+            KeyCode::Char('x') if ctrl => {
+                let visible_ids: Vec<String> = self
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.file().map(|f| f.id.clone()))
+                    .collect();
+                let all_marked = !visible_ids.is_empty()
+                    && visible_ids.iter().all(|id| self.marked_ids.contains(id));
+                if all_marked {
+                    for id in visible_ids {
+                        self.marked_ids.remove(&id);
+                    }
+                    self.toast_info("Cleared marks");
+                } else {
+                    let count = visible_ids.len();
+                    for id in visible_ids {
+                        self.marked_ids.insert(id);
+                    }
+                    self.toast_info(format!("Marked {count} visible files"));
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(file) = self.selected_file() {
+                    let id = file.id.clone();
+                    if !self.marked_ids.remove(&id) {
+                        self.marked_ids.insert(id);
+                    }
+                    self.move_cursor(1);
+                }
+            }
+            KeyCode::Char('X') => {
+                if !self.marked_ids.is_empty() {
+                    self.marked_ids.clear();
+                    self.toast_info("Cleared all marks");
+                }
+            }
             KeyCode::Char('z') => {
-                if let Some(file) = self.selected_file().cloned() {
-                    let is_snoozed = self.state.is_snoozed(&file.id, Utc::now());
-                    self.snooze_modal.open_for(file.name, is_snoozed);
+                let targets = self.dashboard_target_files();
+                if !targets.is_empty() {
+                    self.trigger_snooze_for_files(targets);
                 }
             }
             KeyCode::Char('n') => {
@@ -2804,13 +3308,47 @@ impl App {
                     self.open_sharing_modal(file);
                 }
             }
-            KeyCode::Char('o') | KeyCode::Enter => {
+            KeyCode::Char('o') if ctrl => {
                 if let Some(file) = self.selected_file().cloned() {
+                    self.single_file_mode = true;
+                    self.open_file(file, None);
+                }
+            }
+            KeyCode::Char('o') | KeyCode::Enter => {
+                if let Some(group) = self
+                    .rows
+                    .get(self.cursor)
+                    .and_then(DashboardRow::collapsible_group)
+                {
+                    match group {
+                        TriageGroup::Recent => {
+                            self.state.collapsed_recent = !self.state.collapsed_recent;
+                        }
+                        TriageGroup::Snoozed => {
+                            self.state.collapsed_snoozed = !self.state.collapsed_snoozed;
+                        }
+                        TriageGroup::NeedsAttention => {}
+                    }
+                    let _ = self.state.save(&self.paths.state_file);
+                    self.rebuild_dashboard_rows();
+                } else if let Some(file) = self.selected_file().cloned() {
                     self.open_file(file, None);
                 }
             }
             KeyCode::Char('O') => {
                 if let Some(file) = self.selected_file().cloned() {
+                    // Mark file viewed/read when popping out to a new kmux tab
+                    let me = self.current_user().cloned();
+                    let comments_copy = self.cache.get_comments(&file.id).map(|c| c.to_vec());
+                    self.state.record_opened(&file.id);
+                    self.state.mark_read(
+                        &file.id,
+                        comments_copy.as_deref(),
+                        me.as_ref(),
+                        Utc::now(),
+                    );
+                    let _ = self.state.save(&self.paths.state_file);
+                    self.rebuild_dashboard_rows();
                     self.open_file_in_new_tab(file);
                 }
             }
@@ -2822,7 +3360,14 @@ impl App {
             KeyCode::Char('y') => {
                 if let Some(file) = self.selected_file() {
                     let _ = copy_to_clipboard(&file.web_url());
-                    self.toast_success("Copied link to clipboard");
+                    self.toast_success("Copied link to clipboard (OSC 52)");
+                }
+            }
+            KeyCode::Char('Y') => {
+                if let Some(file) = self.selected_file() {
+                    let md = format!("[{}]({})", file.name, file.web_url());
+                    let _ = copy_to_clipboard(&md);
+                    self.toast_success("Copied Markdown link to clipboard (OSC 52)");
                 }
             }
             KeyCode::Char('L') if !self.offline => {
@@ -2833,46 +3378,147 @@ impl App {
         None
     }
 
+    fn dashboard_target_files(&self) -> Vec<DriveFile> {
+        if !self.marked_ids.is_empty() {
+            let mut out = Vec::new();
+            for row in &self.rows {
+                if let Some(f) = row.file() {
+                    if self.marked_ids.contains(&f.id) {
+                        out.push(f.clone());
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        self.selected_file().cloned().into_iter().collect()
+    }
+
+    fn trigger_snooze_for_files(&mut self, targets: Vec<DriveFile>) {
+        if targets.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        let all_snoozed = targets.iter().all(|f| self.state.is_snoozed(&f.id, now));
+        // Quick-unsnooze when pressing `z` on already-snoozed doc(s)
+        if all_snoozed {
+            let count = targets.len();
+            for f in &targets {
+                self.state.unsnooze(&f.id);
+                self.marked_ids.remove(&f.id);
+            }
+            let _ = self.state.save(&self.paths.state_file);
+            self.rebuild_dashboard_rows();
+            if count == 1 {
+                self.toast_success(format!("Unsnoozed \"{}\"", targets[0].name));
+            } else {
+                self.toast_success(format!("Unsnoozed {count} files"));
+            }
+            return;
+        }
+
+        let label = if targets.len() == 1 {
+            targets[0].name.clone()
+        } else {
+            format!("{} marked files", targets.len())
+        };
+        let any_snoozed = targets.iter().any(|f| self.state.is_snoozed(&f.id, now));
+        self.snooze_target_ids = targets.into_iter().map(|f| f.id).collect();
+        self.snooze_modal.open_for(label, any_snoozed);
+    }
+
+    fn toggle_read_unread_targets(&mut self) {
+        let targets = self.dashboard_target_files();
+        if targets.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        let me = self.current_user().cloned();
+        let any_unread = targets.iter().any(|f| {
+            let comments = self.cache.get_comments(&f.id);
+            compute_file_attention(f, comments, &self.state, me.as_ref(), now).is_unread()
+        });
+
+        let count = targets.len();
+        for f in &targets {
+            if any_unread {
+                let comments_copy = self.cache.get_comments(&f.id).map(|c| c.to_vec());
+                self.state
+                    .mark_read(&f.id, comments_copy.as_deref(), me.as_ref(), now);
+            } else {
+                self.state.mark_unread(&f.id);
+            }
+            self.marked_ids.remove(&f.id);
+        }
+        let _ = self.state.save(&self.paths.state_file);
+        self.rebuild_dashboard_rows();
+        let verb = if any_unread {
+            "Marked read"
+        } else {
+            "Marked unread"
+        };
+        if count == 1 {
+            self.toast_info(format!("{verb}: \"{}\"", targets[0].name));
+        } else {
+            self.toast_info(format!("{verb} ({count} files)"));
+        }
+    }
+
     fn switch_tab(&mut self, tab: DashboardTab) {
         self.active_search_query = None;
+        self.search_input.clear();
+        self.marked_ids.clear();
         self.state.active_tab = tab;
         let _ = self.state.save(&self.paths.state_file);
         self.rebuild_dashboard_rows();
         self.refresh_active_list();
     }
 
-    fn toggle_selected_star(&mut self) {
+    fn toggle_star_targets(&mut self) {
         if self.offline {
             self.toast_warning("Cannot update star in offline mode");
             return;
         }
-        let Some(file) = self.selected_file().cloned() else {
+        let targets = self.dashboard_target_files();
+        if targets.is_empty() {
             return;
-        };
+        }
         let Some(clients) = self.clients.clone() else {
             return;
         };
-        let new_starred = !file.starred;
-        let mut optimistic = file.clone();
-        optimistic.starred = new_starred;
-        self.cache.upsert_file(optimistic);
-        self.rebuild_dashboard_rows();
+        // If any target is unstarred, star all; otherwise unstar all.
+        let new_starred = targets.iter().any(|f| !f.starred);
+        for file in &targets {
+            let prev_starred = file.starred;
+            let mut optimistic = file.clone();
+            optimistic.starred = new_starred;
+            self.cache.upsert_file(optimistic);
+            self.marked_ids.remove(&file.id);
 
-        let tx = self.bg_tx.clone();
-        self.in_flight += 1;
-        tokio::spawn(async move {
-            match clients.drive.set_starred(&file.id, new_starred).await {
-                Ok(updated) => {
-                    let _ = tx.send(BgEvent::FileUpdated(updated));
+            let clients = clients.clone();
+            let tx = self.bg_tx.clone();
+            let fid = file.id.clone();
+            self.in_flight += 1;
+            tokio::spawn(async move {
+                match clients.drive.set_starred(&fid, new_starred).await {
+                    Ok(updated) => {
+                        let _ = tx.send(BgEvent::FileUpdated(updated));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(BgEvent::StarUpdateFailed {
+                            file_id: fid,
+                            revert_starred: prev_starred,
+                            error: format!("{err:#}"),
+                        });
+                    }
                 }
-                Err(err) => {
-                    let _ = tx.send(BgEvent::ApiError(format!("Star update failed: {err:#}")));
-                }
-            }
-        });
+            });
+        }
+        self.rebuild_dashboard_rows();
     }
 
-    fn spawn_create_file(&mut self, title: String, kind: FileKind) {
+    fn spawn_create_file(&mut self, title: String, kind: FileKind, initial_markdown: String) {
         let Some(clients) = self.clients.clone() else {
             self.toast_warning("Sign in first (`L`) to create files");
             return;
@@ -2882,6 +3528,15 @@ impl App {
         tokio::spawn(async move {
             match clients.drive.create_file(&title, kind).await {
                 Ok(file) => {
+                    if kind == FileKind::Doc && !initial_markdown.trim().is_empty() {
+                        let req = serde_json::json!({
+                            "insertText": {
+                                "location": { "index": 1 },
+                                "text": initial_markdown,
+                            }
+                        });
+                        let _ = clients.docs.batch_update(&file.id, None, vec![req]).await;
+                    }
                     let _ = tx.send(BgEvent::FileCreated(file));
                 }
                 Err(err) => {
@@ -3087,6 +3742,12 @@ impl App {
             }
         }
 
+        let now = Utc::now();
+        let tab_counts = self.compute_all_tab_counts(now);
+        let highlight_query = self.active_live_filter();
+        let syncing = self.in_flight > 0;
+        let spinner_tick = self.footer.spinner_tick;
+
         let completed = terminal.draw(|frame| {
             let full = frame.area();
             let buf = frame.buffer_mut();
@@ -3113,12 +3774,15 @@ impl App {
 
                     let view = DashboardView {
                         active_tab: self.state.active_tab,
+                        tab_counts,
                         type_filter: self.state.type_filter,
                         search_active: self.search_active,
                         active_search_query: self.active_search_query.as_deref(),
+                        highlight_query: highlight_query.as_deref(),
                         rows: &self.rows,
                         cursor: self.cursor,
                         scroll: self.scroll,
+                        marked_ids: &self.marked_ids,
                         selected_comments: &selected_comments,
                         user_email: self
                             .cache
@@ -3128,7 +3792,9 @@ impl App {
                             .map(|a| a.user.email_address.as_str())
                             .filter(|s| !s.is_empty()),
                         offline: self.offline,
-                        now: Utc::now(),
+                        syncing,
+                        spinner_tick,
+                        now,
                     };
 
                     if let Some(c) = render_dashboard(
@@ -3150,13 +3816,13 @@ impl App {
                             buf,
                             doc,
                             me.as_ref(),
-                            Utc::now(),
+                            now,
                             &mut self.hyperlinks,
                         );
                     }
                 }
                 ActiveView::Sheet(sheet) => {
-                    render_sheet_page(layout[0], buf, sheet, Utc::now());
+                    render_sheet_page(layout[0], buf, sheet, now);
                     if sheet.cell_editor.open {
                         desired_cursor = sheet.cell_editor.render(full, buf);
                     }
@@ -3168,7 +3834,7 @@ impl App {
                     .title(" Search (Enter: jump · Esc: close) ")
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
-                    .border_style(theme::accent_style())
+                    .border_style(theme::focused_border_style())
                     .style(Style::default().bg(ratatui::style::Color::Reset));
                 let inner = block.inner(layout[1]);
                 block.render(layout[1], buf);
@@ -3208,13 +3874,17 @@ impl App {
                 zoom_placement = self.image_zoom_modal.render(full, buf, loaded, cell_px);
             }
             if self.link_picker.open {
-                self.link_picker.render(full, buf);
+                self.link_picker
+                    .render_with_hyperlinks(full, buf, Some(&mut self.hyperlinks));
             }
             if self.login_modal.open {
                 desired_cursor = self.login_modal.render(full, buf, &mut self.hyperlinks);
             }
             if self.help_modal.open {
                 self.help_modal.render(full, buf);
+            }
+            if self.discard_modal.open {
+                self.discard_modal.render(full, buf);
             }
             if self.exit_modal.open {
                 self.exit_modal.render(full, buf);
@@ -3322,7 +3992,18 @@ impl App {
     }
 
     fn update_footer(&mut self) {
-        self.footer.right_text = self.last_sync_label.clone();
+        self.footer.right_text = self
+            .last_sync_at
+            .map(|ts| format!("synced {} ", format_relative_time(Some(ts), Utc::now())));
+        self.footer.marked_count = match self.active_view {
+            ActiveView::Dashboard => self.marked_ids.len(),
+            _ => 0,
+        };
+        let esc_label = if self.single_file_mode {
+            "Quit"
+        } else {
+            "Back"
+        };
         match &self.active_view {
             ActiveView::Dashboard => {
                 let file_count = self.rows.iter().filter(|r| r.file().is_some()).count();
@@ -3340,8 +4021,9 @@ impl App {
                     KeyHint::enabled("1-4/Tab", "Tabs"),
                     KeyHint::enabled("T", "Type"),
                     KeyHint::enabled("/", "Search"),
+                    KeyHint::enabled("x", "Mark"),
+                    KeyHint::enabled("m/*/z", "Read/Star/Snooze"),
                     KeyHint::enabled("n/N", "New"),
-                    KeyHint::enabled("s/z", "Star/Snooze"),
                     KeyHint::enabled("B", "Browser"),
                     KeyHint::enabled("Esc", "Quit"),
                 ];
@@ -3383,7 +4065,7 @@ impl App {
                             KeyHint::enabled("f", "Filter"),
                             KeyHint::enabled("S", "Sort"),
                             KeyHint::enabled("c/C", "New"),
-                            KeyHint::enabled("Esc", "Back"),
+                            KeyHint::enabled("Esc", esc_label),
                         ]
                     } else {
                         vec![
@@ -3393,9 +4075,10 @@ impl App {
                             KeyHint::enabled("t", "Fold"),
                             KeyHint::enabled("v/V", "Visual"),
                             KeyHint::enabled("c/C", "Comment"),
+                            KeyHint::enabled("z", "Snooze"),
                             KeyHint::enabled("/", "Search"),
                             KeyHint::enabled("O", "Links"),
-                            KeyHint::enabled("Esc", "Back"),
+                            KeyHint::enabled("Esc", esc_label),
                         ]
                     };
                 }
@@ -3419,7 +4102,7 @@ impl App {
                         KeyHint::enabled("x", "Resolve"),
                         KeyHint::enabled("f", "Filter"),
                         KeyHint::enabled("S", "Sort"),
-                        KeyHint::enabled("Esc", "Back"),
+                        KeyHint::enabled("Esc", esc_label),
                     ]
                 } else {
                     vec![
@@ -3430,7 +4113,7 @@ impl App {
                         KeyHint::enabled("[/]/+", "Tabs"),
                         KeyHint::enabled("Tab", "Comments"),
                         KeyHint::enabled("E", "Note"),
-                        KeyHint::enabled("Esc", "Back"),
+                        KeyHint::enabled("Esc", esc_label),
                     ]
                 };
             }
@@ -3691,14 +4374,17 @@ impl App {
 
     fn apply_sharing_action(&mut self, action: SharingAction) {
         match action {
-            SharingAction::None | SharingAction::Close => {}
+            SharingAction::None | SharingAction::Close | SharingAction::RequestDiscard => {}
+            SharingAction::Refresh(file_id) => {
+                self.spawn_fetch_permissions(file_id);
+            }
             SharingAction::CopyLink(url) => {
                 let _ = copy_to_clipboard(&url);
                 self.toast_success("Copied share link to clipboard (OSC 52)");
             }
-            SharingAction::AddCollaborator {
+            SharingAction::AddCollaborators {
                 file_id,
-                email,
+                emails,
                 role,
                 notify,
             } => {
@@ -3708,20 +4394,40 @@ impl App {
                 let tx = self.bg_tx.clone();
                 self.in_flight += 1;
                 tokio::spawn(async move {
-                    match clients
-                        .drive
-                        .create_permission(&file_id, "user", &role, Some(&email), notify)
-                        .await
-                    {
-                        Ok(_) => {
+                    let mut ok_count = 0usize;
+                    let mut last_err = None;
+                    for email in &emails {
+                        match clients
+                            .drive
+                            .create_permission(&file_id, "user", &role, Some(email), notify)
+                            .await
+                        {
+                            Ok(_) => ok_count += 1,
+                            Err(err) => last_err = Some(format!("{email}: {err:#}")),
+                        }
+                    }
+                    if let Some(err) = last_err {
+                        if ok_count > 0 {
                             let _ = tx.send(BgEvent::PermissionMutated {
                                 file_id,
-                                message: format!("Shared with {email} as {role}"),
+                                message: format!(
+                                    "Shared with {ok_count}/{}; error: {err}",
+                                    emails.len()
+                                ),
                             });
+                        } else {
+                            let _ = tx.send(BgEvent::ApiError(format!("Share failed: {err}")));
                         }
-                        Err(err) => {
-                            let _ = tx.send(BgEvent::ApiError(format!("Share failed: {err:#}")));
-                        }
+                    } else {
+                        let msg = if emails.len() == 1 {
+                            format!("Shared with {} as {role}", emails[0])
+                        } else {
+                            format!("Shared with {} people as {role}", emails.len())
+                        };
+                        let _ = tx.send(BgEvent::PermissionMutated {
+                            file_id,
+                            message: msg,
+                        });
                     }
                 });
             }
@@ -3783,8 +4489,10 @@ impl App {
             }
             SharingAction::SetGeneralAccess {
                 file_id,
-                existing_anyone_id,
+                existing_id,
+                existing_type,
                 new_role,
+                allow_file_discovery,
             } => {
                 let Some(clients) = self.clients.clone() else {
                     return;
@@ -3792,15 +4500,33 @@ impl App {
                 let tx = self.bg_tx.clone();
                 self.in_flight += 1;
                 tokio::spawn(async move {
-                    let res = match (existing_anyone_id, new_role) {
+                    let scope_lbl = if existing_type.as_deref() == Some("domain") {
+                        "Domain"
+                    } else {
+                        "Anyone"
+                    };
+                    let res = match (existing_id, new_role) {
                         (Some(pid), Some(role)) => clients
                             .drive
-                            .update_permission(&file_id, &pid, &role)
+                            .update_permission_with_options(
+                                &file_id,
+                                &pid,
+                                &role,
+                                allow_file_discovery,
+                            )
                             .await
-                            .map(|_| format!("General access: Anyone ({role})")),
+                            .map(|_| format!("General access: {scope_lbl} ({role})")),
                         (None, Some(role)) => clients
                             .drive
-                            .create_permission(&file_id, "anyone", &role, None, false)
+                            .create_permission_with_options(
+                                &file_id,
+                                "anyone",
+                                &role,
+                                None,
+                                None,
+                                allow_file_discovery,
+                                false,
+                            )
                             .await
                             .map(|_| format!("General access: Anyone ({role})")),
                         (Some(pid), None) => clients
@@ -3817,6 +4543,47 @@ impl App {
                         Err(err) => {
                             let _ = tx
                                 .send(BgEvent::ApiError(format!("General access failed: {err:#}")));
+                        }
+                    }
+                });
+            }
+            SharingAction::ToggleFileDiscovery {
+                file_id,
+                permission_id,
+                role,
+                allow_file_discovery,
+            } => {
+                let Some(clients) = self.clients.clone() else {
+                    return;
+                };
+                let tx = self.bg_tx.clone();
+                self.in_flight += 1;
+                tokio::spawn(async move {
+                    match clients
+                        .drive
+                        .update_permission_with_options(
+                            &file_id,
+                            &permission_id,
+                            &role,
+                            Some(allow_file_discovery),
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            let state_lbl = if allow_file_discovery {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            };
+                            let _ = tx.send(BgEvent::PermissionMutated {
+                                file_id,
+                                message: format!("File discovery {state_lbl}"),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(BgEvent::ApiError(format!(
+                                "Discovery toggle failed: {err:#}"
+                            )));
                         }
                     }
                 });
@@ -3839,6 +4606,27 @@ impl App {
     fn toast_error(&mut self, msg: impl Into<String>) {
         self.footer.toast = Some(Toast::error(msg));
     }
+}
+
+/// Detect a pasted Google Docs/Sheets URL or bare Drive file ID (25+ chars, no spaces)
+/// entered in the Dashboard `/` search bar so pressing Enter opens it directly.
+fn detect_pasted_workspace_target(raw: &str) -> Option<LaunchTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return parse_workspace_target(trimmed);
+    }
+    if trimmed.len() >= 25
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && trimmed.chars().any(|c| c.is_ascii_digit())
+    {
+        return parse_workspace_target(trimmed);
+    }
+    None
 }
 
 fn synthetic_drive_file(id: &str, name: &str, kind: FileKind) -> DriveFile {
@@ -3881,26 +4669,51 @@ fn dashboard_help_sections() -> Vec<HelpSection> {
             "Dashboard Navigation",
             vec![
                 HelpEntry::new("j / k / ↑ / ↓", "Move selection down / up"),
-                HelpEntry::new("gg / G", "Jump to top / bottom"),
-                HelpEntry::new("Ctrl+d / Ctrl+u", "Page down / up"),
+                HelpEntry::new("J / K", "Jump to next / previous triage section"),
+                HelpEntry::new(
+                    "u / d / PgUp / PgDn",
+                    "Page up / down (Ctrl+u/d also supported)",
+                ),
+                HelpEntry::new("gg / Home / G / End", "Jump to top / bottom"),
                 HelpEntry::new("1-4 / Tab / h / l", "Switch triage tabs"),
                 HelpEntry::new("T", "Cycle type filter (All → Docs → Sheets)"),
-                HelpEntry::new("o / Enter", "Open selected Doc or Sheet in gdocs-dash"),
-                HelpEntry::new("O", "Open selected Doc or Sheet in new kmux tab"),
+                HelpEntry::new(
+                    "o / Enter",
+                    "Open file in gdocs-dash or collapse/expand section",
+                ),
+                HelpEntry::new("O", "Open in new kmux tab & mark read"),
+                HelpEntry::new("Ctrl+o", "Convert pane into true single-file mode"),
             ],
         ),
         HelpSection::new(
-            "Actions & Triage",
+            "Triage, Marks & Actions",
             vec![
-                HelpEntry::new("/", "Search Drive (Docs & Sheets)"),
-                HelpEntry::new("Esc", "Clear active search, or open Exit / Restart (Esc→r)"),
-                HelpEntry::new("n / N", "Create new Google Doc / Google Sheet"),
-                HelpEntry::new("s", "Toggle Star via Drive API"),
-                HelpEntry::new("z", "Snooze / Unsnooze locally"),
+                HelpEntry::new(
+                    "/",
+                    "Live local filter + Drive search / paste Doc or Sheet URL",
+                ),
+                HelpEntry::new(
+                    "x / Ctrl+x / X",
+                    "Mark & advance / toggle mark all / clear marks",
+                ),
+                HelpEntry::new("m", "Toggle read / unread (batch-capable)"),
+                HelpEntry::new("*", "Toggle Star via Drive API (batch-capable)"),
+                HelpEntry::new(
+                    "z",
+                    "Snooze (1-6, z=∞, u=wake) or quick-unsnooze (batch-capable)",
+                ),
+                HelpEntry::new(
+                    "n / N",
+                    "Create new Google Doc (w/ Markdown) / Google Sheet",
+                ),
                 HelpEntry::new("p", "Sharing & Permissions modal"),
-                HelpEntry::new("B / y", "Open in browser / Copy link (OSC 52)"),
-                HelpEntry::new("r", "Refresh files & open comments"),
+                HelpEntry::new(
+                    "B / y / Y",
+                    "Open in browser / Copy URL / Copy Markdown [Title](url)",
+                ),
+                HelpEntry::new("R / r", "Refresh files & comments"),
                 HelpEntry::new("L", "Open Google OAuth login wizard"),
+                HelpEntry::new("Esc", "Clear marks → clear search → Exit / Restart (Esc→r)"),
                 HelpEntry::new("?", "Toggle Help"),
             ],
         ),
@@ -3920,7 +4733,14 @@ fn doc_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("o", "Open Tabs & Document Outline modal"),
                 HelpEntry::new("[ / ] / gt / gT", "Switch document tabs"),
                 HelpEntry::new("/ / n / N / * / #", "Search & word-under-cursor search"),
-                HelpEntry::new("O / y", "Link picker (cross-opens Docs/Sheets) / Yank"),
+                HelpEntry::new(
+                    "O / y / Y",
+                    "Link picker / Yank text / Copy Markdown [Title](url)",
+                ),
+                HelpEntry::new(
+                    "Ctrl+o",
+                    "Pop document into new kmux tab & return to Dashboard",
+                ),
             ],
         ),
         HelpSection::new(
@@ -3961,9 +4781,15 @@ fn doc_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("r / e / x", "Reply / Edit / Resolve-Reopen (in Comments)"),
                 HelpEntry::new("f / S", "Cycle comment filter / Toggle sort"),
                 HelpEntry::new("H", "Toggle inline suggested edits visibility"),
-                HelpEntry::new("z / Z", "Zoom embedded image viewer modal"),
+                HelpEntry::new(
+                    "z / Z",
+                    "Snooze / Quick-unsnooze · Zoom embedded image viewer",
+                ),
                 HelpEntry::new("p", "Sharing & Permissions modal"),
-                HelpEntry::new("Esc", "Return to Dashboard (Esc→r on Dashboard to restart)"),
+                HelpEntry::new(
+                    "Esc",
+                    "Back to Dashboard (or Exit / Restart in single-file mode)",
+                ),
             ],
         ),
     ]
@@ -3981,7 +4807,14 @@ fn sheet_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("v", "Toggle Visual range selection"),
                 HelpEntry::new("W", "Toggle cell wrap / horizontal overflow"),
                 HelpEntry::new("/ / n / N", "Search cells & jump matches"),
-                HelpEntry::new("O / y", "Link picker (cross-opens Docs/Sheets) / Yank TSV"),
+                HelpEntry::new(
+                    "O / y / Y",
+                    "Link picker / Yank TSV / Copy Markdown [Title](url)",
+                ),
+                HelpEntry::new(
+                    "Ctrl+o",
+                    "Pop sheet into new kmux tab & return to Dashboard",
+                ),
             ],
         ),
         HelpSection::new(
@@ -4012,7 +4845,10 @@ fn sheet_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("r / e / x", "Reply / Edit / Resolve-Reopen (in Comments)"),
                 HelpEntry::new("f / S", "Cycle filter / Toggle sort"),
                 HelpEntry::new("P", "Sharing & Permissions modal"),
-                HelpEntry::new("Esc", "Return to Dashboard (Esc→r on Dashboard to restart)"),
+                HelpEntry::new(
+                    "Esc",
+                    "Back to Dashboard (or Exit / Restart in single-file mode)",
+                ),
             ],
         ),
     ]

@@ -138,7 +138,7 @@ impl ImageZoomModal {
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(theme::accent_style())
+            .border_style(theme::focused_border_style())
             .style(Style::default().bg(Color::Reset));
         let inner = block.inner(rect);
         block.render(rect, buf);

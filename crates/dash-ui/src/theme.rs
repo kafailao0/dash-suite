@@ -173,7 +173,7 @@ pub fn border_style() -> Style {
 
 /// Focused pane border style.
 pub fn focused_border_style() -> Style {
-    Style::default().fg(MOCHA_LAVENDER)
+    Style::default().fg(MOCHA_BLUE)
 }
 
 /// Cursor / active row style (Surface0 background).
@@ -190,7 +190,7 @@ pub fn selected_row_style() -> Style {
 pub fn active_tab_style() -> Style {
     Style::default()
         .bg(TINT_ACTIVE_TAB_BG)
-        .fg(MOCHA_LAVENDER)
+        .fg(MOCHA_BLUE)
         .add_modifier(Modifier::BOLD)
 }
 
@@ -345,15 +345,17 @@ impl Default for ThemeWatcher {
 }
 
 fn default_theme_mode_path() -> PathBuf {
-    if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME") {
-        if !xdg_cache.trim().is_empty() {
-            return PathBuf::from(xdg_cache).join("theme-mode");
-        }
+    resolve_theme_mode_path(
+        std::env::var("XDG_CACHE_HOME").ok().as_deref(),
+        dirs::home_dir().as_deref(),
+    )
+}
+
+fn resolve_theme_mode_path(xdg_cache_home: Option<&str>, home_dir: Option<&Path>) -> PathBuf {
+    if let Some(xdg_cache) = xdg_cache_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg_cache).join("theme-mode");
     }
-    if let Some(cache_dir) = dirs::cache_dir() {
-        return cache_dir.join("theme-mode");
-    }
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home_dir {
         return home.join(".cache").join("theme-mode");
     }
     PathBuf::from(".cache/theme-mode")
@@ -530,5 +532,17 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn theme_mode_path_prefers_xdg_then_dot_cache() {
+        let p1 = resolve_theme_mode_path(Some("/tmp/xdg-cache"), Some(Path::new("/Users/alice")));
+        assert_eq!(p1, PathBuf::from("/tmp/xdg-cache/theme-mode"));
+
+        let p2 = resolve_theme_mode_path(Some("   "), Some(Path::new("/Users/alice")));
+        assert_eq!(p2, PathBuf::from("/Users/alice/.cache/theme-mode"));
+
+        let p3 = resolve_theme_mode_path(None, Some(Path::new("/Users/alice")));
+        assert_eq!(p3, PathBuf::from("/Users/alice/.cache/theme-mode"));
     }
 }

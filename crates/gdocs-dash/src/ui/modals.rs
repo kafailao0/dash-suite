@@ -1,4 +1,5 @@
-//! Dashboard modals: Create New Doc/Sheet (`n`) and Snooze (`z`).
+//! Dashboard & Editor modals: Create New Doc/Sheet (`n`), Snooze (`z`),
+//! Text Prompt, Revision Conflict, and Actionable Google API Error.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use dash_ui::modals::centered_fixed_rect;
@@ -8,27 +9,41 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget, Wrap};
 
 use crate::model::FileKind;
 use crate::state::SnoozePreset;
 
 // ---------------------------------------------------------------------------
-// Create New Document / Spreadsheet Modal (`n`)
+// Create New Document / Spreadsheet Modal (`n` / `N`)
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CreateFieldFocus {
+    #[default]
+    Title,
+    MarkdownContent,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateModalAction {
     None,
     Cancel,
-    Create { title: String, kind: FileKind },
+    RequestDiscard,
+    Create {
+        title: String,
+        kind: FileKind,
+        initial_markdown: String,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct CreateFileModal {
     pub open: bool,
     pub kind: FileKind,
+    pub focus: CreateFieldFocus,
     pub title_input: ViInput,
+    pub content_input: ViInput,
 }
 
 impl Default for CreateFileModal {
@@ -36,8 +51,11 @@ impl Default for CreateFileModal {
         Self {
             open: false,
             kind: FileKind::Doc,
+            focus: CreateFieldFocus::Title,
             title_input: ViInput::new(false, ViMode::Insert)
                 .with_placeholder("Enter document title..."),
+            content_input: ViInput::new(true, ViMode::Insert)
+                .with_placeholder("Optional initial Markdown content (Docs only)..."),
         }
     }
 }
@@ -46,51 +64,140 @@ impl CreateFileModal {
     pub fn open_with_kind(&mut self, kind: FileKind) {
         self.open = true;
         self.kind = kind;
+        self.focus = CreateFieldFocus::Title;
         self.title_input.clear();
         self.title_input.set_mode(ViMode::Insert);
+        self.content_input.clear();
+        self.content_input.set_mode(ViMode::Insert);
     }
 
     pub fn close(&mut self) {
         self.open = false;
+        self.title_input.clear();
+        self.content_input.clear();
+    }
+
+    pub fn has_draft(&self) -> bool {
+        !self.title_input.text().trim().is_empty() || !self.content_input.text().trim().is_empty()
+    }
+
+    fn toggle_kind(&mut self) {
+        self.kind = match self.kind {
+            FileKind::Doc => FileKind::Sheet,
+            FileKind::Sheet => FileKind::Doc,
+        };
+        if self.kind == FileKind::Sheet {
+            self.focus = CreateFieldFocus::Title;
+        }
+    }
+
+    fn submit(&mut self) -> CreateModalAction {
+        let title = self.title_input.text().trim().to_string();
+        let kind = self.kind;
+        let initial_markdown = if kind == FileKind::Doc {
+            self.content_input.text().trim_end().to_string()
+        } else {
+            String::new()
+        };
+        self.open = false;
+        CreateModalAction::Create {
+            title,
+            kind,
+            initial_markdown,
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> CreateModalAction {
         if !self.open {
             return CreateModalAction::None;
         }
-        if key.code == KeyCode::Tab || key.code == KeyCode::BackTab {
-            self.kind = match self.kind {
-                FileKind::Doc => FileKind::Sheet,
-                FileKind::Sheet => FileKind::Doc,
-            };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        // Ctrl+S submits from either field
+        if ctrl && key.code == KeyCode::Char('s') {
+            return self.submit();
+        }
+        // Tab / Ctrl+T toggles Doc/Sheet
+        if key.code == KeyCode::Tab
+            || key.code == KeyCode::BackTab
+            || (ctrl && key.code == KeyCode::Char('t'))
+        {
+            self.toggle_kind();
             return CreateModalAction::None;
         }
-        if key.code == KeyCode::Esc && self.title_input.mode() == ViMode::Normal {
+        // Down / Up or Ctrl+J / Ctrl+K switches between Title and Initial Markdown Content for Docs
+        if self.kind == FileKind::Doc {
+            if (key.code == KeyCode::Down && self.focus == CreateFieldFocus::Title)
+                || (ctrl && key.code == KeyCode::Char('j'))
+            {
+                self.focus = CreateFieldFocus::MarkdownContent;
+                self.content_input.set_mode(ViMode::Insert);
+                return CreateModalAction::None;
+            }
+            if (key.code == KeyCode::Up
+                && self.focus == CreateFieldFocus::MarkdownContent
+                && self.content_input.cursor().0 == 0)
+                || (ctrl && key.code == KeyCode::Char('k'))
+            {
+                self.focus = CreateFieldFocus::Title;
+                self.title_input.set_mode(ViMode::Insert);
+                return CreateModalAction::None;
+            }
+        }
+
+        if ctrl && key.code == KeyCode::Char('c') {
+            if self.has_draft() {
+                return CreateModalAction::RequestDiscard;
+            }
             self.open = false;
             return CreateModalAction::Cancel;
         }
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.open = false;
-            return CreateModalAction::Cancel;
-        }
-        if key.code == KeyCode::Enter {
-            let title = self.title_input.text().trim().to_string();
-            let kind = self.kind;
-            self.open = false;
-            return CreateModalAction::Create { title, kind };
-        }
-        match self.title_input.handle_key(key) {
-            ViAction::Submit => {
-                let title = self.title_input.text().trim().to_string();
-                let kind = self.kind;
-                self.open = false;
-                CreateModalAction::Create { title, kind }
+
+        match self.focus {
+            CreateFieldFocus::Title => {
+                if key.code == KeyCode::Esc && self.title_input.mode() == ViMode::Normal {
+                    if self.has_draft() {
+                        return CreateModalAction::RequestDiscard;
+                    }
+                    self.open = false;
+                    return CreateModalAction::Cancel;
+                }
+                if key.code == KeyCode::Enter {
+                    return self.submit();
+                }
+                match self.title_input.handle_key(key) {
+                    ViAction::Submit => self.submit(),
+                    ViAction::Escape => {
+                        if self.has_draft() {
+                            CreateModalAction::RequestDiscard
+                        } else {
+                            self.open = false;
+                            CreateModalAction::Cancel
+                        }
+                    }
+                    _ => CreateModalAction::None,
+                }
             }
-            ViAction::Escape => {
-                self.open = false;
-                CreateModalAction::Cancel
+            CreateFieldFocus::MarkdownContent => {
+                if key.code == KeyCode::Esc && self.content_input.mode() == ViMode::Normal {
+                    if self.has_draft() {
+                        return CreateModalAction::RequestDiscard;
+                    }
+                    self.open = false;
+                    return CreateModalAction::Cancel;
+                }
+                match self.content_input.handle_key(key) {
+                    ViAction::Escape => {
+                        if self.has_draft() {
+                            CreateModalAction::RequestDiscard
+                        } else {
+                            self.open = false;
+                            CreateModalAction::Cancel
+                        }
+                    }
+                    _ => CreateModalAction::None,
+                }
             }
-            _ => CreateModalAction::None,
         }
     }
 
@@ -98,26 +205,32 @@ impl CreateFileModal {
         if !self.open {
             return None;
         }
-        let rect = centered_fixed_rect(60, 10, area);
+        let modal_h = if self.kind == FileKind::Doc { 17 } else { 10 };
+        let rect = centered_fixed_rect(68, modal_h, area);
         Clear.render(rect, buf);
         let block = Block::default()
-            .title(" New Google Workspace File ")
+            .title(Span::styled(
+                " New Google Workspace File ",
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(theme::accent_style())
+            .border_style(theme::focused_border_style())
             .style(Style::default().bg(Color::Reset));
         let inner = block.inner(rect);
         block.render(rect, buf);
 
-        if inner.height < 6 || inner.width < 20 {
+        if inner.height < 6 || inner.width < 24 {
             return None;
         }
 
         let doc_style = if self.kind == FileKind::Doc {
             Style::default()
                 .fg(theme::MOCHA_CRUST)
-                .bg(theme::MOCHA_BLUE)
+                .bg(theme::MOCHA_SAPPHIRE)
                 .add_modifier(Modifier::BOLD)
         } else {
             theme::dim_style()
@@ -133,25 +246,93 @@ impl CreateFileModal {
 
         let type_line = Line::from(vec![
             Span::styled("Type:  ", theme::subtext_style()),
-            Span::styled(" 󰈙 Google Doc ", doc_style),
+            Span::styled(" \u{f0219} Google Doc ", doc_style),
             Span::raw("  "),
-            Span::styled(" 󰈛 Google Sheet ", sheet_style),
-            Span::styled("  (Tab to toggle)", theme::dim_style()),
+            Span::styled(" \u{f021b} Google Sheet ", sheet_style),
+            Span::styled("  (Tab / Ctrl+T)", theme::dim_style()),
         ]);
-        Paragraph::new(type_line)
-            .render(Rect::new(inner.x + 1, inner.y + 1, inner.width - 2, 1), buf);
+        Paragraph::new(type_line).render(Rect::new(inner.x + 1, inner.y, inner.width - 2, 1), buf);
 
-        let label = Line::from(Span::styled("Title:", theme::subtext_style()));
-        Paragraph::new(label).render(Rect::new(inner.x + 1, inner.y + 3, inner.width - 2, 1), buf);
+        let title_focused = self.focus == CreateFieldFocus::Title;
+        let title_lbl = Line::from(vec![
+            Span::styled(
+                if title_focused { "▶ " } else { "  " },
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Title:",
+                if title_focused {
+                    Style::default()
+                        .fg(theme::MOCHA_BLUE)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    theme::subtext_style()
+                },
+            ),
+        ]);
+        Paragraph::new(title_lbl)
+            .render(Rect::new(inner.x + 1, inner.y + 2, inner.width - 2, 1), buf);
 
-        let input_rect = Rect::new(inner.x + 1, inner.y + 4, inner.width - 2, 1);
-        let cursor = self.title_input.render(input_rect, buf, true);
+        let title_rect = Rect::new(inner.x + 3, inner.y + 3, inner.width.saturating_sub(4), 1);
+        let mut cursor = self.title_input.render(title_rect, buf, title_focused);
 
-        let hint = Line::from(Span::styled(
-            "Enter: Create in My Drive · Tab: Doc/Sheet · Esc: Cancel",
-            theme::dim_style(),
-        ));
-        Paragraph::new(hint).render(
+        if self.kind == FileKind::Doc && inner.height >= 12 {
+            let content_focused = self.focus == CreateFieldFocus::MarkdownContent;
+            let content_lbl = Line::from(vec![
+                Span::styled(
+                    if content_focused { "▶ " } else { "  " },
+                    Style::default()
+                        .fg(theme::MOCHA_BLUE)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "Initial Markdown Content (optional):",
+                    if content_focused {
+                        Style::default()
+                            .fg(theme::MOCHA_BLUE)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        theme::subtext_style()
+                    },
+                ),
+            ]);
+            Paragraph::new(content_lbl)
+                .render(Rect::new(inner.x + 1, inner.y + 5, inner.width - 2, 1), buf);
+
+            let box_h = inner.height.saturating_sub(8).max(3);
+            let box_rect = Rect::new(
+                inner.x + 2,
+                inner.y + 6,
+                inner.width.saturating_sub(4),
+                box_h,
+            );
+            let content_block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(if content_focused {
+                    theme::focused_border_style()
+                } else {
+                    theme::border_style()
+                })
+                .style(Style::default().bg(Color::Reset));
+            let content_inner = content_block.inner(box_rect);
+            content_block.render(box_rect, buf);
+            let c_cur = self
+                .content_input
+                .render(content_inner, buf, content_focused);
+            if content_focused {
+                cursor = c_cur;
+            }
+        }
+
+        let hint = if self.kind == FileKind::Doc {
+            "Ctrl+S / Enter(Title): Create · ↑/↓: Field · Tab/Ctrl+T: Doc/Sheet · Esc: Cancel"
+        } else {
+            "Ctrl+S / Enter: Create · Tab/Ctrl+T: Doc/Sheet · Esc: Cancel"
+        };
+        Paragraph::new(Line::from(Span::styled(hint, theme::dim_style()))).render(
             Rect::new(
                 inner.x + 1,
                 inner.y + inner.height.saturating_sub(1),
@@ -166,30 +347,35 @@ impl CreateFileModal {
 }
 
 // ---------------------------------------------------------------------------
-// Snooze Modal (`z`)
+// Snooze Modal (`z`) — 1..6 (1d..360d) + z (Indefinite) + u (wake toggle)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnoozeModalAction {
     None,
     Cancel,
-    Snooze(SnoozePreset),
+    Snooze {
+        preset: SnoozePreset,
+        wake_on_updates: bool,
+    },
     Unsnooze,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SnoozeModal {
     pub open: bool,
-    pub file_name: String,
+    pub target_label: String,
     pub is_currently_snoozed: bool,
+    pub do_not_wake_on_updates: bool,
     pub cursor: usize,
 }
 
 impl SnoozeModal {
-    pub fn open_for(&mut self, file_name: impl Into<String>, is_currently_snoozed: bool) {
+    pub fn open_for(&mut self, target_label: impl Into<String>, is_currently_snoozed: bool) {
         self.open = true;
-        self.file_name = file_name.into();
+        self.target_label = target_label.into();
         self.is_currently_snoozed = is_currently_snoozed;
+        self.do_not_wake_on_updates = false;
         self.cursor = 0;
     }
 
@@ -205,6 +391,7 @@ impl SnoozeModal {
         if !self.open {
             return SnoozeModalAction::None;
         }
+        let wake_on_updates = !self.do_not_wake_on_updates;
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.open = false;
@@ -224,26 +411,70 @@ impl SnoozeModal {
                 }
                 SnoozeModalAction::None
             }
+            KeyCode::Char('u') => {
+                self.do_not_wake_on_updates = !self.do_not_wake_on_updates;
+                SnoozeModalAction::None
+            }
             KeyCode::Char('1') => {
                 self.open = false;
-                SnoozeModalAction::Snooze(SnoozePreset::OneHour)
+                SnoozeModalAction::Snooze {
+                    preset: SnoozePreset::OneDay,
+                    wake_on_updates,
+                }
             }
             KeyCode::Char('2') => {
                 self.open = false;
-                SnoozeModalAction::Snooze(SnoozePreset::TomorrowMorning)
+                SnoozeModalAction::Snooze {
+                    preset: SnoozePreset::ThreeDays,
+                    wake_on_updates,
+                }
             }
             KeyCode::Char('3') => {
                 self.open = false;
-                SnoozeModalAction::Snooze(SnoozePreset::NextWeek)
+                SnoozeModalAction::Snooze {
+                    preset: SnoozePreset::SevenDays,
+                    wake_on_updates,
+                }
             }
-            KeyCode::Char('u') if self.is_currently_snoozed => {
+            KeyCode::Char('4') => {
+                self.open = false;
+                SnoozeModalAction::Snooze {
+                    preset: SnoozePreset::ThirtyDays,
+                    wake_on_updates,
+                }
+            }
+            KeyCode::Char('5') => {
+                self.open = false;
+                SnoozeModalAction::Snooze {
+                    preset: SnoozePreset::OneHundredTwentyDays,
+                    wake_on_updates,
+                }
+            }
+            KeyCode::Char('6') => {
+                self.open = false;
+                SnoozeModalAction::Snooze {
+                    preset: SnoozePreset::ThreeHundredSixtyDays,
+                    wake_on_updates,
+                }
+            }
+            KeyCode::Char('z') => {
+                self.open = false;
+                SnoozeModalAction::Snooze {
+                    preset: SnoozePreset::Indefinite,
+                    wake_on_updates,
+                }
+            }
+            KeyCode::Char('x') if self.is_currently_snoozed => {
                 self.open = false;
                 SnoozeModalAction::Unsnooze
             }
             KeyCode::Enter => {
                 self.open = false;
                 if let Some(&preset) = SnoozePreset::ALL.get(self.cursor) {
-                    SnoozeModalAction::Snooze(preset)
+                    SnoozeModalAction::Snooze {
+                        preset,
+                        wake_on_updates,
+                    }
                 } else {
                     SnoozeModalAction::Unsnooze
                 }
@@ -256,27 +487,32 @@ impl SnoozeModal {
         if !self.open {
             return;
         }
-        let height = 7 + self.option_count() as u16;
-        let rect = centered_fixed_rect(52, height, area);
+        let height = 9 + self.option_count() as u16;
+        let rect = centered_fixed_rect(56, height, area);
         Clear.render(rect, buf);
         let block = Block::default()
-            .title(" Snooze File ")
+            .title(Span::styled(
+                " \u{f017} Snooze ",
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(theme::warning_style())
+            .border_style(theme::focused_border_style())
             .style(Style::default().bg(Color::Reset));
         let inner = block.inner(rect);
         block.render(rect, buf);
 
-        if inner.height < 4 || inner.width < 16 {
+        if inner.height < 6 || inner.width < 20 {
             return;
         }
 
         let header = Line::from(vec![
-            Span::styled("File: ", theme::dim_style()),
+            Span::styled("Target: ", theme::dim_style()),
             Span::styled(
-                self.file_name.clone(),
+                self.target_label.clone(),
                 theme::text_style().add_modifier(Modifier::BOLD),
             ),
         ]);
@@ -285,25 +521,38 @@ impl SnoozeModal {
         let mut row_y = inner.y + 2;
         for (idx, preset) in SnoozePreset::ALL.iter().enumerate() {
             let selected = self.cursor == idx;
+            let bg = if selected {
+                theme::MOCHA_SURFACE0
+            } else {
+                Color::Reset
+            };
             let style = if selected {
                 Style::default()
                     .fg(theme::MOCHA_TEXT)
-                    .bg(theme::TINT_SELECTION_BG)
+                    .bg(bg)
                     .add_modifier(Modifier::BOLD)
             } else {
-                theme::text_style()
+                theme::text_style().bg(bg)
             };
             let line = Line::from(vec![
-                Span::styled(if selected { "▸ " } else { "  " }, theme::accent_style()),
-                Span::styled(format!("[{}] ", idx + 1), theme::warning_style()),
+                Span::styled(
+                    if selected { "▶ " } else { "  " },
+                    Style::default()
+                        .fg(theme::MOCHA_BLUE)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("[{}] ", preset.hotkey()),
+                    Style::default()
+                        .fg(theme::MOCHA_YELLOW)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(preset.label(), style),
             ]);
             Paragraph::new(line)
-                .style(if selected {
-                    Style::default().bg(theme::TINT_SELECTION_BG)
-                } else {
-                    Style::default()
-                })
+                .style(Style::default().bg(bg))
                 .render(Rect::new(inner.x + 1, row_y, inner.width - 2, 1), buf);
             row_y += 1;
         }
@@ -311,22 +560,60 @@ impl SnoozeModal {
         if self.is_currently_snoozed {
             let idx = SnoozePreset::ALL.len();
             let selected = self.cursor == idx;
+            let bg = if selected {
+                theme::MOCHA_SURFACE0
+            } else {
+                Color::Reset
+            };
             let line = Line::from(vec![
-                Span::styled(if selected { "▸ " } else { "  " }, theme::accent_style()),
-                Span::styled("[u] ", theme::success_style()),
-                Span::styled("Unsnooze now", theme::text_style()),
+                Span::styled(
+                    if selected { "▶ " } else { "  " },
+                    Style::default()
+                        .fg(theme::MOCHA_BLUE)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("[x] ", theme::success_style().bg(bg)),
+                Span::styled("Unsnooze now", theme::text_style().bg(bg)),
             ]);
             Paragraph::new(line)
-                .style(if selected {
-                    Style::default().bg(theme::TINT_SELECTION_BG)
-                } else {
+                .style(Style::default().bg(bg))
+                .render(Rect::new(inner.x + 1, row_y, inner.width - 2, 1), buf);
+            row_y += 1;
+        }
+
+        // `[ ] Do not wake on updates` toggle (`u`)
+        row_y += 1;
+        if row_y < inner.y + inner.height.saturating_sub(1) {
+            let checkbox = if self.do_not_wake_on_updates {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let cb_color = if self.do_not_wake_on_updates {
+                theme::MOCHA_PEACH
+            } else {
+                theme::MOCHA_SUBTEXT0
+            };
+            let toggle_line = Line::from(vec![
+                Span::styled(
+                    "  [u] ",
                     Style::default()
-                })
+                        .fg(theme::MOCHA_BLUE)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{checkbox} "),
+                    Style::default().fg(cb_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("Do not wake on updates", theme::text_style()),
+            ]);
+            Paragraph::new(toggle_line)
                 .render(Rect::new(inner.x + 1, row_y, inner.width - 2, 1), buf);
         }
 
         let hint = Line::from(Span::styled(
-            "Enter / 1-3: Select · j/k: Move · Esc: Cancel",
+            "1-6 / z(∞) / Enter: Snooze · u: Wake toggle · Esc: Cancel",
             theme::dim_style(),
         ));
         Paragraph::new(hint).render(
@@ -357,6 +644,7 @@ pub enum PromptPurpose {
 pub enum TextPromptAction {
     None,
     Cancel,
+    RequestDiscard,
     Submit {
         purpose: PromptPurpose,
         value: String,
@@ -368,6 +656,7 @@ pub struct TextPromptModal {
     pub open: bool,
     pub title: String,
     pub purpose: PromptPurpose,
+    pub initial_value: String,
     pub input: ViInput,
 }
 
@@ -377,6 +666,7 @@ impl Default for TextPromptModal {
             open: false,
             title: String::new(),
             purpose: PromptPurpose::DocLink,
+            initial_value: String::new(),
             input: ViInput::new(false, ViMode::Insert),
         }
     }
@@ -393,6 +683,7 @@ impl TextPromptModal {
         self.open = true;
         self.title = title.into();
         self.purpose = purpose;
+        self.initial_value = initial.to_string();
         self.input = ViInput::new(false, ViMode::Insert).with_placeholder(placeholder);
         if !initial.is_empty() {
             self.input.set_text(initial);
@@ -400,15 +691,31 @@ impl TextPromptModal {
         }
     }
 
+    pub fn close(&mut self) {
+        self.open = false;
+        self.input.clear();
+    }
+
+    pub fn has_draft(&self) -> bool {
+        let cur = self.input.text();
+        !cur.trim().is_empty() && cur != self.initial_value
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> TextPromptAction {
         if !self.open {
             return TextPromptAction::None;
         }
         if key.code == KeyCode::Esc && self.input.mode() == ViMode::Normal {
+            if self.has_draft() {
+                return TextPromptAction::RequestDiscard;
+            }
             self.open = false;
             return TextPromptAction::Cancel;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.has_draft() {
+                return TextPromptAction::RequestDiscard;
+            }
             self.open = false;
             return TextPromptAction::Cancel;
         }
@@ -426,8 +733,12 @@ impl TextPromptModal {
                 TextPromptAction::Submit { purpose, value }
             }
             ViAction::Escape => {
-                self.open = false;
-                TextPromptAction::Cancel
+                if self.has_draft() {
+                    TextPromptAction::RequestDiscard
+                } else {
+                    self.open = false;
+                    TextPromptAction::Cancel
+                }
             }
             _ => TextPromptAction::None,
         }
@@ -440,11 +751,16 @@ impl TextPromptModal {
         let rect = centered_fixed_rect(62, 7, area);
         Clear.render(rect, buf);
         let block = Block::default()
-            .title(format!(" {} ", self.title))
+            .title(Span::styled(
+                format!(" {} ", self.title),
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(theme::accent_style())
+            .border_style(theme::focused_border_style())
             .style(Style::default().bg(Color::Reset));
         let inner = block.inner(rect);
         block.render(rect, buf);
@@ -523,7 +839,12 @@ impl ConflictModal {
         let rect = centered_fixed_rect(66, h, area);
         Clear.render(rect, buf);
         let block = Block::default()
-            .title(" Revision Conflict Detected ")
+            .title(Span::styled(
+                " Revision Conflict Detected ",
+                Style::default()
+                    .fg(theme::MOCHA_RED)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -548,7 +869,7 @@ impl ConflictModal {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "[R] Reload latest remote   [F] Force-save local over latest   [Esc] Keep editing",
-            theme::accent_style(),
+            Style::default().fg(theme::MOCHA_BLUE),
         )));
 
         Paragraph::new(lines).render(
@@ -663,7 +984,12 @@ impl ApiErrorModal {
         let rect = centered_fixed_rect(76, 15, area);
         Clear.render(rect, buf);
         let block = Block::default()
-            .title(format!(" {} ", self.title))
+            .title(Span::styled(
+                format!(" {} ", self.title),
+                Style::default()
+                    .fg(theme::MOCHA_RED)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -688,7 +1014,8 @@ impl ApiErrorModal {
                 Span::styled("  Enable / Console Link: ", theme::subtext_style()),
                 Span::styled(
                     url.clone(),
-                    theme::accent_style()
+                    Style::default()
+                        .fg(theme::MOCHA_BLUE)
                         .add_modifier(Modifier::UNDERLINED)
                         .underline_color(tag),
                 ),
@@ -702,35 +1029,26 @@ impl ApiErrorModal {
             hints.push("[y] Copy URL");
         }
         if self.needs_login {
-            hints.push("[L] Re-authenticate (add scopes)");
+            hints.push("[L] Re-authenticate");
         }
         if self.can_retry {
             hints.push("[r] Retry");
         }
         hints.push("[Esc] Close");
 
-        Paragraph::new(lines)
-            .wrap(ratatui::widgets::Wrap { trim: false })
-            .render(
-                Rect::new(
-                    inner.x + 1,
-                    inner.y + 1,
-                    inner.width.saturating_sub(2),
-                    inner.height.saturating_sub(3),
-                ),
-                buf,
-            );
-
-        Paragraph::new(Line::from(Span::styled(
+        lines.push(Line::from(Span::styled(
             hints.join("  ·  "),
-            theme::accent_style(),
-        )))
-        .render(
+            Style::default()
+                .fg(theme::MOCHA_BLUE)
+                .add_modifier(Modifier::BOLD),
+        )));
+
+        Paragraph::new(lines).wrap(Wrap { trim: false }).render(
             Rect::new(
                 inner.x + 1,
-                inner.y + inner.height.saturating_sub(1),
+                inner.y,
                 inner.width.saturating_sub(2),
-                1,
+                inner.height,
             ),
             buf,
         );

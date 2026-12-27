@@ -89,6 +89,7 @@ pub struct LaunchTarget {
     pub file_id: String,
     pub hint: TargetHint,
     pub gid: Option<i64>,
+    pub doc_tab_id: Option<String>,
 }
 
 impl Cli {
@@ -151,8 +152,9 @@ pub fn parse_workspace_target(input: &str) -> Option<LaunchTarget> {
             .map(|s| s.filter(|p| !p.is_empty()).collect())
             .unwrap_or_default();
 
-        // Extract gid from fragment (`#gid=123`) or query (`?gid=123`)
+        // Extract gid from fragment (`#gid=123`) or query (`?gid=123`) and `?tab=t.X`
         let gid = extract_gid_from_url(&url);
+        let doc_tab_id = extract_doc_tab_from_url(&url);
 
         if host.contains("docs.google.com") {
             // /document/d/<id>/... or /document/u/0/d/<id>/...
@@ -170,6 +172,7 @@ pub fn parse_workspace_target(input: &str) -> Option<LaunchTarget> {
                             file_id: id.to_string(),
                             hint,
                             gid,
+                            doc_tab_id,
                         });
                     }
                 }
@@ -184,6 +187,7 @@ pub fn parse_workspace_target(input: &str) -> Option<LaunchTarget> {
                             file_id: id.to_string(),
                             hint: TargetHint::Auto,
                             gid,
+                            doc_tab_id,
                         });
                     }
                 }
@@ -194,6 +198,7 @@ pub fn parse_workspace_target(input: &str) -> Option<LaunchTarget> {
                         file_id: v.into_owned(),
                         hint: TargetHint::Auto,
                         gid,
+                        doc_tab_id,
                     });
                 }
             }
@@ -206,6 +211,7 @@ pub fn parse_workspace_target(input: &str) -> Option<LaunchTarget> {
             file_id: trimmed.to_string(),
             hint: TargetHint::Auto,
             gid: None,
+            doc_tab_id: None,
         });
     }
 
@@ -232,6 +238,28 @@ fn extract_gid_from_url(url: &Url) -> Option<i64> {
     None
 }
 
+fn extract_doc_tab_from_url(url: &Url) -> Option<String> {
+    for (k, v) in url.query_pairs() {
+        if k == "tab" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(frag) = url.fragment() {
+        for part in frag.split('&') {
+            if let Some(val) = part.strip_prefix("tab=") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn is_plausible_file_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 200
@@ -252,6 +280,13 @@ mod tests {
         assert_eq!(target.file_id, "1AbCdEfGhIjKlMnOpQrStUvWxYz_0123");
         assert_eq!(target.hint, TargetHint::Doc);
         assert_eq!(target.gid, None);
+        assert_eq!(target.doc_tab_id.as_deref(), Some("t.0"));
+
+        let target2 = parse_workspace_target(
+            "https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz_0123/edit?tab=t.abc99#heading=h.1",
+        )
+        .unwrap();
+        assert_eq!(target2.doc_tab_id.as_deref(), Some("t.abc99"));
     }
 
     #[test]

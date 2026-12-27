@@ -455,6 +455,30 @@ impl DriveClient {
         email: Option<&str>,
         send_notification: bool,
     ) -> Result<DrivePermission> {
+        self.create_permission_with_options(
+            file_id,
+            perm_type,
+            role,
+            email,
+            None,
+            None,
+            send_notification,
+        )
+        .await
+    }
+
+    /// `POST /drive/v3/files/{fileId}/permissions` with optional `domain` and `allowFileDiscovery`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_permission_with_options(
+        &self,
+        file_id: &str,
+        perm_type: &str,
+        role: &str,
+        email: Option<&str>,
+        domain: Option<&str>,
+        allow_file_discovery: Option<bool>,
+        send_notification: bool,
+    ) -> Result<DrivePermission> {
         let auth = self.bearer().await?;
         let mut body_json = json!({
             "type": perm_type,
@@ -462,6 +486,12 @@ impl DriveClient {
         });
         if let Some(addr) = email.map(str::trim).filter(|s| !s.is_empty()) {
             body_json["emailAddress"] = json!(addr);
+        }
+        if let Some(dom) = domain.map(str::trim).filter(|s| !s.is_empty()) {
+            body_json["domain"] = json!(dom);
+        }
+        if let Some(discover) = allow_file_discovery {
+            body_json["allowFileDiscovery"] = json!(discover);
         }
         let mut params = vec![
             (
@@ -500,7 +530,23 @@ impl DriveClient {
         permission_id: &str,
         role: &str,
     ) -> Result<DrivePermission> {
+        self.update_permission_with_options(file_id, permission_id, role, None)
+            .await
+    }
+
+    /// `PATCH /drive/v3/files/{fileId}/permissions/{permissionId}` with optional `allowFileDiscovery`.
+    pub async fn update_permission_with_options(
+        &self,
+        file_id: &str,
+        permission_id: &str,
+        role: &str,
+        allow_file_discovery: Option<bool>,
+    ) -> Result<DrivePermission> {
         let auth = self.bearer().await?;
+        let mut payload = json!({ "role": role });
+        if let Some(discover) = allow_file_discovery {
+            payload["allowFileDiscovery"] = json!(discover);
+        }
         let resp = self
             .http
             .patch(format!(
@@ -514,7 +560,7 @@ impl DriveClient {
                 ),
                 ("supportsAllDrives", "true"),
             ])
-            .json(&json!({ "role": role }))
+            .json(&payload)
             .send()
             .await
             .context("Drive permissions.update request failed")?;

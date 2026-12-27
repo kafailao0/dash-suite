@@ -83,6 +83,25 @@ impl Toast {
             ToastLevel::Error => theme::error_style(),
         }
     }
+
+    /// Nerd Font status icon prefix corresponding to the toast's severity level.
+    pub fn icon(&self) -> &'static str {
+        match self.level {
+            ToastLevel::Success => "\u{f00c}",
+            ToastLevel::Warning | ToastLevel::Error => "\u{f071}",
+            ToastLevel::Info => "\u{f05a}",
+        }
+    }
+
+    /// Message prefixed with its severity icon (unless already prefixed).
+    pub fn formatted_message(&self) -> String {
+        let icon = self.icon();
+        if self.message.starts_with(icon) {
+            self.message.clone()
+        } else {
+            format!("{icon} {}", self.message)
+        }
+    }
 }
 
 /// A single context-sensitive key hint rendered in Row 2 of the footer.
@@ -139,6 +158,8 @@ pub struct FooterModel {
     pub summary: String,
     /// Number of currently selected items; rendered only when `> 0`.
     pub selected_count: usize,
+    /// Number of currently marked items (`● N marked`); rendered only when `> 0`.
+    pub marked_count: usize,
     /// Optional transient toast; hidden automatically once expired.
     pub toast: Option<Toast>,
     /// Optional right-aligned metadata text on Row 1 (e.g., `"synced just now "`).
@@ -157,6 +178,7 @@ impl Default for FooterModel {
             sync_label: None,
             summary: String::new(),
             selected_count: 0,
+            marked_count: 0,
             toast: None,
             right_text: None,
             hints: Vec::new(),
@@ -310,9 +332,26 @@ impl DynamicFooter<'_> {
                     selected_style,
                 ));
             }
+            if self.model.marked_count > 0 {
+                left_spans.push(Span::styled("  ·  ", muted));
+                left_spans.push(Span::styled(
+                    format!("● {} marked", self.model.marked_count),
+                    selected_style,
+                ));
+            }
             right_toast = active_toast;
         } else if let Some(toast) = active_toast {
-            left_spans.push(Span::styled(format!(" {}", toast.message), toast.style()));
+            left_spans.push(Span::styled(
+                format!(" {}", toast.formatted_message()),
+                toast.style(),
+            ));
+            if self.model.marked_count > 0 {
+                left_spans.push(Span::styled("  ·  ", muted));
+                left_spans.push(Span::styled(
+                    format!("● {} marked", self.model.marked_count),
+                    selected_style,
+                ));
+            }
         } else {
             if !self.model.summary.is_empty() {
                 left_spans.push(Span::styled(format!(" {}", self.model.summary), muted));
@@ -328,6 +367,17 @@ impl DynamicFooter<'_> {
                     selected_style,
                 ));
             }
+            if self.model.marked_count > 0 {
+                if !self.model.summary.is_empty() || self.model.selected_count > 0 {
+                    left_spans.push(Span::styled("  ·  ", muted));
+                } else {
+                    left_spans.push(Span::raw(" "));
+                }
+                left_spans.push(Span::styled(
+                    format!("● {} marked", self.model.marked_count),
+                    selected_style,
+                ));
+            }
         }
 
         let left_line = Line::from(left_spans);
@@ -339,10 +389,11 @@ impl DynamicFooter<'_> {
         // Render right-aligned toast (when syncing) or right_text if space allows without collision
         let max_w = usize::from(area.width);
         if let Some(toast) = right_toast {
-            let toast_w = toast.message.width();
+            let formatted = toast.formatted_message();
+            let toast_w = formatted.width();
             if toast_w > 0 && max_w > left_width + 2 {
                 let avail = max_w - left_width - 2;
-                let display_msg = truncate_to_width(&toast.message, avail);
+                let display_msg = truncate_to_width(&formatted, avail);
                 let msg_w = display_msg.width();
                 let start_x = area.x + area.width.saturating_sub(msg_w as u16);
                 let toast_line = Line::from(Span::styled(display_msg, toast.style()));

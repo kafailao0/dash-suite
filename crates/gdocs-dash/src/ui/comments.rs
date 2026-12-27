@@ -91,7 +91,7 @@ pub fn render_comments_sidebar(
     now: DateTime<Utc>,
 ) {
     let border_style = if focused {
-        theme::accent_style()
+        theme::focused_border_style()
     } else {
         theme::border_style()
     };
@@ -302,6 +302,7 @@ pub enum CommentModalKind {
 pub enum CommentModalAction {
     None,
     Cancel,
+    RequestDiscard,
     Submit {
         kind: CommentModalKind,
         content: String,
@@ -349,6 +350,11 @@ impl CommentComposerModal {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.input.clear();
+    }
+
+    pub fn has_draft(&self) -> bool {
+        !self.input.text().trim().is_empty()
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> CommentModalAction {
@@ -370,14 +376,21 @@ impl CommentComposerModal {
         }
 
         if key.code == KeyCode::Esc && self.input.mode() == ViMode::Normal {
+            if self.has_draft() {
+                return CommentModalAction::RequestDiscard;
+            }
             self.open = false;
             return CommentModalAction::Cancel;
         }
 
         match self.input.handle_key(key) {
             ViAction::Escape => {
-                self.open = false;
-                CommentModalAction::Cancel
+                if self.has_draft() {
+                    CommentModalAction::RequestDiscard
+                } else {
+                    self.open = false;
+                    CommentModalAction::Cancel
+                }
             }
             _ => CommentModalAction::None,
         }
@@ -407,11 +420,16 @@ impl CommentComposerModal {
         title: &str,
     ) -> Option<(u16, u16)> {
         let block = Block::default()
-            .title(title.to_string())
+            .title(Span::styled(
+                title.to_string(),
+                Style::default()
+                    .fg(theme::MOCHA_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(theme::accent_style())
+            .border_style(theme::focused_border_style())
             .style(Style::default().bg(Color::Reset));
         let inner = block.inner(rect);
         block.render(rect, buf);

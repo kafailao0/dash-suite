@@ -209,13 +209,13 @@ pub fn render_login_modal(
         .title(Span::styled(
             spec.title,
             Style::default()
-                .fg(theme::MOCHA_MAUVE)
+                .fg(theme::MOCHA_BLUE)
                 .bg(Color::Reset)
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::MOCHA_LAVENDER).bg(Color::Reset))
+        .border_style(Style::default().fg(theme::MOCHA_BLUE).bg(Color::Reset))
         .style(theme::modal_bg_style());
     let inner = block.inner(popup);
     block.render(popup, buf);
@@ -293,7 +293,7 @@ pub fn render_login_modal(
         let indicator = if is_focused { "▸ " } else { "  " };
         let indicator_style = if is_focused {
             Style::default()
-                .fg(theme::MOCHA_LAVENDER)
+                .fg(theme::MOCHA_BLUE)
                 .bg(Color::Reset)
                 .add_modifier(Modifier::BOLD)
         } else {
@@ -328,7 +328,7 @@ pub fn render_login_modal(
         let box_w_usize = usize::from(box_w);
         if box_w_usize >= 4 {
             let bracket_style = if is_focused {
-                Style::default().fg(theme::MOCHA_LAVENDER).bg(Color::Reset)
+                Style::default().fg(theme::MOCHA_BLUE).bg(Color::Reset)
             } else {
                 Style::default().fg(theme::MOCHA_SURFACE2).bg(Color::Reset)
             };

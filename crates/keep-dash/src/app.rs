@@ -1351,7 +1351,9 @@ impl App {
 
         if self.link_picker.open {
             match self.link_picker.handle_key(key) {
-                LinkPickerAction::Open(url) => {
+                LinkPickerAction::Open(url)
+                | LinkPickerAction::OpenInBrowser(url)
+                | LinkPickerAction::OpenNewTab(url) => {
                     match open_url(&url, self.config.open_command.as_deref()) {
                         OpenUrlStatus::Opened { command } => {
                             self.footer.toast =
