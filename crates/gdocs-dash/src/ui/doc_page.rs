@@ -642,6 +642,7 @@ impl DocPageState {
 }
 
 /// Render the full `DocPage` (top bar + sticky breadcrumb + body + collapsible comments sidebar).
+/// Returns visible inline image slots `(object_id, inner_canvas_rect)` for optional Kitty graphics placement.
 pub fn render_doc_page(
     area: Rect,
     buf: &mut Buffer,
@@ -649,9 +650,10 @@ pub fn render_doc_page(
     me: Option<&DriveUser>,
     now: DateTime<Utc>,
     hyperlinks: &mut HyperlinkRegistry,
-) {
+) -> Vec<(String, Rect)> {
+    let mut visible_images = Vec::new();
     if area.height < 5 || area.width < 24 {
-        return;
+        return visible_images;
     }
 
     let has_multi_tabs = state.doc.tabs.len() > 1;
@@ -702,6 +704,28 @@ pub fn render_doc_page(
     render_doc_header(v_chunks[0], buf, state);
     render_doc_body(body_area, buf, state);
 
+    // Collect visible inline image canvas rectangles inside the body viewport
+    if !state.outline_modal.open && view_h > 2 {
+        let inner_x = body_area.x + 4;
+        let inner_y = body_area.y + 1;
+        let max_img_w = body_area.width.saturating_sub(8).min(50);
+        for (obj_id, &(start_line, slot_h)) in &state.rendered.image_slots {
+            // Leave top border + title row (lines 0..2) and bottom border (last line) intact
+            let img_top_line = start_line + 2;
+            let img_rows = slot_h.saturating_sub(3);
+            if img_rows >= 2
+                && img_top_line >= state.scroll
+                && img_top_line + img_rows <= state.scroll + view_h
+            {
+                let screen_y = inner_y + (img_top_line - state.scroll) as u16;
+                visible_images.push((
+                    obj_id.clone(),
+                    Rect::new(inner_x, screen_y, max_img_w, img_rows as u16),
+                ));
+            }
+        }
+    }
+
     if let Some(sb_rect) = sidebar_area {
         render_comments_sidebar(
             sb_rect,
@@ -720,6 +744,8 @@ pub fn render_doc_page(
     if state.outline_modal.open {
         state.outline_modal.render(area, buf, state.active_tab);
     }
+
+    visible_images
 }
 
 fn render_doc_header(area: Rect, buf: &mut Buffer, state: &DocPageState) {

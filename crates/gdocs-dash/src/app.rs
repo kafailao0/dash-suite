@@ -1,6 +1,6 @@
 //! Main async application controller, event loop, background workers, and terminal lifecycle.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -23,9 +23,10 @@ use dash_ui::modals::{
     LinkPickerModal, OpenUrlStatus, EXIT_CODE_RESTART,
 };
 use dash_ui::terminal::{
-    clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, copy_to_clipboard,
-    delete_kitty_images, emit_osc8_overlay_with_cursor, restore_terminal, set_pin_icon,
-    set_window_title, HyperlinkRegistry,
+    clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, compute_image_cell_size,
+    copy_to_clipboard, delete_kitty_images, emit_kitty_placements, emit_osc8_overlay_with_cursor,
+    encode_kitty_transmit_png, is_kitty, query_terminal_cell_size, restore_terminal, set_pin_icon,
+    set_window_title, HyperlinkRegistry, KittyPlacement,
 };
 use dash_ui::theme::{self, ThemeMode, ThemeWatcher};
 use dash_ui::vi_input::{emit_cursor_shape, ViAction, ViInput, ViMode};
@@ -48,8 +49,8 @@ use crate::docs::editor::{DocEditorAction, DocEditorState};
 use crate::model::doc::GoogleDocument;
 use crate::model::sheet::{GoogleSpreadsheet, GridData};
 use crate::model::{
-    DashboardTab, DriveAbout, DriveCapabilities, DriveComment, DriveFile, DriveUser, FileKind,
-    TypeFilter, MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET,
+    DashboardTab, DriveAbout, DriveCapabilities, DriveComment, DriveFile, DrivePermission,
+    DriveUser, FileKind, TypeFilter, MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET,
 };
 use crate::sheets::editor::{CellCommitMove, CellEditorAction};
 use crate::sheets::grid::{WorkbookState, SHEET_CHUNK_ROWS};
@@ -59,11 +60,13 @@ use crate::ui::dashboard::{build_triage_rows, render_dashboard, DashboardRow, Da
 use crate::ui::doc_page::{
     render_doc_page, DocPageState, DocPaneMode, DocVisualMode, OutlineModalAction,
 };
+use crate::ui::images::{decode_and_normalize_png, ImageZoomModal, LoadedDocImage};
 use crate::ui::login::{AuthSessionStatus, LoginModal, LoginModalAction, LoginStep};
 use crate::ui::modals::{
     ConflictAction, ConflictModal, CreateFileModal, CreateModalAction, PromptPurpose, SnoozeModal,
     SnoozeModalAction, TextPromptAction, TextPromptModal,
 };
+use crate::ui::sharing::{SharingAction, SharingModal};
 use crate::ui::sheet_page::{render_sheet_page, SheetPageState, SheetPaneMode};
 
 /// Material Design document glyph for pinned tabs.
@@ -163,6 +166,20 @@ enum BgEvent {
         file_id: String,
         reload_needed: bool,
     },
+    ImageLoaded {
+        object_id: String,
+        png_bytes: Vec<u8>,
+        width_px: u32,
+        height_px: u32,
+    },
+    PermissionsLoaded {
+        file_id: String,
+        permissions: Vec<DrivePermission>,
+    },
+    PermissionMutated {
+        file_id: String,
+        message: String,
+    },
     ChangesDetected {
         new_token: String,
         changed_ids: Vec<String>,
@@ -210,6 +227,11 @@ pub struct App {
     text_prompt: TextPromptModal,
     conflict_modal: ConflictModal,
     pending_conflict_doc: Option<(GoogleDocument, Vec<u8>)>,
+    sharing_modal: SharingModal,
+    image_zoom_modal: ImageZoomModal,
+    loaded_images: HashMap<String, LoadedDocImage>,
+    next_kitty_image_id: u32,
+    last_kitty_placements: Vec<KittyPlacement>,
     link_picker: LinkPickerModal,
     login_modal: LoginModal,
     help_modal: HelpModal,
@@ -285,6 +307,11 @@ impl App {
             text_prompt: TextPromptModal::default(),
             conflict_modal: ConflictModal::default(),
             pending_conflict_doc: None,
+            sharing_modal: SharingModal::default(),
+            image_zoom_modal: ImageZoomModal::default(),
+            loaded_images: HashMap::new(),
+            next_kitty_image_id: 1,
+            last_kitty_placements: Vec::new(),
             link_picker: LinkPickerModal::default(),
             login_modal: LoginModal::default(),
             help_modal: HelpModal::new(dashboard_help_sections()),
@@ -788,8 +815,74 @@ impl App {
         );
         let me = self.current_user().cloned();
         page.recompute_comment_views(me.as_ref());
+        let doc_images: Vec<(String, Option<String>)> = page
+            .doc
+            .tabs
+            .iter()
+            .flat_map(|t| t.images.iter())
+            .map(|img| (img.object_id.clone(), img.content_uri.clone()))
+            .collect();
         self.help_modal = HelpModal::new(doc_help_sections());
         self.active_view = ActiveView::Doc(Box::new(page));
+        self.hydrate_doc_images(doc_images);
+    }
+
+    fn hydrate_doc_images(&mut self, images: Vec<(String, Option<String>)>) {
+        for (object_id, content_uri) in images {
+            if self.loaded_images.contains_key(&object_id) {
+                continue;
+            }
+            if let Some(raw) = self.cache.read_image(&object_id) {
+                if let Ok((png_bytes, width_px, height_px)) = decode_and_normalize_png(&raw) {
+                    let kitty_id = self.next_kitty_image_id;
+                    self.next_kitty_image_id = self.next_kitty_image_id.wrapping_add(1).max(1);
+                    self.loaded_images.insert(
+                        object_id.clone(),
+                        LoadedDocImage {
+                            object_id,
+                            kitty_id,
+                            png_bytes,
+                            width_px,
+                            height_px,
+                            transmitted: false,
+                        },
+                    );
+                    continue;
+                }
+            }
+            if self.offline {
+                continue;
+            }
+            let Some(uri) = content_uri else {
+                continue;
+            };
+            let Some(clients) = self.clients.clone() else {
+                continue;
+            };
+            let cache = self.cache.clone();
+            let tx = self.bg_tx.clone();
+            tokio::spawn(async move {
+                let http = clients.drive.http_client().clone();
+                if let Ok(resp) = http.get(&uri).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            let raw = bytes.to_vec();
+                            let _ = cache.write_image(&object_id, &raw);
+                            if let Ok((png_bytes, width_px, height_px)) =
+                                decode_and_normalize_png(&raw)
+                            {
+                                let _ = tx.send(BgEvent::ImageLoaded {
+                                    object_id,
+                                    png_bytes,
+                                    width_px,
+                                    height_px,
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     fn open_sheet_with_payload(
@@ -1146,6 +1239,45 @@ impl App {
                     self.spawn_fetch_sheet(f, gid);
                 }
             }
+            BgEvent::ImageLoaded {
+                object_id,
+                png_bytes,
+                width_px,
+                height_px,
+            } => {
+                let kitty_id = self.next_kitty_image_id;
+                self.next_kitty_image_id = self.next_kitty_image_id.wrapping_add(1).max(1);
+                self.loaded_images.insert(
+                    object_id.clone(),
+                    LoadedDocImage {
+                        object_id,
+                        kitty_id,
+                        png_bytes,
+                        width_px,
+                        height_px,
+                        transmitted: false,
+                    },
+                );
+            }
+            BgEvent::PermissionsLoaded {
+                file_id,
+                permissions,
+            } => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                if self
+                    .sharing_modal
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.id == file_id)
+                {
+                    self.sharing_modal.set_permissions(permissions);
+                }
+            }
+            BgEvent::PermissionMutated { file_id, message } => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                self.toast_success(message);
+                self.spawn_fetch_permissions(file_id);
+            }
             BgEvent::ChangesDetected {
                 new_token,
                 changed_ids,
@@ -1209,6 +1341,8 @@ impl App {
         if self.login_modal.open {
             let action = self.login_modal.handle_paste(pasted);
             self.apply_login_action(action);
+        } else if self.sharing_modal.open && self.sharing_modal.adding {
+            self.sharing_modal.email_input.insert_str(pasted.trim());
         } else if self.comment_modal.open {
             self.comment_modal.input.insert_str(pasted);
         } else if self.text_prompt.open {
@@ -1266,6 +1400,8 @@ impl App {
             || self.comment_modal.open
             || self.text_prompt.open
             || self.conflict_modal.open
+            || self.sharing_modal.open
+            || self.image_zoom_modal.open
             || self.link_picker.open
             || self.help_modal.open
             || self.exit_modal.open
@@ -1299,6 +1435,17 @@ impl App {
 
         if self.help_modal.open {
             self.help_modal.handle_key(key);
+            return None;
+        }
+
+        if self.image_zoom_modal.open {
+            self.image_zoom_modal.handle_key(key);
+            return None;
+        }
+
+        if self.sharing_modal.open {
+            let action = self.sharing_modal.handle_key(key);
+            self.apply_sharing_action(action);
             return None;
         }
 
@@ -1917,6 +2064,28 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('z') | KeyCode::Char('Z') if !in_comments => {
+                if let ActiveView::Doc(doc) = &self.active_view {
+                    if let Some(tab) = doc.doc.tabs.get(doc.active_tab) {
+                        if tab.images.is_empty() {
+                            self.toast_info("No embedded images in this tab");
+                        } else {
+                            let cur_obj = doc
+                                .rendered
+                                .lines
+                                .get(doc.cursor_line)
+                                .and_then(|l| l.image_object_id.as_deref());
+                            self.image_zoom_modal.open_with(tab.images.clone(), cur_obj);
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('p') if !in_comments => {
+                if let ActiveView::Doc(doc) = &self.active_view {
+                    let file = doc.file.clone();
+                    self.open_sharing_modal(file);
+                }
+            }
             KeyCode::Char('M') | KeyCode::Char('i') if !in_comments => {
                 if self.offline {
                     self.toast_warning("Offline mode — editing disabled");
@@ -2469,6 +2638,12 @@ impl App {
                     self.toast_info(format!("Comments sort: {label}"));
                 }
             }
+            KeyCode::Char('P') if !in_comments => {
+                if let ActiveView::Sheet(sheet) = &self.active_view {
+                    let file = sheet.file.clone();
+                    self.open_sharing_modal(file);
+                }
+            }
             KeyCode::Char('I') => {
                 // TODO: External $EDITOR TSV bulk edit deferred by design.
                 self.toast_info("External $EDITOR mode is not enabled yet (TODO)");
@@ -2577,6 +2752,11 @@ impl App {
                     self.toast_warning("Cannot create files in offline mode");
                 } else {
                     self.create_modal.open_with_kind(FileKind::Sheet);
+                }
+            }
+            KeyCode::Char('p') => {
+                if let Some(file) = self.selected_file().cloned() {
+                    self.open_sharing_modal(file);
                 }
             }
             KeyCode::Char('o') => {
@@ -2794,7 +2974,10 @@ impl App {
 
         let theme_mode = self.theme_watcher.mode();
         let me = self.current_user().cloned();
+        let cell_px = query_terminal_cell_size();
         let mut desired_cursor: Option<(u16, u16)> = None;
+        let mut visible_doc_images: Vec<(String, ratatui::layout::Rect)> = Vec::new();
+        let mut zoom_placement: Option<KittyPlacement> = None;
 
         let term_size = terminal.size()?;
         let list_height = term_size.height.saturating_sub(5) as usize;
@@ -2864,7 +3047,7 @@ impl App {
                     if let Some(ed) = &mut doc.editor {
                         desired_cursor = ed.render(layout[0], buf, &doc.file.name);
                     } else {
-                        render_doc_page(
+                        visible_doc_images = render_doc_page(
                             layout[0],
                             buf,
                             doc,
@@ -2912,6 +3095,16 @@ impl App {
             }
             if self.conflict_modal.open {
                 self.conflict_modal.render(full, buf);
+            }
+            if self.sharing_modal.open {
+                desired_cursor = self.sharing_modal.render(full, buf);
+            }
+            if self.image_zoom_modal.open {
+                let loaded = self
+                    .image_zoom_modal
+                    .current_image()
+                    .and_then(|img| self.loaded_images.get(&img.object_id));
+                zoom_placement = self.image_zoom_modal.render(full, buf, loaded, cell_px);
             }
             if self.link_picker.open {
                 self.link_picker.render(full, buf);
@@ -2961,6 +3154,66 @@ impl App {
             &self.hyperlinks,
             desired_cursor,
         );
+
+        // Emit Kitty graphics inline placements when supported (gracefully skipped on non-Kitty)
+        if is_kitty() {
+            let mut desired_placements: Vec<KittyPlacement> = Vec::new();
+            let modal_blocking_inline = self.login_modal.open
+                || self.help_modal.open
+                || self.exit_modal.open
+                || self.sharing_modal.open
+                || self.comment_modal.open
+                || self.link_picker.open
+                || self.conflict_modal.open
+                || self.text_prompt.open;
+
+            if let Some(zp) = zoom_placement {
+                if let Some(img) = self
+                    .image_zoom_modal
+                    .current_image()
+                    .and_then(|i| self.loaded_images.get_mut(&i.object_id))
+                {
+                    if !img.transmitted {
+                        let seq = encode_kitty_transmit_png(img.kitty_id, &img.png_bytes);
+                        let _ = stdout.write_all(seq.as_bytes());
+                        img.transmitted = true;
+                    }
+                }
+                desired_placements.push(zp);
+            } else if !modal_blocking_inline && !visible_doc_images.is_empty() {
+                for (obj_id, rect) in visible_doc_images {
+                    if let Some(img) = self.loaded_images.get_mut(&obj_id) {
+                        if !img.transmitted {
+                            let seq = encode_kitty_transmit_png(img.kitty_id, &img.png_bytes);
+                            let _ = stdout.write_all(seq.as_bytes());
+                            img.transmitted = true;
+                        }
+                        let (cols, rows) = compute_image_cell_size(
+                            img.width_px,
+                            img.height_px,
+                            rect.width,
+                            rect.height,
+                            cell_px,
+                        );
+                        desired_placements.push(KittyPlacement {
+                            image_id: img.kitty_id,
+                            col: rect.x,
+                            row: rect.y,
+                            cols,
+                            rows,
+                            src_y: 0,
+                            src_h: 0,
+                        });
+                    }
+                }
+            }
+
+            if desired_placements != self.last_kitty_placements {
+                let _ = emit_kitty_placements(&mut stdout, &desired_placements, desired_cursor);
+                self.last_kitty_placements = desired_placements;
+            }
+        }
+
         let _ = stdout.flush();
 
         Ok(())
@@ -3301,6 +3554,173 @@ impl App {
         });
     }
 
+    fn open_sharing_modal(&mut self, file: DriveFile) {
+        let file_id = file.id.clone();
+        self.sharing_modal.open_for(file);
+        if self.offline {
+            self.sharing_modal.set_permissions(Vec::new());
+            self.toast_warning("Offline mode — sharing permissions require network");
+            return;
+        }
+        self.spawn_fetch_permissions(file_id);
+    }
+
+    fn spawn_fetch_permissions(&mut self, file_id: String) {
+        let Some(clients) = self.clients.clone() else {
+            return;
+        };
+        let tx = self.bg_tx.clone();
+        self.in_flight += 1;
+        tokio::spawn(async move {
+            match clients.drive.list_permissions(&file_id).await {
+                Ok(permissions) => {
+                    let _ = tx.send(BgEvent::PermissionsLoaded {
+                        file_id,
+                        permissions,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(BgEvent::ApiError(format!("Permissions failed: {err:#}")));
+                }
+            }
+        });
+    }
+
+    fn apply_sharing_action(&mut self, action: SharingAction) {
+        match action {
+            SharingAction::None | SharingAction::Close => {}
+            SharingAction::CopyLink(url) => {
+                let _ = copy_to_clipboard(&url);
+                self.toast_success("Copied share link to clipboard (OSC 52)");
+            }
+            SharingAction::AddCollaborator {
+                file_id,
+                email,
+                role,
+                notify,
+            } => {
+                let Some(clients) = self.clients.clone() else {
+                    return;
+                };
+                let tx = self.bg_tx.clone();
+                self.in_flight += 1;
+                tokio::spawn(async move {
+                    match clients
+                        .drive
+                        .create_permission(&file_id, "user", &role, Some(&email), notify)
+                        .await
+                    {
+                        Ok(_) => {
+                            let _ = tx.send(BgEvent::PermissionMutated {
+                                file_id,
+                                message: format!("Shared with {email} as {role}"),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(BgEvent::ApiError(format!("Share failed: {err:#}")));
+                        }
+                    }
+                });
+            }
+            SharingAction::UpdateRole {
+                file_id,
+                permission_id,
+                new_role,
+            } => {
+                let Some(clients) = self.clients.clone() else {
+                    return;
+                };
+                let tx = self.bg_tx.clone();
+                self.in_flight += 1;
+                tokio::spawn(async move {
+                    match clients
+                        .drive
+                        .update_permission(&file_id, &permission_id, &new_role)
+                        .await
+                    {
+                        Ok(_) => {
+                            let _ = tx.send(BgEvent::PermissionMutated {
+                                file_id,
+                                message: format!("Updated collaborator role to {new_role}"),
+                            });
+                        }
+                        Err(err) => {
+                            let _ =
+                                tx.send(BgEvent::ApiError(format!("Role update failed: {err:#}")));
+                        }
+                    }
+                });
+            }
+            SharingAction::RemovePermission {
+                file_id,
+                permission_id,
+            } => {
+                let Some(clients) = self.clients.clone() else {
+                    return;
+                };
+                let tx = self.bg_tx.clone();
+                self.in_flight += 1;
+                tokio::spawn(async move {
+                    match clients
+                        .drive
+                        .delete_permission(&file_id, &permission_id)
+                        .await
+                    {
+                        Ok(()) => {
+                            let _ = tx.send(BgEvent::PermissionMutated {
+                                file_id,
+                                message: "Removed collaborator".to_string(),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(BgEvent::ApiError(format!("Remove failed: {err:#}")));
+                        }
+                    }
+                });
+            }
+            SharingAction::SetGeneralAccess {
+                file_id,
+                existing_anyone_id,
+                new_role,
+            } => {
+                let Some(clients) = self.clients.clone() else {
+                    return;
+                };
+                let tx = self.bg_tx.clone();
+                self.in_flight += 1;
+                tokio::spawn(async move {
+                    let res = match (existing_anyone_id, new_role) {
+                        (Some(pid), Some(role)) => clients
+                            .drive
+                            .update_permission(&file_id, &pid, &role)
+                            .await
+                            .map(|_| format!("General access: Anyone ({role})")),
+                        (None, Some(role)) => clients
+                            .drive
+                            .create_permission(&file_id, "anyone", &role, None, false)
+                            .await
+                            .map(|_| format!("General access: Anyone ({role})")),
+                        (Some(pid), None) => clients
+                            .drive
+                            .delete_permission(&file_id, &pid)
+                            .await
+                            .map(|()| "General access: Restricted".to_string()),
+                        (None, None) => Ok("General access: Restricted".to_string()),
+                    };
+                    match res {
+                        Ok(message) => {
+                            let _ = tx.send(BgEvent::PermissionMutated { file_id, message });
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(BgEvent::ApiError(format!("General access failed: {err:#}")));
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     fn toast_info(&mut self, msg: impl Into<String>) {
         self.footer.toast = Some(Toast::info(msg));
     }
@@ -3373,6 +3793,7 @@ fn dashboard_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("n / N", "Create new Google Doc / Google Sheet"),
                 HelpEntry::new("s", "Toggle Star via Drive API"),
                 HelpEntry::new("z", "Snooze / Unsnooze locally"),
+                HelpEntry::new("p", "Sharing & Permissions modal"),
                 HelpEntry::new("o / y", "Open in browser / Copy link (OSC 52)"),
                 HelpEntry::new("r", "Refresh files & open comments"),
                 HelpEntry::new("L", "Open Google OAuth login wizard"),
@@ -3436,6 +3857,8 @@ fn doc_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("r / e / x", "Reply / Edit / Resolve-Reopen (in Comments)"),
                 HelpEntry::new("f / S", "Cycle comment filter / Toggle sort"),
                 HelpEntry::new("H", "Toggle inline suggested edits visibility"),
+                HelpEntry::new("z / Z", "Zoom embedded image viewer modal"),
+                HelpEntry::new("p", "Sharing & Permissions modal"),
                 HelpEntry::new("q / Esc", "Return to Dashboard"),
             ],
         ),
@@ -3484,6 +3907,7 @@ fn sheet_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("c / C", "New cell-quoted comment / sheet comment"),
                 HelpEntry::new("r / e / x", "Reply / Edit / Resolve-Reopen (in Comments)"),
                 HelpEntry::new("f / S", "Cycle filter / Toggle sort"),
+                HelpEntry::new("P", "Sharing & Permissions modal"),
                 HelpEntry::new("q / Esc", "Return to Dashboard"),
             ],
         ),

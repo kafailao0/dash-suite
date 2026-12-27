@@ -1,0 +1,28 @@
+# gdocs-dash example configuration
+# Save to ~/.config/gdocs-dash/config.toml (or pass --config <path>)
+
+# Loopback port for Desktop OAuth 2.0 PKCE login (shared with dash-suite)
+oauth_port = 8765
+
+# Optional override for Google Cloud Desktop OAuth credentials JSON
+# Defaults to ~/.config/dash-suite/google/client_secret.json
+# client_secret_path = "~/Downloads/client_secret.json"
+
+# Background Drive Changes polling interval in seconds while focused (0 disables)
+poll_interval_secs = 60
+
+# Maximum disk cache size in MiB for embedded Doc images
+cache_max_mb = 128
+
+# Idle auto-save debounce delays in milliseconds
+doc_autosave_ms = 1500
+sheet_autosave_ms = 1000
+
+# Max top/visible files whose open comments hydrate in the background on dashboard load
+comment_hydration_limit = 18
+
+# Show read-only inline Docs suggestions by default (`H` toggles inside a Doc)
+show_inline_suggestions = true
+
+# Default cell wrapping in Google Sheets (`W` toggles inside a Sheet)
+sheet_wrap_cells = false

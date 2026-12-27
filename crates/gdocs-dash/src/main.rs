@@ -5,10 +5,13 @@ use std::process;
 
 use anyhow::Result;
 use clap::Parser;
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use dash_auth::run_login_flow;
-use dash_ui::terminal::{enter_terminal, install_signal_handlers};
+use dash_ui::terminal::{enter_terminal, install_signal_handlers, is_kitty};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -98,6 +101,13 @@ async fn real_main() -> Result<i32> {
     let should_exit = install_signal_handlers()?;
     enter_terminal()?;
     let _ = execute!(io::stdout(), EnableMouseCapture);
+    let kitty_kbd = is_kitty();
+    if kitty_kbd {
+        let _ = execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+    }
 
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -114,6 +124,9 @@ async fn real_main() -> Result<i32> {
         app.run(&mut terminal, should_exit).await
     };
 
+    if kitty_kbd {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(io::stdout(), DisableMouseCapture);
 
     match run_result {
