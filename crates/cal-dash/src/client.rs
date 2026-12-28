@@ -580,6 +580,7 @@ mod tests {
 
     #[test]
     fn summarize_year_items_counts_events_declined_ooo_and_all_day() {
+        let _tz_lock = crate::models::tz_test_guard();
         set_active_tz(chrono_tz::America::Los_Angeles);
         let items = vec![
             json!({

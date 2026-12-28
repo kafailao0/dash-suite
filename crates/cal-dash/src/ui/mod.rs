@@ -2,31 +2,39 @@
 
 pub mod login;
 pub mod modals;
+pub mod month_grid;
+pub mod schedule_view;
 pub mod sidebar;
 pub mod status_bar;
 pub mod week_grid;
+pub mod year_grid;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDate;
+use chrono_tz::Tz;
 use dash_ui::footer::Toast;
 use dash_ui::modals::{ExitModal, HelpModal};
 use dash_ui::terminal::HyperlinkRegistry;
-use dash_ui::theme;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
-use crate::models::{CalendarEvent, CalendarView, WorkLocationType, WorkingHoursSchedule};
+use crate::models::{
+    CalendarEvent, CalendarView, WorkLocationType, WorkingHoursSchedule, YearDaySummary,
+};
 use crate::ui::login::LoginModal;
-use crate::ui::modals::{ApiErrorModal, EventDetailsPopup, ViewPickerModal};
+use crate::ui::modals::{
+    ApiErrorModal, EventDetailsPopup, MeetingStartAlertModal, TimezoneModalState, ViewPickerModal,
+};
+use crate::ui::month_grid::{render_month_grid, MonthGridProps};
+use crate::ui::schedule_view::{render_schedule_view, ScheduleDayGroup, ScheduleViewProps};
 use crate::ui::sidebar::render_bottom_inspector;
 use crate::ui::status_bar::{
     render_alert_banner, render_keybinding_bar, render_status_bar, render_top_header, StatusSummary,
 };
 use crate::ui::week_grid::{render_week_grid, WeekGridProps};
+use crate::ui::year_grid::render_year_grid;
 
 /// Snapshot of state required to render one frame of `cal-dash`.
 pub struct RenderContext<'a> {
@@ -34,17 +42,22 @@ pub struct RenderContext<'a> {
     pub selected_date: NaiveDate,
     pub seven_day_mode: bool,
     pub show_declined: bool,
+    pub schedule_cozy: bool,
     pub rows_per_hour: u16,
     pub scroll_row: u16,
+    pub schedule_scroll: &'a Cell<usize>,
     pub visible_events: &'a [&'a CalendarEvent],
     pub all_events: &'a [CalendarEvent],
     pub day_events: &'a [&'a CalendarEvent],
+    pub schedule_days: &'a [ScheduleDayGroup<'a>],
     pub selected_event: Option<&'a CalendarEvent>,
+    pub alert_modal_event: Option<&'a CalendarEvent>,
     pub working_hours: &'a WorkingHoursSchedule,
     pub conflicting_by_date: &'a HashMap<NaiveDate, HashSet<String>>,
     pub today_work_location: Option<&'a WorkLocationType>,
     pub alert_banner: Option<&'a str>,
     pub syncing: bool,
+    pub loading_year_summary: bool,
     pub spinner_tick: usize,
     pub last_synced_label: Option<&'a str>,
     pub offline: bool,
@@ -56,6 +69,7 @@ pub struct RenderContext<'a> {
     pub search_active: bool,
     pub search_query: &'a str,
     pub toast: Option<&'a Toast>,
+    pub calendar_api_tz: Option<Tz>,
 }
 
 /// Output metrics returned by [`render_app`] for scroll clamping and cursor positioning.
@@ -67,18 +81,24 @@ pub struct RenderOutput {
 
 /// Render the full 6-slice `cal-dash` layout plus any open floating modal.
 #[allow(clippy::too_many_arguments)]
-pub fn render_app(
+pub fn render_app<F>(
     area: Rect,
     buf: &mut Buffer,
     ctx: &RenderContext<'_>,
+    year_summary_fn: F,
     details_popup: &mut EventDetailsPopup,
     view_picker: &ViewPickerModal,
+    tz_modal: &TimezoneModalState,
+    alert_modal: &mut MeetingStartAlertModal,
     api_error_modal: &ApiErrorModal,
     login_modal: &LoginModal,
     help_modal: &mut HelpModal,
     exit_modal: &ExitModal,
     hyperlinks: &mut HyperlinkRegistry,
-) -> RenderOutput {
+) -> RenderOutput
+where
+    F: Fn(NaiveDate) -> YearDaySummary,
+{
     let mut output = RenderOutput::default();
     if area.width < 20 || area.height < 14 {
         return output;
@@ -87,7 +107,7 @@ pub fn render_app(
     let alert_h = if ctx.alert_banner.is_some() { 1 } else { 0 };
     let inspector_h = if area.height >= 26 { 9 } else { 7 };
 
-    // 6 vertical slices matching spec:
+    // 6 vertical slices:
     // 1. Top Header Bar (1)
     // 2. Meeting Alert Banner (0 or 1)
     // 3. Active View (Min(10))
@@ -133,21 +153,60 @@ pub fn render_app(
             .is_some_and(|set| set.contains(&ev.id))
     });
 
-    if ctx.view.is_time_grid() {
-        let grid_props = WeekGridProps {
-            view: ctx.view,
-            selected_date: ctx.selected_date,
-            seven_day_mode: ctx.seven_day_mode,
-            rows_per_hour: ctx.rows_per_hour,
-            scroll_row: ctx.scroll_row,
-            events: ctx.visible_events,
-            selected_event_id: selected_id,
-            working_hours: ctx.working_hours,
-            conflicting_by_date: ctx.conflicting_by_date,
-        };
-        output.grid_body_height = render_week_grid(slices[2], buf, &grid_props);
-    } else {
-        render_wave2_view_placeholder(slices[2], buf, ctx.view, ctx.selected_date, ctx.day_events);
+    match ctx.view {
+        CalendarView::Day | CalendarView::Week | CalendarView::FourDay => {
+            let grid_props = WeekGridProps {
+                view: ctx.view,
+                selected_date: ctx.selected_date,
+                seven_day_mode: ctx.seven_day_mode,
+                rows_per_hour: ctx.rows_per_hour,
+                scroll_row: ctx.scroll_row,
+                events: ctx.visible_events,
+                selected_event_id: selected_id,
+                working_hours: ctx.working_hours,
+                conflicting_by_date: ctx.conflicting_by_date,
+            };
+            output.grid_body_height = render_week_grid(slices[2], buf, &grid_props);
+        }
+        CalendarView::Month => {
+            render_month_grid(
+                slices[2],
+                buf,
+                &MonthGridProps {
+                    selected_date: ctx.selected_date,
+                    seven_day_mode: ctx.seven_day_mode,
+                    visible_events: ctx.visible_events,
+                    selected_event_id: selected_id,
+                },
+            );
+        }
+        CalendarView::Year => {
+            render_year_grid(
+                slices[2],
+                buf,
+                ctx.selected_date,
+                ctx.loading_year_summary,
+                ctx.spinner_tick,
+                year_summary_fn,
+            );
+        }
+        CalendarView::Schedule => {
+            render_schedule_view(
+                slices[2],
+                buf,
+                &ScheduleViewProps {
+                    days: ctx.schedule_days,
+                    selected_date: ctx.selected_date,
+                    selected_event_id: selected_id,
+                    schedule_cozy: ctx.schedule_cozy,
+                    conflicting_by_date: ctx.conflicting_by_date,
+                    syncing: ctx.syncing,
+                    spinner_tick: ctx.spinner_tick,
+                    search_query: ctx.search_query,
+                    scroll: ctx.schedule_scroll,
+                },
+            );
+        }
     }
 
     // 4. Bottom Inspector Strip
@@ -203,7 +262,16 @@ pub fn render_app(
     if let Some(ev) = ctx.selected_event {
         details_popup.render(area, buf, ev, is_selected_conflict, hyperlinks);
     }
+    if let Some(alert_ev) = ctx.alert_modal_event {
+        let alert_conflict = alert_ev
+            .start_local()
+            .map(|dt| dt.date_naive())
+            .and_then(|d| ctx.conflicting_by_date.get(&d))
+            .is_some_and(|set| set.contains(&alert_ev.id));
+        alert_modal.render(area, buf, alert_ev, alert_conflict, hyperlinks);
+    }
     view_picker.render(area, buf, ctx.view);
+    tz_modal.render(area, buf, ctx.calendar_api_tz);
     api_error_modal.render(area, buf, hyperlinks);
     if login_modal.open {
         output.cursor_pos = login_modal.render(area, buf, hyperlinks);
@@ -212,46 +280,4 @@ pub fn render_app(
     exit_modal.render(area, buf);
 
     output
-}
-
-fn render_wave2_view_placeholder(
-    area: Rect,
-    buf: &mut Buffer,
-    view: CalendarView,
-    selected_date: NaiveDate,
-    day_events: &[&CalendarEvent],
-) {
-    for y in area.y..area.y + area.height {
-        for x in area.x..area.x + area.width {
-            buf[(x, y)].set_symbol(" ").set_style(theme::base_style());
-        }
-    }
-    let lines = vec![
-        Line::default(),
-        Line::from(Span::styled(
-            format!(
-                "{} View — {}",
-                view.label(),
-                selected_date.format("%B %-d, %Y")
-            ),
-            Style::default()
-                .fg(theme::MOCHA_BLUE)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            format!(
-                "{} event(s) on selected day (browse in the bottom strip or press v → d / w / f).",
-                day_events.len()
-            ),
-            theme::subtext_style(),
-        )),
-        Line::from(Span::styled(
-            "Full Month / Year / Schedule grids are scheduled for Wave 2.",
-            theme::dim_style(),
-        )),
-    ];
-    Paragraph::new(lines)
-        .alignment(Alignment::Center)
-        .style(theme::base_style())
-        .render(area, buf);
 }

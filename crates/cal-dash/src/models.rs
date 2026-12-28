@@ -1228,6 +1228,14 @@ impl CalendarEvent {
         self.event_type == "default" && self.self_rsvp == RsvpStatus::NeedsAction
     }
 
+    /// Whether this event is eligible for meeting start notifications, countdown badges,
+    /// top alert banner, and T-0m modal alert.
+    pub fn is_meeting_notification_eligible(&self) -> bool {
+        !self.is_all_day_banner()
+            && self.event_type == "default"
+            && self.self_rsvp != RsvpStatus::Declined
+    }
+
     pub fn start_local(&self) -> Option<DateTime<Tz>> {
         let s = self.start_rfc3339.as_deref()?;
         DateTime::parse_from_rfc3339(s)
@@ -1912,10 +1920,7 @@ pub fn upcoming_meeting_countdown_minutes(
     let mut best: Option<(&CalendarEvent, i64)> = None;
 
     for ev in events {
-        if ev.is_all_day_banner()
-            || ev.event_type == "workingLocation"
-            || ev.self_rsvp == RsvpStatus::Declined
-        {
+        if !ev.is_meeting_notification_eligible() {
             continue;
         }
         let Some(start) = ev.start_local() else {
@@ -1967,6 +1972,8 @@ pub struct CalendarCacheFile {
     #[serde(default)]
     pub user_timezone: Option<String>,
     #[serde(default)]
+    pub secondary_timezone: Option<String>,
+    #[serde(default)]
     pub timezone: Option<String>,
     #[serde(default)]
     pub last_synced_rfc3339: Option<String>,
@@ -1995,6 +2002,8 @@ pub struct CalendarStateFile {
     pub show_declined: bool,
     #[serde(default = "default_rows_per_hour")]
     pub rows_per_hour: u16,
+    #[serde(default = "default_schedule_cozy")]
+    pub schedule_cozy: bool,
     #[serde(default)]
     pub timezone: Option<String>,
     #[serde(default)]
@@ -2002,6 +2011,10 @@ pub struct CalendarStateFile {
 }
 
 fn default_show_declined() -> bool {
+    true
+}
+
+fn default_schedule_cozy() -> bool {
     true
 }
 
@@ -2016,6 +2029,7 @@ impl Default for CalendarStateFile {
             seven_day_mode: false,
             show_declined: true,
             rows_per_hour: 4,
+            schedule_cozy: true,
             timezone: None,
             secondary_timezone: None,
         }
@@ -2046,6 +2060,14 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     fs::rename(&tmp, path)
         .with_context(|| format!("failed to atomically replace {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn tz_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -2201,6 +2223,7 @@ mod tests {
 
     #[test]
     fn conflicts_and_upcoming_countdown() {
+        let _tz_lock = tz_test_guard();
         set_active_tz(chrono_tz::America::Los_Angeles);
         let date = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
         let make_ev = |id: &str, start: &str, end: &str, rsvp: RsvpStatus| CalendarEvent {

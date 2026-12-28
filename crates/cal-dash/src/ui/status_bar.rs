@@ -142,6 +142,13 @@ pub fn render_top_header(
                 "Week 5d"
             }
         }
+        CalendarView::Month => {
+            if seven_day_mode {
+                "Month 7d"
+            } else {
+                "Month 5d"
+            }
+        }
         other => other.label(),
     };
 
@@ -427,20 +434,47 @@ pub fn render_keybinding_bar(
         hints.push(("Enter", "Keep filter"));
         hints.push(("Esc", "Clear & exit"));
     } else {
-        hints.push(("h/l", "Day"));
-        hints.push(("j/k", "Event"));
-        hints.push(("</>", "Period"));
+        match view {
+            CalendarView::Month => {
+                hints.push(("h/l/j/k", "Day"));
+                hints.push(("[/]", "Event"));
+                hints.push(("Enter", "Day view"));
+                hints.push(("o", "Details"));
+                hints.push(("W", "5d/7d"));
+            }
+            CalendarView::Year => {
+                hints.push(("h/l/j/k", "Day"));
+                hints.push(("{/}", "Month"));
+                hints.push(("</>", "Year"));
+                hints.push(("[/]", "Event"));
+                hints.push(("Enter", "Month view"));
+                hints.push(("o", "Details"));
+            }
+            CalendarView::Schedule => {
+                hints.push(("j/k", "Event"));
+                hints.push(("h/l", "Day"));
+                hints.push(("</>", "Month"));
+                hints.push(("+/-", "Cozy/Compact"));
+                if has_selected_event {
+                    hints.push(("Enter", "Details"));
+                }
+            }
+            _ => {
+                hints.push(("h/l", "Day"));
+                hints.push(("j/k", "Event"));
+                hints.push(("</>", "Period"));
+                if view == CalendarView::Week {
+                    hints.push(("W", "5d/7d"));
+                }
+                hints.push(("+/-", "Zoom"));
+                if has_selected_event {
+                    hints.push(("Enter", "Details"));
+                }
+            }
+        }
         hints.push(("t", "Today"));
         hints.push(("v", "View"));
-        if view == CalendarView::Week {
-            hints.push(("W", "5d/7d"));
-        }
-        if view.is_time_grid() {
-            hints.push(("+/-", "Zoom"));
-        }
-        if has_selected_event {
-            hints.push(("Enter", "Details"));
-        }
+        hints.push(("z/Z", "TZ"));
         if has_meet {
             hints.push(("J", "Meet"));
         }

@@ -972,6 +972,7 @@ mod tests {
 
     #[test]
     fn layout_day_events_cascades_splits_peers_and_clamps_occlusion() {
+        let _tz_lock = crate::models::tz_test_guard();
         set_active_tz(chrono_tz::America::Los_Angeles);
         let date = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
 

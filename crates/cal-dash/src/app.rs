@@ -1,5 +1,7 @@
-//! Main async application controller, event loop, background calendar sync, and keybindings.
+//! Main async application controller, event loop, background calendar sync,
+//! multi-view navigation, dual timezone management, and 3-tier meeting notifications.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
@@ -9,6 +11,7 @@ use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::Result;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc, Weekday};
+use chrono_tz::Tz;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use dash_auth::{
     expand_tilde, save_client_credentials_from_json, save_client_credentials_from_pair,
@@ -30,16 +33,20 @@ use tokio::sync::{mpsc, oneshot};
 use crate::client::{classify_api_error, CalendarClient, FetchedEventsWindow, PrimaryCalendarMeta};
 use crate::config::{icons, AppPaths, Config};
 use crate::models::{
-    active_tz, clamp_weekday_for_5day, compute_conflicting_ids, now_local, parse_tz,
-    resolve_and_apply_startup_timezones, secondary_tz, shift_month, start_of_week,
+    active_tz, clamp_weekday_for_5day, compute_conflicting_ids, first_day_of_month,
+    last_day_of_month, now_local, parse_tz, resolve_and_apply_startup_timezones, same_timezone,
+    secondary_tz, set_active_tz, set_secondary_tz, shift_month, start_of_week,
     upcoming_meeting_countdown_minutes, CalendarCacheFile, CalendarEvent, CalendarStateFile,
-    CalendarView, RsvpStatus, WorkLocationType,
+    CalendarView, RsvpStatus, WorkLocationType, YearDaySummary,
 };
+use crate::notifications::{NotificationState, TerminalBadgeController};
 use crate::ui::login::{LoginModal, LoginModalAction};
 use crate::ui::modals::{
     build_help_modal, ApiErrorAction, ApiErrorModal, EventDetailsAction, EventDetailsPopup,
-    ViewPickerAction, ViewPickerModal,
+    MeetingStartAlertAction, MeetingStartAlertModal, TimezoneModalAction, TimezoneModalState,
+    TimezoneTarget, ViewPickerAction, ViewPickerModal,
 };
+use crate::ui::schedule_view::ScheduleDayGroup;
 use crate::ui::week_grid::visible_dates_for_grid;
 use crate::ui::{render_app, RenderContext};
 
@@ -80,6 +87,14 @@ enum BgEvent {
         data: FetchedEventsWindow,
     },
     EventsFailed(String),
+    YearSummaryLoaded {
+        year: i32,
+        summary: HashMap<String, YearDaySummary>,
+    },
+    YearSummaryFailed {
+        year: i32,
+        error: String,
+    },
     PrimaryMetaLoaded(PrimaryCalendarMeta),
     StartupEventResolved(Option<Box<CalendarEvent>>),
     LoginSessionStarted {
@@ -105,13 +120,17 @@ pub struct App {
     pub selected_event_id: Option<String>,
     pub scroll_row: u16,
     pub grid_body_height: u16,
+    pub schedule_scroll: Cell<usize>,
     pub loaded_window: Option<(NaiveDate, NaiveDate)>,
+    pub synced_window: Option<(NaiveDate, NaiveDate)>,
+    pub year_summary_loading: HashSet<i32>,
     pub pending_startup_event: Option<String>,
 
-    // Search & alerts
+    // Search & notifications
     pub search_active: bool,
     pub search_query: String,
-    pub alert_banner: Option<String>,
+    pub notifications: NotificationState,
+    pub badges: TerminalBadgeController,
 
     // Sync & runtime
     client: Option<CalendarClient>,
@@ -128,6 +147,8 @@ pub struct App {
     // Modals & UI helpers
     details_popup: EventDetailsPopup,
     view_picker: ViewPickerModal,
+    tz_modal: TimezoneModalState,
+    alert_modal: MeetingStartAlertModal,
     api_error_modal: ApiErrorModal,
     login_modal: LoginModal,
     login_manual_tx: Option<oneshot::Sender<String>>,
@@ -171,16 +192,18 @@ impl App {
 
         let today = now_local().date_naive();
         let selected_date = startup_date.unwrap_or_else(|| {
-            if state.view == CalendarView::Week && !state.seven_day_mode {
+            if matches!(state.view, CalendarView::Week | CalendarView::Month)
+                && !state.seven_day_mode
+            {
                 clamp_weekday_for_5day(today)
             } else {
                 today
             }
         });
 
-        // If user explicitly asked for a weekend date in 5-day Week mode, enable 7-day mode so it's visible
+        // If user explicitly asked for a weekend date in 5-day Week/Month mode, enable 7-day mode
         if let Some(sd) = startup_date {
-            if state.view == CalendarView::Week
+            if matches!(state.view, CalendarView::Week | CalendarView::Month)
                 && !state.seven_day_mode
                 && matches!(sd.weekday(), Weekday::Sat | Weekday::Sun)
             {
@@ -208,11 +231,15 @@ impl App {
             selected_event_id: None,
             scroll_row: 0,
             grid_body_height: 24,
+            schedule_scroll: Cell::new(0),
             loaded_window: None,
+            synced_window: None,
+            year_summary_loading: HashSet::new(),
             pending_startup_event: startup_event,
             search_active: false,
             search_query: String::new(),
-            alert_banner: None,
+            notifications: NotificationState::default(),
+            badges: TerminalBadgeController::default(),
             client: None,
             bg_tx,
             bg_rx,
@@ -225,6 +252,8 @@ impl App {
             toast: None,
             details_popup: EventDetailsPopup::default(),
             view_picker: ViewPickerModal::default(),
+            tz_modal: TimezoneModalState::default(),
+            alert_modal: MeetingStartAlertModal::default(),
             api_error_modal: ApiErrorModal::default(),
             login_modal: LoginModal::default(),
             login_manual_tx: None,
@@ -244,7 +273,11 @@ impl App {
             }
         }
         if app.selected_event_id.is_none() {
-            app.select_default_event_for_day();
+            if app.state.view == CalendarView::Schedule {
+                app.snap_schedule_selection_near(app.selected_date);
+            } else {
+                app.select_default_event_for_day();
+            }
         }
 
         Ok(app)
@@ -270,6 +303,8 @@ impl App {
             self.toast = Some(Toast::info("Offline mode — browsing cached calendar"));
         }
 
+        self.check_meeting_notifications();
+
         let mut last_tick = Instant::now();
 
         loop {
@@ -287,7 +322,7 @@ impl App {
                 self.handle_bg_event(ev).await;
             }
 
-            // Expire toasts & tick spinner / periodic sync / idle pin-to-today
+            // Expire toasts & tick spinner / periodic sync / idle pin-to-today / notifications
             if last_tick.elapsed() >= StdDuration::from_millis(120) {
                 last_tick = Instant::now();
                 self.spinner_tick = self.spinner_tick.wrapping_add(1);
@@ -299,6 +334,7 @@ impl App {
                 }
                 self.maybe_idle_pin_to_today();
                 self.maybe_periodic_sync();
+                self.check_meeting_notifications();
             }
 
             // Render frame
@@ -309,16 +345,22 @@ impl App {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         self.last_interaction = Instant::now();
+                        self.notifications.clear_active_alert();
                         if let Some(exit) = self.handle_key(key).await {
                             self.save_state();
                             return Ok(exit);
                         }
+                        self.check_meeting_notifications();
                     }
                     Event::Paste(text) => {
                         self.last_interaction = Instant::now();
+                        self.notifications.clear_active_alert();
                         if self.login_modal.open {
                             let action = self.login_modal.handle_paste(&text);
                             self.handle_login_action(action).await;
+                        } else if self.tz_modal.open && self.tz_modal.editing_filter {
+                            self.tz_modal.filter.push_str(text.trim());
+                            self.tz_modal.selected_idx = 0;
                         } else if self.search_active {
                             self.search_query.push_str(text.trim());
                             self.ensure_valid_selection();
@@ -326,6 +368,8 @@ impl App {
                     }
                     Event::FocusGained => {
                         self.focused = true;
+                        self.notifications.clear_active_alert();
+                        self.check_meeting_notifications();
                         self.maybe_focus_gain_sync();
                     }
                     Event::FocusLost => {
@@ -355,6 +399,9 @@ impl App {
                 self.client = Some(client);
                 self.trigger_sync(true);
                 self.trigger_primary_meta();
+                if self.state.view == CalendarView::Year {
+                    self.ensure_year_summary_loaded(self.selected_date.year());
+                }
                 if let Some(target) = self.pending_startup_event.clone() {
                     self.trigger_startup_event_lookup(target);
                 }
@@ -498,7 +545,11 @@ impl App {
                 data,
             } => {
                 self.syncing = false;
-                self.loaded_window = Some((window_start, window_end));
+                self.loaded_window = Some(match self.loaded_window {
+                    Some((lo, hi)) => (lo.min(window_start), hi.max(window_end)),
+                    None => (window_start, window_end),
+                });
+                self.synced_window = Some((window_start, window_end));
                 self.merge_fetched_events(window_start, window_end, data);
                 self.last_synced_at = Some(Utc::now());
                 self.cache.last_synced_rfc3339 = self.last_synced_at.map(|t| t.to_rfc3339());
@@ -509,7 +560,12 @@ impl App {
                         self.pending_startup_event = None;
                     }
                 }
-                self.ensure_valid_selection();
+                if self.state.view == CalendarView::Schedule && self.selected_event().is_none() {
+                    self.snap_schedule_selection_near(self.selected_date);
+                } else {
+                    self.ensure_valid_selection();
+                }
+                self.check_meeting_notifications();
             }
             BgEvent::EventsFailed(err) => {
                 self.syncing = false;
@@ -518,6 +574,17 @@ impl App {
                 } else {
                     self.toast = Some(Toast::error(err));
                 }
+            }
+            BgEvent::YearSummaryLoaded { year, summary } => {
+                self.year_summary_loading.remove(&year);
+                self.cache.year_summaries.insert(year, summary);
+                let _ = self.cache.save(&self.paths.cache_file);
+            }
+            BgEvent::YearSummaryFailed { year, error } => {
+                self.year_summary_loading.remove(&year);
+                self.toast = Some(Toast::warning(format!(
+                    "Year {year} overview failed: {error}"
+                )));
             }
             BgEvent::PrimaryMetaLoaded(meta) => {
                 if meta.email.is_some() {
@@ -580,8 +647,6 @@ impl App {
             self.cache.timezone = Some(tz_str);
         }
 
-        // Replace cached events whose dates fall inside [window_start, window_end] with fresh results,
-        // preserving cached events outside the window.
         let new_ids: HashSet<String> = data.events.iter().map(|e| e.id.clone()).collect();
         self.cache.events.retain(|ev| {
             if new_ids.contains(&ev.id) {
@@ -597,7 +662,11 @@ impl App {
     }
 
     fn sync_window_for(&self, anchor: NaiveDate) -> (NaiveDate, NaiveDate) {
-        (anchor - Duration::days(21), anchor + Duration::days(42))
+        match self.state.view {
+            CalendarView::Schedule => (anchor - Duration::days(14), anchor + Duration::days(90)),
+            CalendarView::Month => (anchor - Duration::days(35), anchor + Duration::days(45)),
+            _ => (anchor - Duration::days(21), anchor + Duration::days(42)),
+        }
     }
 
     fn trigger_sync(&mut self, force: bool) {
@@ -627,6 +696,33 @@ impl App {
                 }
                 Err(err) => {
                     let _ = tx.send(BgEvent::EventsFailed(format!("{err:#}")));
+                }
+            }
+        });
+    }
+
+    fn ensure_year_summary_loaded(&mut self, year: i32) {
+        if self.offline
+            || self.cache.year_summaries.contains_key(&year)
+            || self.year_summary_loading.contains(&year)
+        {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.year_summary_loading.insert(year);
+        let tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            match client.fetch_year_summary(year).await {
+                Ok(summary) => {
+                    let _ = tx.send(BgEvent::YearSummaryLoaded { year, summary });
+                }
+                Err(err) => {
+                    let _ = tx.send(BgEvent::YearSummaryFailed {
+                        year,
+                        error: format!("{err:#}"),
+                    });
                 }
             }
         });
@@ -676,10 +772,16 @@ impl App {
         }
         let needs_fetch = match self.loaded_window {
             None => true,
-            Some((lo, hi)) => {
-                self.selected_date < lo + Duration::days(7)
-                    || self.selected_date > hi - Duration::days(7)
-            }
+            Some((lo, hi)) => match self.state.view {
+                CalendarView::Schedule => {
+                    self.selected_date < lo + Duration::days(3)
+                        || self.selected_date > hi - Duration::days(14)
+                }
+                _ => {
+                    self.selected_date < lo + Duration::days(7)
+                        || self.selected_date > hi - Duration::days(7)
+                }
+            },
         };
         if needs_fetch {
             self.trigger_sync(false);
@@ -720,18 +822,41 @@ impl App {
             return;
         }
         let today = now_local().date_naive();
-        let target = if self.state.view == CalendarView::Week && !self.state.seven_day_mode {
+        let target = if matches!(self.state.view, CalendarView::Week | CalendarView::Month)
+            && !self.state.seven_day_mode
+        {
             clamp_weekday_for_5day(today)
         } else {
             today
         };
         if self.selected_date != target {
             self.selected_date = target;
-            self.select_default_event_for_day();
+            if self.state.view == CalendarView::Schedule {
+                self.snap_schedule_selection_near(target);
+            } else {
+                self.select_default_event_for_day();
+            }
             self.scroll_to_now();
             self.ensure_window_loaded();
         }
         self.last_interaction = Instant::now();
+    }
+
+    fn check_meeting_notifications(&mut self) {
+        let now_tz = now_local();
+        let now_inst = Instant::now();
+        let modal_is_none = !self.any_modal_open();
+        let outcome = self
+            .notifications
+            .check(&self.cache.events, now_tz, now_inst, modal_is_none);
+        if outcome.should_ring_bell {
+            TerminalBadgeController::ring_bell();
+        }
+        if let Some(ev_id) = outcome.trigger_modal_event_id {
+            self.alert_modal.open_for(ev_id);
+        }
+        self.badges
+            .sync_badges(outcome.active_alert, outcome.countdown_mins);
     }
 
     fn any_modal_open(&self) -> bool {
@@ -739,7 +864,9 @@ impl App {
             || self.help_modal.open
             || self.login_modal.open
             || self.api_error_modal.is_open()
+            || self.tz_modal.open
             || self.view_picker.open
+            || self.alert_modal.open
             || self.details_popup.open
     }
 
@@ -749,62 +876,87 @@ impl App {
         let _ = self.state.save(&self.paths.state_file);
     }
 
-    /// Filter cached events by `show_declined` and active `search_query`.
-    fn filtered_events(&self) -> Vec<&CalendarEvent> {
-        let q = self.search_query.trim().to_lowercase();
-        self.cache
-            .events
-            .iter()
-            .filter(|ev| {
-                if !self.state.show_declined && ev.self_rsvp == RsvpStatus::Declined {
-                    return false;
+    /// Apply a Primary or Secondary timezone change, handling primary/secondary swap,
+    /// persisting to `state.json` & `cache.json`, and invalidating `year_summaries`.
+    pub fn apply_timezone_change(&mut self, target: TimezoneTarget, chosen: Option<Tz>) {
+        match target {
+            TimezoneTarget::Primary => {
+                if let Some(new_tz) = chosen {
+                    let old_primary = active_tz();
+                    let old_secondary = secondary_tz();
+                    if old_secondary.is_some_and(|sec| same_timezone(sec, new_tz)) {
+                        // Swap old primary into secondary!
+                        set_active_tz(new_tz);
+                        set_secondary_tz(Some(old_primary));
+                        self.toast = Some(Toast::info(format!(
+                            "Swapped timezones: primary {} · 2nd {}",
+                            new_tz.name(),
+                            old_primary.name()
+                        )));
+                    } else {
+                        set_active_tz(new_tz);
+                        self.toast =
+                            Some(Toast::info(format!("Timezone set to {}", new_tz.name())));
+                    }
+                    self.cache.user_timezone = Some(active_tz().name().to_string());
+                    self.cache.secondary_timezone = secondary_tz().map(|t| t.name().to_string());
+                    self.cache.year_summaries.clear();
+                    self.save_state();
+                    let _ = self.cache.save(&self.paths.cache_file);
+                    if self.state.view == CalendarView::Year {
+                        self.ensure_year_summary_loaded(self.selected_date.year());
+                    }
+                    self.scroll_to_now();
+                    self.check_meeting_notifications();
                 }
-                if q.is_empty() {
-                    return true;
+            }
+            TimezoneTarget::Secondary => match chosen {
+                None => {
+                    set_secondary_tz(None);
+                    self.cache.secondary_timezone = None;
+                    self.save_state();
+                    let _ = self.cache.save(&self.paths.cache_file);
+                    self.toast = Some(Toast::info("Cleared secondary timezone"));
                 }
-                if ev.event_type == "workingLocation" {
-                    return true;
+                Some(new_sec) => {
+                    if same_timezone(new_sec, active_tz()) {
+                        set_secondary_tz(None);
+                        self.cache.secondary_timezone = None;
+                        self.save_state();
+                        let _ = self.cache.save(&self.paths.cache_file);
+                        self.toast = Some(Toast::warning(
+                            "Secondary timezone matches primary — cleared",
+                        ));
+                    } else {
+                        set_secondary_tz(Some(new_sec));
+                        self.cache.secondary_timezone = Some(new_sec.name().to_string());
+                        self.save_state();
+                        let _ = self.cache.save(&self.paths.cache_file);
+                        self.toast = Some(Toast::info(format!(
+                            "Secondary timezone set to {}",
+                            new_sec.name()
+                        )));
+                    }
                 }
-                ev.summary.to_lowercase().contains(&q)
-                    || ev
-                        .description
-                        .as_deref()
-                        .is_some_and(|d| d.to_lowercase().contains(&q))
-                    || ev
-                        .location
-                        .as_deref()
-                        .is_some_and(|l| l.to_lowercase().contains(&q))
-                    || ev.attendees.iter().any(|a| {
-                        a.email.to_lowercase().contains(&q)
-                            || a.display_name
-                                .as_deref()
-                                .is_some_and(|n| n.to_lowercase().contains(&q))
-                    })
-            })
-            .collect()
+            },
+        }
     }
 
-    /// Ordered selectable events on `date` (all-day banners first, then timed sorted by start time).
+    fn calendar_api_tz(&self) -> Option<Tz> {
+        self.cache.timezone.as_deref().and_then(parse_tz)
+    }
+
+    fn filtered_events(&self) -> Vec<&CalendarEvent> {
+        filter_events(
+            &self.cache.events,
+            self.state.show_declined,
+            &self.search_query,
+        )
+    }
+
     fn selectable_events_on_date(&self, date: NaiveDate) -> Vec<&CalendarEvent> {
-        let mut items: Vec<&CalendarEvent> = self
-            .filtered_events()
-            .into_iter()
-            .filter(|ev| ev.event_type != "workingLocation" && ev.occurs_on_date(date))
-            .collect();
-        items.sort_by(|a, b| {
-            let a_all = a.is_all_day_banner();
-            let b_all = b.is_all_day_banner();
-            b_all
-                .cmp(&a_all)
-                .then_with(|| a.start_minutes(date).cmp(&b.start_minutes(date)))
-                .then_with(|| b.end_minutes(date).cmp(&a.end_minutes(date)))
-                .then_with(|| {
-                    (a.self_rsvp == RsvpStatus::Declined)
-                        .cmp(&(b.self_rsvp == RsvpStatus::Declined))
-                })
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        items
+        let filtered = self.filtered_events();
+        selectable_events_from(&filtered, date)
     }
 
     fn selected_event(&self) -> Option<&CalendarEvent> {
@@ -813,6 +965,19 @@ impl App {
     }
 
     fn ensure_valid_selection(&mut self) {
+        if self.state.view == CalendarView::Schedule {
+            let flat = self.schedule_flat_events();
+            if let Some(ref cur) = self.selected_event_id {
+                if flat
+                    .iter()
+                    .any(|(d, id)| *d == self.selected_date && id == cur)
+                {
+                    return;
+                }
+            }
+            self.snap_schedule_selection_near(self.selected_date);
+            return;
+        }
         let day_ids: Vec<String> = self
             .selectable_events_on_date(self.selected_date)
             .into_iter()
@@ -846,6 +1011,43 @@ impl App {
         self.selected_event_id = Some(day_events[0].id.clone());
     }
 
+    /// Flat list of `(date, event_id)` in chronological Schedule order.
+    fn schedule_flat_events(&self) -> Vec<(NaiveDate, String)> {
+        let filtered = self.filtered_events();
+        let groups = build_schedule_days(
+            &filtered,
+            &self.cache.events,
+            self.loaded_window,
+            self.synced_window,
+            self.selected_date,
+        );
+        let mut out = Vec::new();
+        for g in groups {
+            for ev in g.events {
+                out.push((g.date, ev.id.clone()));
+            }
+        }
+        out
+    }
+
+    fn snap_schedule_selection_near(&mut self, anchor: NaiveDate) {
+        let flat = self.schedule_flat_events();
+        if flat.is_empty() {
+            self.selected_event_id = None;
+            return;
+        }
+        // First event on or after anchor, otherwise last event before anchor
+        let target = flat
+            .iter()
+            .find(|(d, _)| *d >= anchor)
+            .or_else(|| flat.last())
+            .cloned();
+        if let Some((d, id)) = target {
+            self.selected_date = d;
+            self.selected_event_id = Some(id);
+        }
+    }
+
     fn focus_cached_event(&mut self, id_or_uid: &str) -> bool {
         let found = self
             .cache
@@ -861,7 +1063,7 @@ impl App {
         } else if let Some(sd) = ev.start_date {
             self.selected_date = sd;
         }
-        if self.state.view == CalendarView::Week
+        if matches!(self.state.view, CalendarView::Week | CalendarView::Month)
             && !self.state.seven_day_mode
             && matches!(self.selected_date.weekday(), Weekday::Sat | Weekday::Sun)
         {
@@ -931,6 +1133,7 @@ impl App {
         self.hyperlinks.clear();
 
         let last_synced_label = self.format_last_synced();
+        let calendar_api_tz = self.calendar_api_tz();
         let visible_events = filter_events(
             &self.cache.events,
             self.state.show_declined,
@@ -941,6 +1144,23 @@ impl App {
             .selected_event_id
             .as_deref()
             .and_then(|id| self.cache.events.iter().find(|e| e.id == id));
+        let alert_modal_event = self
+            .alert_modal
+            .event_id
+            .as_deref()
+            .and_then(|id| self.cache.events.iter().find(|e| e.id == id));
+
+        let schedule_days = if self.state.view == CalendarView::Schedule {
+            build_schedule_days(
+                &visible_events,
+                &self.cache.events,
+                self.loaded_window,
+                self.synced_window,
+                self.selected_date,
+            )
+        } else {
+            Vec::new()
+        };
 
         let today = now_local().date_naive();
         let grid_dates = visible_dates_for_grid(
@@ -951,6 +1171,11 @@ impl App {
         let mut conflicting_by_date: HashMap<NaiveDate, HashSet<String>> = HashMap::new();
         for &d in &grid_dates {
             conflicting_by_date.insert(d, compute_conflicting_ids(&self.cache.events, d));
+        }
+        for group in &schedule_days {
+            conflicting_by_date
+                .entry(group.date)
+                .or_insert_with(|| compute_conflicting_ids(&self.cache.events, group.date));
         }
         conflicting_by_date
             .entry(today)
@@ -992,8 +1217,15 @@ impl App {
             .map(HashSet::len)
             .unwrap_or(0);
 
-        let next_meeting_text = upcoming_meeting_countdown_minutes(&self.cache.events, now_local())
-            .map(|(ev, mins)| {
+        let now_tz = now_local();
+        let now_inst = Instant::now();
+        let alert_banner = self
+            .notifications
+            .active_starting_banner_event(&self.cache.events, now_tz, now_inst)
+            .map(|(ev, diff)| NotificationState::format_banner_text(ev, diff));
+
+        let next_meeting_text =
+            upcoming_meeting_countdown_minutes(&self.cache.events, now_tz).map(|(ev, mins)| {
                 if mins <= 0 {
                     format!("{} (now)", ev.summary)
                 } else if mins < 60 {
@@ -1003,22 +1235,48 @@ impl App {
                 }
             });
 
+        let loading_year_summary = self
+            .year_summary_loading
+            .contains(&self.selected_date.year());
+
+        let year_summaries = &self.cache.year_summaries;
+        let synced_win = self.synced_window.or(self.loaded_window);
+        let search_non_empty = !self.search_query.trim().is_empty();
+        let show_declined = self.state.show_declined;
+        let visible_ref = &visible_events;
+
+        let year_summary_fn = |d: NaiveDate| -> YearDaySummary {
+            compute_year_day_summary(
+                d,
+                visible_ref,
+                year_summaries,
+                synced_win,
+                search_non_empty,
+                show_declined,
+            )
+        };
+
         let ctx = RenderContext {
             view: self.state.view,
             selected_date: self.selected_date,
             seven_day_mode: self.state.seven_day_mode,
             show_declined: self.state.show_declined,
+            schedule_cozy: self.state.schedule_cozy,
             rows_per_hour: self.state.rows_per_hour,
             scroll_row: self.scroll_row,
+            schedule_scroll: &self.schedule_scroll,
             visible_events: &visible_events,
             all_events: &self.cache.events,
             day_events: &day_events,
+            schedule_days: &schedule_days,
             selected_event,
+            alert_modal_event,
             working_hours: &self.cache.working_hours,
             conflicting_by_date: &conflicting_by_date,
             today_work_location: today_work_location.as_ref(),
-            alert_banner: self.alert_banner.as_deref(),
+            alert_banner: alert_banner.as_deref(),
             syncing: self.syncing,
+            loading_year_summary,
             spinner_tick: self.spinner_tick,
             last_synced_label: last_synced_label.as_deref(),
             offline: self.offline,
@@ -1030,6 +1288,7 @@ impl App {
             search_active: self.search_active,
             search_query: &self.search_query,
             toast: self.toast.as_ref(),
+            calendar_api_tz,
         };
 
         let mut render_out = crate::ui::RenderOutput::default();
@@ -1039,8 +1298,11 @@ impl App {
                 area,
                 frame.buffer_mut(),
                 &ctx,
+                year_summary_fn,
                 &mut self.details_popup,
                 &self.view_picker,
+                &self.tz_modal,
+                &mut self.alert_modal,
                 &self.api_error_modal,
                 &self.login_modal,
                 &mut self.help_modal,
@@ -1114,7 +1376,18 @@ impl App {
             return None;
         }
 
-        // 5. ViewPickerModal
+        // 5. TimezoneModal
+        if self.tz_modal.open {
+            let cal_tz = self.calendar_api_tz();
+            if let TimezoneModalAction::Apply(target, chosen) =
+                self.tz_modal.handle_key(key, cal_tz)
+            {
+                self.apply_timezone_change(target, chosen);
+            }
+            return None;
+        }
+
+        // 6. ViewPickerModal
         if self.view_picker.open {
             if let ViewPickerAction::Select(new_view) = self.view_picker.handle_key(key) {
                 self.switch_view(new_view);
@@ -1122,10 +1395,74 @@ impl App {
             return None;
         }
 
-        // 6. EventDetailsPopup
+        // 7. MeetingStartAlertModal
+        if self.alert_modal.open {
+            let alert_ev_id = self.alert_modal.event_id.clone();
+            match self.alert_modal.handle_key(key) {
+                MeetingStartAlertAction::JoinMeet => {
+                    if let Some(ref id) = alert_ev_id {
+                        self.notifications.dismiss(id);
+                        let url = self
+                            .cache
+                            .events
+                            .iter()
+                            .find(|e| e.id == *id)
+                            .and_then(|e| e.hangout_link.clone().or_else(|| e.html_link.clone()));
+                        if let Some(u) = url {
+                            self.open_external_url(&u);
+                        } else {
+                            self.toast = Some(Toast::info("No Meet or calendar link for event"));
+                        }
+                    }
+                }
+                MeetingStartAlertAction::OpenMap => {
+                    if let Some(ref id) = alert_ev_id {
+                        let url = self
+                            .cache
+                            .events
+                            .iter()
+                            .find(|e| e.id == *id)
+                            .and_then(|e| e.primary_location_maps_link().map(|(_, u)| u));
+                        if let Some(u) = url {
+                            self.open_external_url(&u);
+                        } else {
+                            self.toast = Some(Toast::info("Event has no physical location"));
+                        }
+                    }
+                }
+                MeetingStartAlertAction::OpenLinks => {
+                    if let Some(ref id) = alert_ev_id {
+                        let url = self
+                            .cache
+                            .events
+                            .iter()
+                            .find(|e| e.id == *id)
+                            .and_then(|e| e.html_link.clone().or_else(|| e.hangout_link.clone()));
+                        if let Some(u) = url {
+                            self.open_external_url(&u);
+                        }
+                    }
+                }
+                MeetingStartAlertAction::Snooze5m => {
+                    if let Some(ref id) = alert_ev_id {
+                        self.notifications.snooze_5m(id, Instant::now());
+                        self.toast = Some(Toast::info("Snoozed meeting alert for 5m"));
+                    }
+                }
+                MeetingStartAlertAction::Dismiss => {
+                    if let Some(ref id) = alert_ev_id {
+                        self.notifications.dismiss(id);
+                    }
+                }
+                MeetingStartAlertAction::None => {}
+            }
+            return None;
+        }
+
+        // 8. EventDetailsPopup
         if self.details_popup.open {
             match self.details_popup.handle_key(key) {
-                EventDetailsAction::JoinMeet => self.action_join_meet(),
+                EventDetailsAction::JoinMeet => self.action_join_meet_selected(),
                 EventDetailsAction::OpenMap => self.action_open_map(),
                 EventDetailsAction::OpenWebLink => self.action_open_web(),
                 EventDetailsAction::Close | EventDetailsAction::None => {}
@@ -1133,7 +1470,7 @@ impl App {
             return None;
         }
 
-        // 7. Search input mode
+        // 9. Search input mode
         if self.search_active {
             match key.code {
                 KeyCode::Esc => {
@@ -1158,7 +1495,7 @@ impl App {
             return None;
         }
 
-        // 8. Normal mode
+        // 10. Normal mode
         match key.code {
             KeyCode::Char('?') => {
                 self.help_modal.toggle();
@@ -1180,17 +1517,77 @@ impl App {
             KeyCode::Char('v') => {
                 self.view_picker.open_with_current(self.state.view);
             }
-            KeyCode::Char('h') | KeyCode::Left => {
-                self.move_day(-1);
+            KeyCode::Char('z') => {
+                let cal_tz = self.calendar_api_tz();
+                self.tz_modal.open_for(TimezoneTarget::Primary, cal_tz);
             }
-            KeyCode::Char('l') | KeyCode::Right => {
-                self.move_day(1);
+            KeyCode::Char('Z') => {
+                let cal_tz = self.calendar_api_tz();
+                self.tz_modal.open_for(TimezoneTarget::Secondary, cal_tz);
             }
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Char('N') => {
+                if let Some(id) = self.selected_event_id.clone() {
+                    self.notifications
+                        .trigger_manual(id.clone(), Instant::now());
+                    TerminalBadgeController::ring_bell();
+                    self.alert_modal.open_for(id);
+                } else {
+                    self.toast = Some(Toast::info("No event selected to alert"));
+                }
+            }
+            KeyCode::Char('s') => {
+                let banner_id = self
+                    .notifications
+                    .active_starting_banner_event(&self.cache.events, now_local(), Instant::now())
+                    .map(|(ev, _)| ev.id.clone());
+                if let Some(id) = banner_id {
+                    self.notifications.snooze_5m(&id, Instant::now());
+                    self.toast = Some(Toast::info("Snoozed meeting alert for 5m"));
+                }
+            }
+            KeyCode::Char('x') => {
+                let banner_id = self
+                    .notifications
+                    .active_starting_banner_event(&self.cache.events, now_local(), Instant::now())
+                    .map(|(ev, _)| ev.id.clone());
+                if let Some(id) = banner_id {
+                    self.notifications.dismiss(&id);
+                    self.toast = Some(Toast::info("Dismissed meeting alert"));
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => match self.state.view {
+                CalendarView::Schedule => self.schedule_move_day(-1),
+                _ => self.move_day(-1),
+            },
+            KeyCode::Char('l') | KeyCode::Right => match self.state.view {
+                CalendarView::Schedule => self.schedule_move_day(1),
+                _ => self.move_day(1),
+            },
+            KeyCode::Char('j') | KeyCode::Down => match self.state.view {
+                CalendarView::Month | CalendarView::Year => self.move_date_by_weeks(1),
+                CalendarView::Schedule => self.schedule_move_event(1),
+                _ => self.move_event_selection(1),
+            },
+            KeyCode::Char('k') | KeyCode::Up => match self.state.view {
+                CalendarView::Month | CalendarView::Year => self.move_date_by_weeks(-1),
+                CalendarView::Schedule => self.schedule_move_event(-1),
+                _ => self.move_event_selection(-1),
+            },
+            KeyCode::Char('[')
+                if matches!(self.state.view, CalendarView::Month | CalendarView::Year) =>
+            {
+                self.move_event_selection(-1);
+            }
+            KeyCode::Char(']')
+                if matches!(self.state.view, CalendarView::Month | CalendarView::Year) =>
+            {
                 self.move_event_selection(1);
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.move_event_selection(-1);
+            KeyCode::Char('{') if self.state.view == CalendarView::Year => {
+                self.move_year_month(-1);
+            }
+            KeyCode::Char('}') if self.state.view == CalendarView::Year => {
+                self.move_year_month(1);
             }
             KeyCode::Char('<') => {
                 self.move_period(-1);
@@ -1198,45 +1595,70 @@ impl App {
             KeyCode::Char('>') => {
                 self.move_period(1);
             }
-            KeyCode::Char('g') | KeyCode::Home => {
-                self.scroll_row = 0;
-            }
-            KeyCode::Char('G') | KeyCode::End => {
-                let total = 24u16.saturating_mul(self.state.rows_per_hour);
-                self.scroll_row = total.saturating_sub(self.grid_body_height.max(1));
-            }
-            KeyCode::Char('d') if ctrl => {
-                let step = (self.grid_body_height / 2).max(4);
-                let max_scroll = 24u16
-                    .saturating_mul(self.state.rows_per_hour)
-                    .saturating_sub(self.grid_body_height.max(1));
-                self.scroll_row = self.scroll_row.saturating_add(step).min(max_scroll);
-            }
-            KeyCode::Char('u') if ctrl => {
-                let step = (self.grid_body_height / 2).max(4);
-                self.scroll_row = self.scroll_row.saturating_sub(step);
-            }
+            KeyCode::Char('g') | KeyCode::Home => self.handle_go_start(),
+            KeyCode::Char('G') | KeyCode::End => self.handle_go_end(),
+            KeyCode::Char('d') if ctrl => match self.state.view {
+                CalendarView::Schedule => self.schedule_move_event(10),
+                _ => {
+                    let step = (self.grid_body_height / 2).max(4);
+                    let max_scroll = 24u16
+                        .saturating_mul(self.state.rows_per_hour)
+                        .saturating_sub(self.grid_body_height.max(1));
+                    self.scroll_row = self.scroll_row.saturating_add(step).min(max_scroll);
+                }
+            },
+            KeyCode::Char('u') if ctrl => match self.state.view {
+                CalendarView::Schedule => self.schedule_move_event(-10),
+                _ => {
+                    let step = (self.grid_body_height / 2).max(4);
+                    self.scroll_row = self.scroll_row.saturating_sub(step);
+                }
+            },
             KeyCode::Char('+') | KeyCode::Char('=') => {
-                self.adjust_zoom(true);
+                if self.state.view == CalendarView::Schedule {
+                    self.state.schedule_cozy = true;
+                    self.save_state();
+                    self.toast = Some(Toast::info("Schedule: Cozy mode"));
+                } else {
+                    self.adjust_zoom(true);
+                }
             }
             KeyCode::Char('-') => {
-                self.adjust_zoom(false);
+                if self.state.view == CalendarView::Schedule {
+                    self.state.schedule_cozy = false;
+                    self.save_state();
+                    self.toast = Some(Toast::info("Schedule: Compact mode"));
+                } else {
+                    self.adjust_zoom(false);
+                }
             }
             KeyCode::Char('t') => {
                 let today = now_local().date_naive();
                 self.selected_date =
-                    if self.state.view == CalendarView::Week && !self.state.seven_day_mode {
+                    if matches!(self.state.view, CalendarView::Week | CalendarView::Month)
+                        && !self.state.seven_day_mode
+                    {
                         clamp_weekday_for_5day(today)
                     } else {
                         today
                     };
-                self.select_default_event_for_day();
+                if self.state.view == CalendarView::Schedule {
+                    self.schedule_scroll.set(0);
+                    self.snap_schedule_selection_near(self.selected_date);
+                } else {
+                    self.select_default_event_for_day();
+                }
                 self.scroll_to_now();
+                if self.state.view == CalendarView::Year {
+                    self.ensure_year_summary_loaded(self.selected_date.year());
+                }
                 self.ensure_window_loaded();
             }
             KeyCode::Char('W') => {
                 self.state.seven_day_mode = !self.state.seven_day_mode;
-                if self.state.view == CalendarView::Week && !self.state.seven_day_mode {
+                if matches!(self.state.view, CalendarView::Week | CalendarView::Month)
+                    && !self.state.seven_day_mode
+                {
                     self.selected_date = clamp_weekday_for_5day(self.selected_date);
                 }
                 self.save_state();
@@ -1260,21 +1682,36 @@ impl App {
             KeyCode::Tab | KeyCode::Char('u') => {
                 self.jump_next_pending_rsvp();
             }
-            KeyCode::Enter | KeyCode::Char('o') => {
+            KeyCode::Enter => match self.state.view {
+                CalendarView::Month => self.switch_view(CalendarView::Day),
+                CalendarView::Year => self.switch_view(CalendarView::Month),
+                _ => {
+                    if self.selected_event().is_some() {
+                        self.details_popup.open();
+                    } else {
+                        self.toast = Some(Toast::info("No event selected"));
+                    }
+                }
+            },
+            KeyCode::Char('o') => {
                 if self.selected_event().is_some() {
                     self.details_popup.open();
                 } else {
                     self.toast = Some(Toast::info("No event selected"));
                 }
             }
-            KeyCode::Char('J') => self.action_join_meet(),
+            KeyCode::Char('J') => self.action_join_meet_banner_or_selected(),
             KeyCode::Char('M') => self.action_open_map(),
             KeyCode::Char('O') => self.action_open_web(),
             KeyCode::Char('R') => {
                 if self.offline {
                     self.toast = Some(Toast::warning("Offline mode — live sync disabled"));
                 } else {
+                    self.cache.year_summaries.clear();
                     self.trigger_sync(true);
+                    if self.state.view == CalendarView::Year {
+                        self.ensure_year_summary_loaded(self.selected_date.year());
+                    }
                 }
             }
             KeyCode::Char('L') => {
@@ -1295,46 +1732,240 @@ impl App {
 
     fn switch_view(&mut self, new_view: CalendarView) {
         self.state.view = new_view;
-        if new_view == CalendarView::Week && !self.state.seven_day_mode {
+        if matches!(new_view, CalendarView::Week | CalendarView::Month)
+            && !self.state.seven_day_mode
+        {
             self.selected_date = clamp_weekday_for_5day(self.selected_date);
         }
         self.save_state();
-        self.ensure_valid_selection();
-        if new_view.is_time_grid() {
-            self.scroll_to_selected_event();
+        match new_view {
+            CalendarView::Year => {
+                self.ensure_valid_selection();
+                self.ensure_year_summary_loaded(self.selected_date.year());
+            }
+            CalendarView::Schedule => {
+                self.schedule_scroll.set(0);
+                self.snap_schedule_selection_near(self.selected_date);
+                self.ensure_window_loaded();
+            }
+            _ => {
+                self.ensure_valid_selection();
+                if new_view.is_time_grid() {
+                    self.scroll_to_selected_event();
+                }
+                self.ensure_window_loaded();
+            }
         }
     }
 
     fn move_day(&mut self, delta: i64) {
         let mut next = self.selected_date + Duration::days(delta);
-        if self.state.view == CalendarView::Week && !self.state.seven_day_mode {
+        if matches!(self.state.view, CalendarView::Week | CalendarView::Month)
+            && !self.state.seven_day_mode
+        {
             while matches!(next.weekday(), Weekday::Sat | Weekday::Sun) {
                 next += Duration::days(if delta >= 0 { 1 } else { -1 });
             }
         }
+        let prev_year = self.selected_date.year();
         self.selected_date = next;
         self.select_default_event_for_day();
         self.scroll_to_selected_event();
+        if self.state.view == CalendarView::Year && next.year() != prev_year {
+            self.ensure_year_summary_loaded(next.year());
+        }
+        self.ensure_window_loaded();
+    }
+
+    fn move_date_by_weeks(&mut self, delta_weeks: i64) {
+        let prev_year = self.selected_date.year();
+        let mut next = self.selected_date + Duration::days(delta_weeks * 7);
+        if self.state.view == CalendarView::Month && !self.state.seven_day_mode {
+            next = clamp_weekday_for_5day(next);
+        }
+        self.selected_date = next;
+        self.select_default_event_for_day();
+        if self.state.view == CalendarView::Year && next.year() != prev_year {
+            self.ensure_year_summary_loaded(next.year());
+        }
+        self.ensure_window_loaded();
+    }
+
+    fn move_year_month(&mut self, delta_months: i32) {
+        let prev_year = self.selected_date.year();
+        self.selected_date = shift_month(self.selected_date, delta_months);
+        self.select_default_event_for_day();
+        if self.selected_date.year() != prev_year {
+            self.ensure_year_summary_loaded(self.selected_date.year());
+        }
         self.ensure_window_loaded();
     }
 
     fn move_period(&mut self, dir: i32) {
         let d = i64::from(dir);
+        let prev_year = self.selected_date.year();
         self.selected_date = match self.state.view {
             CalendarView::Day => self.selected_date + Duration::days(d),
             CalendarView::FourDay => self.selected_date + Duration::days(d * 4),
-            CalendarView::Week | CalendarView::Schedule => {
-                self.selected_date + Duration::days(d * 7)
-            }
-            CalendarView::Month => shift_month(self.selected_date, dir),
+            CalendarView::Week => self.selected_date + Duration::days(d * 7),
+            CalendarView::Month | CalendarView::Schedule => shift_month(self.selected_date, dir),
             CalendarView::Year => shift_month(self.selected_date, dir * 12),
         };
-        if self.state.view == CalendarView::Week && !self.state.seven_day_mode {
+        if matches!(self.state.view, CalendarView::Week | CalendarView::Month)
+            && !self.state.seven_day_mode
+        {
             self.selected_date = clamp_weekday_for_5day(self.selected_date);
         }
-        self.select_default_event_for_day();
-        self.scroll_to_selected_event();
+        if self.state.view == CalendarView::Schedule {
+            self.schedule_scroll.set(0);
+            self.snap_schedule_selection_near(self.selected_date);
+        } else {
+            self.select_default_event_for_day();
+            self.scroll_to_selected_event();
+        }
+        if self.state.view == CalendarView::Year && self.selected_date.year() != prev_year {
+            self.ensure_year_summary_loaded(self.selected_date.year());
+        }
         self.ensure_window_loaded();
+    }
+
+    fn handle_go_start(&mut self) {
+        match self.state.view {
+            CalendarView::Month => {
+                let mut d =
+                    first_day_of_month(self.selected_date.year(), self.selected_date.month());
+                if !self.state.seven_day_mode {
+                    while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+                        d += Duration::days(1);
+                    }
+                }
+                self.selected_date = d;
+                self.select_default_event_for_day();
+                self.ensure_window_loaded();
+            }
+            CalendarView::Year => {
+                self.selected_date =
+                    NaiveDate::from_ymd_opt(self.selected_date.year(), 1, 1).unwrap();
+                self.select_default_event_for_day();
+                self.ensure_window_loaded();
+            }
+            CalendarView::Schedule => {
+                if let Some((d, id)) = self.schedule_flat_events().into_iter().next() {
+                    self.selected_date = d;
+                    self.selected_event_id = Some(id);
+                    self.schedule_scroll.set(0);
+                }
+            }
+            _ => {
+                self.scroll_row = 0;
+            }
+        }
+    }
+
+    fn handle_go_end(&mut self) {
+        match self.state.view {
+            CalendarView::Month => {
+                let mut d =
+                    last_day_of_month(self.selected_date.year(), self.selected_date.month());
+                if !self.state.seven_day_mode {
+                    d = clamp_weekday_for_5day(d);
+                }
+                self.selected_date = d;
+                self.select_default_event_for_day();
+                self.ensure_window_loaded();
+            }
+            CalendarView::Year => {
+                self.selected_date =
+                    NaiveDate::from_ymd_opt(self.selected_date.year(), 12, 31).unwrap();
+                self.select_default_event_for_day();
+                self.ensure_window_loaded();
+            }
+            CalendarView::Schedule => {
+                if let Some((d, id)) = self.schedule_flat_events().into_iter().last() {
+                    self.selected_date = d;
+                    self.selected_event_id = Some(id);
+                }
+            }
+            _ => {
+                let total = 24u16.saturating_mul(self.state.rows_per_hour);
+                self.scroll_row = total.saturating_sub(self.grid_body_height.max(1));
+            }
+        }
+    }
+
+    fn schedule_move_event(&mut self, delta: isize) {
+        let flat = self.schedule_flat_events();
+        if flat.is_empty() {
+            let shift = if delta >= 0 { 30 } else { -14 };
+            self.selected_date += Duration::days(shift);
+            self.trigger_sync(false);
+            return;
+        }
+        let cur_idx = self
+            .selected_event_id
+            .as_deref()
+            .and_then(|id| {
+                flat.iter()
+                    .position(|(d, eid)| *d == self.selected_date && eid == id)
+            })
+            .or_else(|| flat.iter().position(|(d, _)| *d >= self.selected_date))
+            .unwrap_or(0);
+
+        if delta > 0 && cur_idx + 1 >= flat.len() {
+            self.selected_date += Duration::days(30);
+            self.trigger_sync(false);
+            return;
+        }
+        if delta < 0 && cur_idx == 0 {
+            self.selected_date -= Duration::days(14);
+            self.trigger_sync(false);
+            return;
+        }
+
+        let target_idx = (cur_idx as isize + delta).clamp(0, (flat.len() - 1) as isize) as usize;
+        let (d, id) = &flat[target_idx];
+        self.selected_date = *d;
+        self.selected_event_id = Some(id.clone());
+        self.ensure_window_loaded();
+    }
+
+    fn schedule_move_day(&mut self, dir: isize) {
+        let flat = self.schedule_flat_events();
+        let mut unique_days: Vec<NaiveDate> = Vec::new();
+        for (d, _) in &flat {
+            if unique_days.last() != Some(d) {
+                unique_days.push(*d);
+            }
+        }
+        if unique_days.is_empty() {
+            self.selected_date += Duration::days(if dir >= 0 { 30 } else { -14 });
+            self.trigger_sync(false);
+            return;
+        }
+
+        let target_date = if dir > 0 {
+            unique_days
+                .iter()
+                .copied()
+                .find(|&d| d > self.selected_date)
+        } else {
+            unique_days
+                .iter()
+                .rev()
+                .copied()
+                .find(|&d| d < self.selected_date)
+        };
+
+        if let Some(d) = target_date {
+            self.selected_date = d;
+            if let Some((_, id)) = flat.iter().find(|(ed, _)| *ed == d) {
+                self.selected_event_id = Some(id.clone());
+            }
+            self.ensure_window_loaded();
+        } else {
+            self.selected_date += Duration::days(if dir >= 0 { 30 } else { -14 });
+            self.trigger_sync(false);
+        }
     }
 
     fn move_event_selection(&mut self, delta: isize) {
@@ -1344,14 +1975,15 @@ impl App {
             .map(|e| e.id.clone())
             .collect();
         if day_ids.is_empty() {
-            // If no events on day, scroll the time grid gently instead
-            if delta > 0 {
-                let max_scroll = 24u16
-                    .saturating_mul(self.state.rows_per_hour)
-                    .saturating_sub(self.grid_body_height.max(1));
-                self.scroll_row = self.scroll_row.saturating_add(1).min(max_scroll);
-            } else {
-                self.scroll_row = self.scroll_row.saturating_sub(1);
+            if self.state.view.is_time_grid() {
+                if delta > 0 {
+                    let max_scroll = 24u16
+                        .saturating_mul(self.state.rows_per_hour)
+                        .saturating_sub(self.grid_body_height.max(1));
+                    self.scroll_row = self.scroll_row.saturating_add(1).min(max_scroll);
+                } else {
+                    self.scroll_row = self.scroll_row.saturating_sub(1);
+                }
             }
             return;
         }
@@ -1382,7 +2014,6 @@ impl App {
         if new_rph == old_rph {
             return;
         }
-        // Preserve the top visible minute of day across zoom changes
         let top_min = (u32::from(self.scroll_row) * 60) / u32::from(old_rph);
         self.state.rows_per_hour = new_rph;
         let max_scroll = 24u16
@@ -1425,7 +2056,7 @@ impl App {
             .unwrap_or(0);
         let (date, _, id) = &pending[next_idx];
         self.selected_date = *date;
-        if self.state.view == CalendarView::Week
+        if matches!(self.state.view, CalendarView::Week | CalendarView::Month)
             && !self.state.seven_day_mode
             && matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
         {
@@ -1436,11 +2067,28 @@ impl App {
         self.ensure_window_loaded();
     }
 
-    fn action_join_meet(&mut self) {
-        if let Some(url) = self.selected_event().and_then(|e| e.hangout_link.clone()) {
+    fn action_join_meet_banner_or_selected(&mut self) {
+        let banner_url = self
+            .notifications
+            .active_starting_banner_event(&self.cache.events, now_local(), Instant::now())
+            .and_then(|(ev, _)| ev.hangout_link.clone().or_else(|| ev.html_link.clone()));
+        if let Some(url) = banner_url {
+            self.open_external_url(&url);
+            return;
+        }
+        self.action_join_meet_selected();
+    }
+
+    fn action_join_meet_selected(&mut self) {
+        if let Some(url) = self
+            .selected_event()
+            .and_then(|e| e.hangout_link.clone().or_else(|| e.html_link.clone()))
+        {
             self.open_external_url(&url);
         } else {
-            self.toast = Some(Toast::info("Selected event has no video meeting link"));
+            self.toast = Some(Toast::info(
+                "Selected event has no video meeting or web link",
+            ));
         }
     }
 
@@ -1470,7 +2118,7 @@ pub fn parse_cli_date(raw: &str) -> Result<NaiveDate> {
         .map_err(|_| anyhow::anyhow!("invalid --date `{raw}` (expected YYYY-MM-DD)"))
 }
 
-fn filter_events<'a>(
+pub fn filter_events<'a>(
     events: &'a [CalendarEvent],
     show_declined: bool,
     search_query: &str,
@@ -1507,7 +2155,7 @@ fn filter_events<'a>(
         .collect()
 }
 
-fn selectable_events_from<'a>(
+pub fn selectable_events_from<'a>(
     filtered: &[&'a CalendarEvent],
     date: NaiveDate,
 ) -> Vec<&'a CalendarEvent> {
@@ -1531,7 +2179,253 @@ fn selectable_events_from<'a>(
     items
 }
 
-#[allow(dead_code)]
-fn _keep_parse_tz_referenced() {
-    let _ = parse_tz;
+/// Overlay live filtered `cache.events` on `year_summaries` whenever `search_non_empty`
+/// or `date` falls within `synced_window`.
+pub fn compute_year_day_summary(
+    date: NaiveDate,
+    visible_events: &[&CalendarEvent],
+    year_summaries: &HashMap<i32, HashMap<String, YearDaySummary>>,
+    synced_window: Option<(NaiveDate, NaiveDate)>,
+    search_non_empty: bool,
+    show_declined: bool,
+) -> YearDaySummary {
+    let in_synced = synced_window.is_some_and(|(lo, hi)| date >= lo && date <= hi);
+    if search_non_empty || in_synced {
+        let mut summary = YearDaySummary::default();
+        for &ev in visible_events {
+            if ev.event_type == "workingLocation" || !ev.occurs_on_date(date) {
+                continue;
+            }
+            if ev.self_rsvp == RsvpStatus::Declined {
+                summary.declined_count += 1;
+                if show_declined {
+                    // Declined still tracked separately; only count non-declined toward heat intensity
+                }
+            } else {
+                summary.event_count += 1;
+                if ev.event_type == "outOfOffice" {
+                    summary.has_ooo = true;
+                }
+                if ev.is_all_day_banner() {
+                    summary.has_all_day = true;
+                }
+            }
+        }
+        return summary;
+    }
+
+    let key = date.format("%Y-%m-%d").to_string();
+    year_summaries
+        .get(&date.year())
+        .and_then(|m| m.get(&key))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Build chronological `ScheduleDayGroup`s across the union of `synced_window` and `loaded_window`,
+/// omitting empty days EXCEPT inserting an empty Today divider in chronological order when
+/// today lies within the loaded window and has no events.
+pub fn build_schedule_days<'a>(
+    filtered_events: &[&'a CalendarEvent],
+    all_events: &'a [CalendarEvent],
+    loaded_window: Option<(NaiveDate, NaiveDate)>,
+    synced_window: Option<(NaiveDate, NaiveDate)>,
+    anchor: NaiveDate,
+) -> Vec<ScheduleDayGroup<'a>> {
+    let (win_start, win_end) = match (loaded_window, synced_window) {
+        (Some((l0, l1)), Some((s0, s1))) => (l0.min(s0), l1.max(s1)),
+        (Some(w), None) | (None, Some(w)) => w,
+        (None, None) => (anchor - Duration::days(14), anchor + Duration::days(90)),
+    };
+
+    let today = now_local().date_naive();
+    let mut groups = Vec::new();
+    let mut d = win_start;
+    while d <= win_end {
+        let events = selectable_events_from(filtered_events, d);
+        let is_today = d == today;
+        if !events.is_empty() || is_today {
+            let work_location = all_events
+                .iter()
+                .find(|ev| ev.event_type == "workingLocation" && ev.occurs_on_date(d))
+                .and_then(|ev| ev.work_location.as_ref());
+            groups.push(ScheduleDayGroup {
+                date: d,
+                is_today,
+                work_location,
+                events,
+            });
+        }
+        d += Duration::days(1);
+    }
+    groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ev(id: &str, start: &str, end: &str) -> CalendarEvent {
+        CalendarEvent {
+            id: id.to_string(),
+            ical_uid: None,
+            summary: id.to_string(),
+            description: None,
+            location: None,
+            start_rfc3339: Some(start.to_string()),
+            end_rfc3339: Some(end.to_string()),
+            start_date: None,
+            end_date: None,
+            all_day: false,
+            event_type: "default".to_string(),
+            work_location: None,
+            ooo_decline_mode: None,
+            ooo_decline_message: None,
+            recurring_event_id: None,
+            recurrence_rules: Vec::new(),
+            hangout_link: None,
+            html_link: None,
+            self_rsvp: RsvpStatus::Accepted,
+            is_organizer: true,
+            organizer_email: None,
+            attendees: Vec::new(),
+            conference_rooms: Vec::new(),
+            conference_room_emails: Vec::new(),
+            attachments: Vec::new(),
+            html_links: Vec::new(),
+            color_id: None,
+            visibility: None,
+            guests_can_modify: false,
+            transparency: None,
+        }
+    }
+
+    #[test]
+    fn year_day_summary_overlays_live_window_and_falls_back_to_year_cache() {
+        let _tz_lock = crate::models::tz_test_guard();
+        set_active_tz(chrono_tz::America::Los_Angeles);
+        let d_in = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let d_out = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+
+        let ev = make_ev(
+            "live1",
+            "2026-07-15T10:00:00-07:00",
+            "2026-07-15T11:00:00-07:00",
+        );
+        let visible = vec![&ev];
+        let mut year_map: HashMap<i32, HashMap<String, YearDaySummary>> = HashMap::new();
+        let mut y2026 = HashMap::new();
+        y2026.insert(
+            "2026-07-15".to_string(),
+            YearDaySummary {
+                event_count: 9,
+                ..Default::default()
+            },
+        );
+        y2026.insert(
+            "2026-11-20".to_string(),
+            YearDaySummary {
+                event_count: 4,
+                has_ooo: true,
+                ..Default::default()
+            },
+        );
+        year_map.insert(2026, y2026);
+
+        let win = Some((
+            NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 7, 31).unwrap(),
+        ));
+
+        // Inside synced window: live overlay wins (1 live event instead of stale 9)
+        let s_in = compute_year_day_summary(d_in, &visible, &year_map, win, false, true);
+        assert_eq!(s_in.event_count, 1);
+
+        // Outside synced window: falls back to year_summaries
+        let s_out = compute_year_day_summary(d_out, &visible, &year_map, win, false, true);
+        assert_eq!(s_out.event_count, 4);
+        assert!(s_out.has_ooo);
+    }
+
+    #[test]
+    fn build_schedule_days_hides_empty_days_but_inserts_empty_today_divider() {
+        let _tz_lock = crate::models::tz_test_guard();
+        set_active_tz(chrono_tz::America::Los_Angeles);
+        let today = now_local().date_naive();
+        let d_before = today - Duration::days(2);
+        let d_after = today + Duration::days(3);
+
+        let tz = active_tz();
+        let ev1 = make_ev(
+            "before",
+            &crate::models::local_datetime_to_rfc3339(
+                d_before,
+                chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+                tz,
+            ),
+            &crate::models::local_datetime_to_rfc3339(
+                d_before,
+                chrono::NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+                tz,
+            ),
+        );
+        let ev2 = make_ev(
+            "after",
+            &crate::models::local_datetime_to_rfc3339(
+                d_after,
+                chrono::NaiveTime::from_hms_opt(14, 0, 0).unwrap(),
+                tz,
+            ),
+            &crate::models::local_datetime_to_rfc3339(
+                d_after,
+                chrono::NaiveTime::from_hms_opt(15, 0, 0).unwrap(),
+                tz,
+            ),
+        );
+        let all = vec![ev1, ev2];
+        let filtered: Vec<&CalendarEvent> = all.iter().collect();
+        let win = Some((d_before - Duration::days(1), d_after + Duration::days(1)));
+
+        let groups = build_schedule_days(&filtered, &all, win, win, today);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].date, d_before);
+        assert_eq!(groups[0].events.len(), 1);
+        assert_eq!(groups[1].date, today);
+        assert!(groups[1].is_today);
+        assert!(groups[1].events.is_empty());
+        assert_eq!(groups[2].date, d_after);
+        assert_eq!(groups[2].events.len(), 1);
+    }
+
+    #[test]
+    fn primary_timezone_swap_with_secondary_and_clear() {
+        let _tz_lock = crate::models::tz_test_guard();
+        let tmp = std::env::temp_dir().join(format!("cal-dash-tz-swap-{}", std::process::id()));
+        let paths =
+            AppPaths::from_roots(tmp.join("cfg"), tmp.join("data"), tmp.join("cache"), None);
+        let mut app = App::new(
+            Config::default(),
+            paths.config_file.clone(),
+            paths,
+            None,
+            None,
+            true,
+            0,
+        )
+        .unwrap();
+
+        set_active_tz(chrono_tz::America::Los_Angeles);
+        set_secondary_tz(Some(chrono_tz::Asia::Hong_Kong));
+
+        // Picking current secondary as new primary swaps old primary into secondary
+        app.apply_timezone_change(TimezoneTarget::Primary, Some(chrono_tz::Asia::Hong_Kong));
+        assert_eq!(active_tz(), chrono_tz::Asia::Hong_Kong);
+        assert_eq!(secondary_tz(), Some(chrono_tz::America::Los_Angeles));
+
+        // Clearing secondary sets it to None
+        app.apply_timezone_change(TimezoneTarget::Secondary, None);
+        assert_eq!(secondary_tz(), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
