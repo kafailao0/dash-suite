@@ -276,6 +276,7 @@ pub struct StatusSummary<'a> {
     pub search_active: bool,
     pub search_query: &'a str,
     pub search_match_count: usize,
+    pub move_status: Option<String>,
     pub syncing: bool,
     pub spinner_tick: usize,
     pub toast: Option<&'a Toast>,
@@ -290,6 +291,17 @@ pub fn render_status_bar(area: Rect, buf: &mut Buffer, summary: &StatusSummary<'
     let y = area.y;
     for x in area.x..area.x + area.width {
         buf[(x, y)].set_symbol(" ").set_style(theme::base_style());
+    }
+
+    if let Some(ref move_text) = summary.move_status {
+        let line = Line::from(Span::styled(
+            format!(" {} {move_text}", icons::BOLT),
+            Style::default()
+                .fg(theme::MOCHA_GREEN)
+                .add_modifier(Modifier::BOLD),
+        ));
+        buf.set_line(area.x, y, &line, area.width);
+        return;
     }
 
     if summary.search_active {
@@ -420,6 +432,7 @@ pub fn render_keybinding_bar(
     has_map: bool,
     search_active: bool,
     has_filter: bool,
+    in_move_mode: bool,
 ) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -430,7 +443,16 @@ pub fn render_keybinding_bar(
     }
 
     let mut hints: Vec<(&str, &str)> = Vec::new();
-    if search_active {
+    if in_move_mode {
+        hints.push(("1-9", "Pick slot"));
+        hints.push(("Enter", "Move here"));
+        hints.push(("j/k/h/l", "Navigate"));
+        hints.push(("</>", "Week"));
+        hints.push(("i", "My cal only"));
+        hints.push(("w", "All hours"));
+        hints.push(("W", "5d/7d"));
+        hints.push(("Esc/f", "Cancel"));
+    } else if search_active {
         hints.push(("Enter", "Keep filter"));
         hints.push(("Esc", "Clear & exit"));
     } else {
@@ -474,6 +496,10 @@ pub fn render_keybinding_bar(
         }
         hints.push(("t", "Today"));
         hints.push(("v", "View"));
+        hints.push(("a/e/d", "Add/Edit/Del"));
+        hints.push(("y/m/n", "RSVP"));
+        hints.push(("f", "Move"));
+        hints.push(("w", "Loc"));
         hints.push(("z/Z", "TZ"));
         if has_meet {
             hints.push(("J", "Meet"));

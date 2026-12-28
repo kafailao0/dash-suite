@@ -37,6 +37,10 @@ pub enum EventDetailsAction {
     JoinMeet,
     OpenMap,
     OpenWebLink,
+    Rsvp(RsvpStatus),
+    OpenRecurringRsvp,
+    Edit,
+    Move,
 }
 
 impl EventDetailsPopup {
@@ -95,6 +99,21 @@ impl EventDetailsPopup {
             KeyCode::Char('J') => EventDetailsAction::JoinMeet,
             KeyCode::Char('M') => EventDetailsAction::OpenMap,
             KeyCode::Char('O') => EventDetailsAction::OpenWebLink,
+            KeyCode::Char('y') => EventDetailsAction::Rsvp(RsvpStatus::Accepted),
+            KeyCode::Char('m') => EventDetailsAction::Rsvp(RsvpStatus::Tentative),
+            KeyCode::Char('n') => EventDetailsAction::Rsvp(RsvpStatus::Declined),
+            KeyCode::Char('r') => {
+                self.close();
+                EventDetailsAction::OpenRecurringRsvp
+            }
+            KeyCode::Char('e') => {
+                self.close();
+                EventDetailsAction::Edit
+            }
+            KeyCode::Char('f') => {
+                self.close();
+                EventDetailsAction::Move
+            }
             _ => EventDetailsAction::None,
         }
     }
@@ -1322,6 +1341,8 @@ pub enum MeetingStartAlertAction {
     OpenLinks,
     Snooze5m,
     Dismiss,
+    Rsvp(RsvpStatus),
+    OpenRecurringRsvp,
 }
 
 impl MeetingStartAlertModal {
@@ -1349,6 +1370,18 @@ impl MeetingStartAlertModal {
             }
             KeyCode::Char('M') => MeetingStartAlertAction::OpenMap,
             KeyCode::Char('O') => MeetingStartAlertAction::OpenLinks,
+            KeyCode::Char('m') => {
+                self.close();
+                MeetingStartAlertAction::Rsvp(RsvpStatus::Tentative)
+            }
+            KeyCode::Char('n') => {
+                self.close();
+                MeetingStartAlertAction::Rsvp(RsvpStatus::Declined)
+            }
+            KeyCode::Char('r') => {
+                self.close();
+                MeetingStartAlertAction::OpenRecurringRsvp
+            }
             KeyCode::Char('s') => {
                 self.close();
                 MeetingStartAlertAction::Snooze5m
@@ -1543,20 +1576,28 @@ pub fn build_help_modal() -> HelpModal {
             ],
         ),
         HelpSection::new(
-            "Events, Links & Alerts",
+            "Events, Authoring & Scheduling",
             vec![
-                HelpEntry::new("Enter", "Open Details (or drill Month→Day, Year→Month)"),
-                HelpEntry::new("o", "Open scrollable Event Details popup"),
                 HelpEntry::new(
-                    "J",
-                    "Join Google Meet (alert banner first, else selected event)",
+                    "a / A / X",
+                    "Create event / recurring event / Out of Office",
                 ),
-                HelpEntry::new("M", "Open Google Maps for selected event location"),
-                HelpEntry::new("O", "Open selected event in Google Calendar web"),
-                HelpEntry::new("s / x", "Snooze (5m) / Dismiss active meeting alert banner"),
                 HelpEntry::new(
-                    "N",
-                    "Manually open Meeting Start Alert modal for selected event",
+                    "e / E",
+                    "Edit selected event in modal / directly in $EDITOR",
+                ),
+                HelpEntry::new("d", "Delete selected event (or recurring series)"),
+                HelpEntry::new(
+                    "y / m / n / r",
+                    "RSVP Yes / Maybe / No / RSVP with note & scope",
+                ),
+                HelpEntry::new("f", "Interactive Move / Find-Time mode (/freeBusy)"),
+                HelpEntry::new("w", "Set Working Location (Home / Office / Custom)"),
+                HelpEntry::new("Enter / o", "Open Details (or drill Month→Day, Year→Month)"),
+                HelpEntry::new("J / M / O", "Join Meet / Open Google Maps / Open in Web"),
+                HelpEntry::new(
+                    "s / x / N",
+                    "Snooze 5m / Dismiss banner / Manual alert modal",
                 ),
             ],
         ),

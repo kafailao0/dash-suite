@@ -650,6 +650,14 @@ impl OooDeclineMode {
         }
     }
 
+    pub fn as_api(self) -> &'static str {
+        match self {
+            OooDeclineMode::DeclineNone => "declineNone",
+            OooDeclineMode::OnlyNew => "declineOnlyNewConflictingInvitations",
+            OooDeclineMode::NewAndExisting => "declineAllConflictingInvitations",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             OooDeclineMode::DeclineNone => "Don't decline",
@@ -1222,6 +1230,11 @@ impl CalendarEvent {
             return strip_recurring_suffix(master).to_string();
         }
         strip_recurring_suffix(&self.id).to_string()
+    }
+
+    /// Alias for [`CalendarEvent::recurring_series_key`].
+    pub fn recurring_series_base_id(&self) -> String {
+        self.recurring_series_key()
     }
 
     pub fn needs_rsvp(&self) -> bool {
@@ -1954,6 +1967,534 @@ pub fn upcoming_meeting_countdown_minutes(
 }
 
 // ---------------------------------------------------------------------------
+// Event Authoring Draft (`a` / `A` / `X` / `e` / `$EDITOR`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventFormSnapshot {
+    pub is_ooo: bool,
+    pub title: String,
+    pub date_str: String,
+    pub end_date_str: String,
+    pub start_time_str: String,
+    pub end_time_str: String,
+    pub recurrence_preset: RecurrencePreset,
+    pub by_days: [bool; 7],
+    pub custom_rrule: String,
+    pub attendees_str: String,
+    pub location: String,
+    pub attach_gvc: bool,
+    pub description: String,
+    pub ooo_auto_decline: bool,
+    pub ooo_decline_mode: OooDeclineMode,
+    pub ooo_decline_message: String,
+    pub guests_can_modify: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct EventFormDraft {
+    pub editing_event_id: Option<String>,
+    pub recurring_master_id: Option<String>,
+    pub edit_master_series: bool,
+    pub existing_hangout_link: Option<String>,
+    pub is_ooo: bool,
+    pub title: String,
+    pub date_str: String,
+    pub end_date_str: String,
+    pub start_time_str: String,
+    pub end_time_str: String,
+    pub recurrence_preset: RecurrencePreset,
+    pub by_days: [bool; 7],
+    pub custom_rrule: String,
+    pub attendees_str: String,
+    pub location: String,
+    pub attach_gvc: bool,
+    pub description: String,
+    pub ooo_auto_decline: bool,
+    pub ooo_decline_mode: OooDeclineMode,
+    pub ooo_decline_message: String,
+    pub guests_can_modify: bool,
+    pub initial_snapshot: EventFormSnapshot,
+}
+
+const BYDAY_CODES: [&str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
+
+impl EventFormDraft {
+    pub fn snapshot(&self) -> EventFormSnapshot {
+        EventFormSnapshot {
+            is_ooo: self.is_ooo,
+            title: self.title.clone(),
+            date_str: self.date_str.clone(),
+            end_date_str: self.end_date_str.clone(),
+            start_time_str: self.start_time_str.clone(),
+            end_time_str: self.end_time_str.clone(),
+            recurrence_preset: self.recurrence_preset.clone(),
+            by_days: self.by_days,
+            custom_rrule: self.custom_rrule.clone(),
+            attendees_str: self.attendees_str.clone(),
+            location: self.location.clone(),
+            attach_gvc: self.attach_gvc,
+            description: self.description.clone(),
+            ooo_auto_decline: self.ooo_auto_decline,
+            ooo_decline_mode: self.ooo_decline_mode,
+            ooo_decline_message: self.ooo_decline_message.clone(),
+            guests_can_modify: self.guests_can_modify,
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.snapshot() != self.initial_snapshot
+    }
+
+    pub fn new_for_date(date: NaiveDate, recurring: bool) -> Self {
+        let now = now_local();
+        let next_hour = ((now.hour() + 1) % 24).clamp(8, 22);
+        let end_hour = (next_hour + 1).min(23);
+        let date_str = date.format("%Y-%m-%d").to_string();
+        let mut by_days = [false; 7];
+        by_days[date.weekday().num_days_from_monday() as usize] = true;
+
+        let mut draft = Self {
+            editing_event_id: None,
+            recurring_master_id: None,
+            edit_master_series: false,
+            existing_hangout_link: None,
+            is_ooo: false,
+            title: String::new(),
+            date_str: date_str.clone(),
+            end_date_str: date_str,
+            start_time_str: format!("{next_hour:02}:00"),
+            end_time_str: format!("{end_hour:02}:00"),
+            recurrence_preset: if recurring {
+                RecurrencePreset::Weekly
+            } else {
+                RecurrencePreset::None
+            },
+            by_days,
+            custom_rrule: String::new(),
+            attendees_str: String::new(),
+            location: String::new(),
+            attach_gvc: true,
+            description: String::new(),
+            ooo_auto_decline: true,
+            ooo_decline_mode: OooDeclineMode::NewAndExisting,
+            ooo_decline_message: "Declined because I am out of office.".to_string(),
+            guests_can_modify: true,
+            initial_snapshot: EventFormSnapshot {
+                is_ooo: false,
+                title: String::new(),
+                date_str: String::new(),
+                end_date_str: String::new(),
+                start_time_str: String::new(),
+                end_time_str: String::new(),
+                recurrence_preset: RecurrencePreset::None,
+                by_days: [false; 7],
+                custom_rrule: String::new(),
+                attendees_str: String::new(),
+                location: String::new(),
+                attach_gvc: true,
+                description: String::new(),
+                ooo_auto_decline: true,
+                ooo_decline_mode: OooDeclineMode::NewAndExisting,
+                ooo_decline_message: String::new(),
+                guests_can_modify: true,
+            },
+        };
+        draft.initial_snapshot = draft.snapshot();
+        draft
+    }
+
+    pub fn new_ooo_for_date(date: NaiveDate) -> Self {
+        let mut draft = Self::new_for_date(date, false);
+        draft.is_ooo = true;
+        draft.title = "Out of Office".to_string();
+        draft.start_time_str = "00:00".to_string();
+        draft.end_time_str = "23:59".to_string();
+        draft.attach_gvc = false;
+        draft.ooo_auto_decline = true;
+        draft.ooo_decline_mode = OooDeclineMode::NewAndExisting;
+        draft.ooo_decline_message = "Declined because I am out of office.".to_string();
+        draft.initial_snapshot = draft.snapshot();
+        draft
+    }
+
+    pub fn from_event(ev: &CalendarEvent, edit_master_series: bool) -> Self {
+        let is_ooo = ev.event_type == "outOfOffice";
+        let (date_str, end_date_str, start_time_str, end_time_str) = if ev.all_day {
+            let sd = ev.start_date.unwrap_or_else(|| now_local().date_naive());
+            let ed_excl = ev.end_date.unwrap_or_else(|| sd + Duration::days(1));
+            let ed_incl = if ed_excl > sd {
+                ed_excl - Duration::days(1)
+            } else {
+                sd
+            };
+            (
+                sd.format("%Y-%m-%d").to_string(),
+                ed_incl.format("%Y-%m-%d").to_string(),
+                "00:00".to_string(),
+                "24:00".to_string(),
+            )
+        } else {
+            let s = ev.start_local().unwrap_or_else(now_local);
+            let e = ev.end_local().unwrap_or_else(|| s + Duration::hours(1));
+            (
+                s.date_naive().format("%Y-%m-%d").to_string(),
+                e.date_naive().format("%Y-%m-%d").to_string(),
+                s.format("%H:%M").to_string(),
+                e.format("%H:%M").to_string(),
+            )
+        };
+
+        let (recurrence_preset, by_days, custom_rrule) =
+            parse_rrule_to_preset(&ev.recurrence_rules);
+
+        let attendees_str = ev
+            .attendees
+            .iter()
+            .filter(|a| !a.is_self && !a.email.trim().is_empty())
+            .map(|a| a.email.trim())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let ooo_mode = ev.ooo_decline_mode.unwrap_or(OooDeclineMode::DeclineNone);
+        let ooo_auto_decline = ooo_mode != OooDeclineMode::DeclineNone;
+        let ooo_decline_message = ev
+            .ooo_decline_message
+            .clone()
+            .unwrap_or_else(|| "Declined because I am out of office.".to_string());
+
+        let mut draft = Self {
+            editing_event_id: Some(ev.id.clone()),
+            recurring_master_id: ev.recurring_event_id.clone(),
+            edit_master_series,
+            existing_hangout_link: ev.hangout_link.clone(),
+            is_ooo,
+            title: ev.summary.clone(),
+            date_str,
+            end_date_str,
+            start_time_str,
+            end_time_str,
+            recurrence_preset,
+            by_days,
+            custom_rrule,
+            attendees_str,
+            location: ev.location.clone().unwrap_or_default(),
+            attach_gvc: ev.hangout_link.is_some(),
+            description: ev.description.clone().unwrap_or_default(),
+            ooo_auto_decline,
+            ooo_decline_mode: if ooo_auto_decline {
+                ooo_mode
+            } else {
+                OooDeclineMode::NewAndExisting
+            },
+            ooo_decline_message,
+            guests_can_modify: ev.guests_can_modify,
+            initial_snapshot: EventFormSnapshot {
+                is_ooo: false,
+                title: String::new(),
+                date_str: String::new(),
+                end_date_str: String::new(),
+                start_time_str: String::new(),
+                end_time_str: String::new(),
+                recurrence_preset: RecurrencePreset::None,
+                by_days: [false; 7],
+                custom_rrule: String::new(),
+                attendees_str: String::new(),
+                location: String::new(),
+                attach_gvc: false,
+                description: String::new(),
+                ooo_auto_decline: false,
+                ooo_decline_mode: OooDeclineMode::DeclineNone,
+                ooo_decline_message: String::new(),
+                guests_can_modify: false,
+            },
+        };
+        draft.initial_snapshot = draft.snapshot();
+        draft
+    }
+
+    pub fn toggle_ooo(&mut self) {
+        self.is_ooo = !self.is_ooo;
+        if self.is_ooo {
+            if self.title.trim().is_empty() {
+                self.title = "Out of Office".to_string();
+            }
+            if self.end_date_str.trim().is_empty() {
+                self.end_date_str = self.date_str.clone();
+            }
+            if self.end_time_str.trim() == "24:00" {
+                self.end_time_str = "23:59".to_string();
+            }
+        } else if self.title.trim() == "Out of Office" {
+            self.title.clear();
+        }
+    }
+
+    /// Build the effective `RRULE:...` string from preset + `by_days` + `custom_rrule`.
+    pub fn effective_rrule(&self) -> Option<String> {
+        if self.is_ooo {
+            return None;
+        }
+        let days_csv = || -> Option<String> {
+            let selected: Vec<&str> = self
+                .by_days
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &on)| if on { Some(BYDAY_CODES[i]) } else { None })
+                .collect();
+            if selected.is_empty() {
+                None
+            } else {
+                Some(selected.join(","))
+            }
+        };
+        match &self.recurrence_preset {
+            RecurrencePreset::None => None,
+            RecurrencePreset::Daily => Some("RRULE:FREQ=DAILY".to_string()),
+            RecurrencePreset::EveryWeekday => {
+                Some("RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR".to_string())
+            }
+            RecurrencePreset::Weekly => match days_csv() {
+                Some(csv) => Some(format!("RRULE:FREQ=WEEKLY;BYDAY={csv}")),
+                None => Some("RRULE:FREQ=WEEKLY".to_string()),
+            },
+            RecurrencePreset::Biweekly => match days_csv() {
+                Some(csv) => Some(format!("RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY={csv}")),
+                None => Some("RRULE:FREQ=WEEKLY;INTERVAL=2".to_string()),
+            },
+            RecurrencePreset::Monthly => Some("RRULE:FREQ=MONTHLY".to_string()),
+            RecurrencePreset::Custom(_) => {
+                let raw = self.custom_rrule.trim();
+                if raw.is_empty() {
+                    None
+                } else if raw.starts_with("RRULE:") {
+                    Some(raw.to_string())
+                } else {
+                    Some(format!("RRULE:{raw}"))
+                }
+            }
+        }
+    }
+
+    /// Parse & validate `(start_rfc3339, end_rfc3339)` in `tz`.
+    pub fn to_local_rfc3339_pair(&self, tz: Tz) -> Result<(String, String)> {
+        let start_date = NaiveDate::parse_from_str(self.date_str.trim(), "%Y-%m-%d")
+            .with_context(|| format!("invalid start date `{}` (use YYYY-MM-DD)", self.date_str))?;
+        let end_date = if self.is_ooo || !self.end_date_str.trim().is_empty() {
+            NaiveDate::parse_from_str(self.end_date_str.trim(), "%Y-%m-%d").unwrap_or(start_date)
+        } else {
+            start_date
+        };
+
+        let (start_d, start_t) = parse_form_time(start_date, &self.start_time_str)
+            .with_context(|| format!("invalid start time `{}` (use HH:MM)", self.start_time_str))?;
+        let (end_d, end_t) = parse_form_time(end_date, &self.end_time_str)
+            .with_context(|| format!("invalid end time `{}` (use HH:MM)", self.end_time_str))?;
+
+        let start_rfc = local_datetime_to_rfc3339(start_d, start_t, tz);
+        let end_rfc = local_datetime_to_rfc3339(end_d, end_t, tz);
+
+        let s_dt = DateTime::parse_from_rfc3339(&start_rfc)?;
+        let e_dt = DateTime::parse_from_rfc3339(&end_rfc)?;
+        if e_dt <= s_dt {
+            anyhow::bail!("end time must be after start time");
+        }
+        Ok((start_rfc, end_rfc))
+    }
+
+    /// Serialize this draft into editable Markdown with YAML-style frontmatter for `$EDITOR`.
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str("---\n");
+        out.push_str(&format!("title: {}\n", self.title));
+        out.push_str(&format!(
+            "type: {}\n",
+            if self.is_ooo { "ooo" } else { "event" }
+        ));
+        out.push_str(&format!("date: {}\n", self.date_str));
+        if self.is_ooo || self.end_date_str != self.date_str {
+            out.push_str(&format!("end_date: {}\n", self.end_date_str));
+        }
+        out.push_str(&format!("start: {}\n", self.start_time_str));
+        out.push_str(&format!("end: {}\n", self.end_time_str));
+        if self.is_ooo {
+            let mode = if self.ooo_auto_decline {
+                self.ooo_decline_mode.as_api()
+            } else {
+                OooDeclineMode::DeclineNone.as_api()
+            };
+            out.push_str(&format!("ooo_decline_mode: {mode}\n"));
+            out.push_str(&format!(
+                "ooo_decline_message: {}\n",
+                self.ooo_decline_message
+            ));
+        } else {
+            if let Some(rrule) = self.effective_rrule() {
+                out.push_str(&format!("recurrence: {rrule}\n"));
+            } else {
+                out.push_str("recurrence: \n");
+            }
+            out.push_str(&format!("attendees: {}\n", self.attendees_str));
+            out.push_str(&format!("location: {}\n", self.location));
+            out.push_str(&format!(
+                "meet: {}\n",
+                if self.attach_gvc { "true" } else { "false" }
+            ));
+        }
+        out.push_str("---\n\n");
+        if !self.description.is_empty() {
+            out.push_str(&self.description);
+            if !self.description.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Parse edited Markdown frontmatter + description back into this draft.
+    pub fn apply_markdown(&mut self, md: &str) -> Result<()> {
+        let trimmed = md.trim_start();
+        let (frontmatter, body) = if let Some(rest) = trimmed.strip_prefix("---") {
+            let rest = rest
+                .strip_prefix('\n')
+                .or_else(|| rest.strip_prefix("\r\n"))
+                .unwrap_or(rest);
+            if let Some(end_idx) = rest.find("\n---") {
+                let fm = &rest[..end_idx];
+                let after = &rest[end_idx + 4..];
+                let body = after
+                    .strip_prefix("\r\n")
+                    .or_else(|| after.strip_prefix('\n'))
+                    .unwrap_or(after);
+                (Some(fm), body)
+            } else {
+                (None, md)
+            }
+        } else {
+            (None, md)
+        };
+
+        if let Some(fm) = frontmatter {
+            let mut end_date_seen = false;
+            for line in fm.lines() {
+                let Some((k, v)) = line.split_once(':') else {
+                    continue;
+                };
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                match key.as_str() {
+                    "title" | "summary" => self.title = val.to_string(),
+                    "type" => {
+                        self.is_ooo = matches!(
+                            val.to_ascii_lowercase().as_str(),
+                            "ooo" | "outofoffice" | "out_of_office"
+                        );
+                    }
+                    "date" | "start_date" => {
+                        self.date_str = val.to_string();
+                        if !end_date_seen {
+                            self.end_date_str = val.to_string();
+                        }
+                    }
+                    "end_date" => {
+                        self.end_date_str = val.to_string();
+                        end_date_seen = true;
+                    }
+                    "start" | "start_time" => self.start_time_str = val.to_string(),
+                    "end" | "end_time" => self.end_time_str = val.to_string(),
+                    "recurrence" | "rrule" => {
+                        if val.is_empty() || val.eq_ignore_ascii_case("none") {
+                            self.recurrence_preset = RecurrencePreset::None;
+                            self.custom_rrule.clear();
+                        } else {
+                            let (preset, days, custom) = parse_rrule_to_preset(&[val.to_string()]);
+                            self.recurrence_preset = preset;
+                            self.by_days = days;
+                            self.custom_rrule = custom;
+                        }
+                    }
+                    "attendees" => self.attendees_str = val.to_string(),
+                    "location" => self.location = val.to_string(),
+                    "meet" | "gvc" => {
+                        self.attach_gvc = matches!(
+                            val.to_ascii_lowercase().as_str(),
+                            "true" | "yes" | "on" | "1"
+                        );
+                    }
+                    "ooo_decline_mode" => {
+                        let mode = OooDeclineMode::from_api(val);
+                        if mode == OooDeclineMode::DeclineNone {
+                            self.ooo_auto_decline = false;
+                        } else {
+                            self.ooo_auto_decline = true;
+                            self.ooo_decline_mode = mode;
+                        }
+                    }
+                    "ooo_decline_message" => self.ooo_decline_message = val.to_string(),
+                    _ => {}
+                }
+            }
+        }
+
+        self.description = body.trim().to_string();
+        Ok(())
+    }
+}
+
+fn parse_form_time(date: NaiveDate, raw: &str) -> Result<(NaiveDate, NaiveTime)> {
+    let trimmed = raw.trim();
+    if trimmed == "24:00" {
+        return Ok((date + Duration::days(1), NaiveTime::MIN));
+    }
+    let t = NaiveTime::parse_from_str(trimmed, "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(trimmed, "%H:%M:%S"))
+        .with_context(|| format!("expected HH:MM, got `{trimmed}`"))?;
+    Ok((date, t))
+}
+
+fn parse_rrule_to_preset(rules: &[String]) -> (RecurrencePreset, [bool; 7], String) {
+    let Some(map) = parse_rrule_parts(rules) else {
+        return (RecurrencePreset::None, [false; 7], String::new());
+    };
+    let freq = map.get("FREQ").map(String::as_str).unwrap_or("");
+    let interval: u32 = map
+        .get("INTERVAL")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let byday = map.get("BYDAY").map(String::as_str);
+    let has_extra =
+        map.contains_key("COUNT") || map.contains_key("UNTIL") || map.contains_key("BYMONTHDAY");
+
+    let mut days = [false; 7];
+    if let Some(bd) = byday {
+        for tok in bd.split(',') {
+            if let Some(idx) = BYDAY_CODES.iter().position(|&c| c == tok.trim()) {
+                days[idx] = true;
+            }
+        }
+    }
+
+    if has_extra {
+        let raw = rules.first().cloned().unwrap_or_default();
+        return (RecurrencePreset::Custom(raw.clone()), days, raw);
+    }
+
+    match (freq, interval, byday) {
+        ("DAILY", 1, None) => (RecurrencePreset::Daily, days, String::new()),
+        ("WEEKLY", 1, Some("MO,TU,WE,TH,FR")) => {
+            (RecurrencePreset::EveryWeekday, days, String::new())
+        }
+        ("WEEKLY", 1, _) => (RecurrencePreset::Weekly, days, String::new()),
+        ("WEEKLY", 2, _) => (RecurrencePreset::Biweekly, days, String::new()),
+        ("MONTHLY", 1, None) => (RecurrencePreset::Monthly, days, String::new()),
+        _ => {
+            let raw = rules.first().cloned().unwrap_or_default();
+            (RecurrencePreset::Custom(raw.clone()), days, raw)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Cache & State Persistence (Atomic .tmp + rename)
 // ---------------------------------------------------------------------------
 
@@ -2298,5 +2839,120 @@ mod tests {
         let (next_ev, mins) = upcoming_meeting_countdown_minutes(&events, now).unwrap();
         assert_eq!(next_ev.id, "a");
         assert_eq!(mins, 15);
+    }
+
+    #[test]
+    fn event_form_draft_round_trip_regular_recurring_ooo_and_dirty_tracking() {
+        let _tz_lock = tz_test_guard();
+        let tz = chrono_tz::America::Los_Angeles;
+        set_active_tz(tz);
+
+        let d = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let mut draft = EventFormDraft::new_for_date(d, true);
+        assert!(!draft.is_dirty());
+        draft.title = "Weekly Sync".to_string();
+        draft.start_time_str = "10:00".to_string();
+        draft.end_time_str = "11:00".to_string();
+        draft.attendees_str = "alice@example.com, bob@example.com".to_string();
+        draft.location = "Room 101".to_string();
+        draft.description = "Agenda:\n- Updates".to_string();
+        assert!(draft.is_dirty());
+
+        let (s_rfc, e_rfc) = draft.to_local_rfc3339_pair(tz).unwrap();
+        assert!(s_rfc.contains("2026-07-15T10:00:00-07:00"));
+        assert!(e_rfc.contains("2026-07-15T11:00:00-07:00"));
+
+        // Markdown round-trip (regular recurring)
+        let md = draft.to_markdown();
+        let mut parsed = EventFormDraft::new_for_date(d, false);
+        parsed.apply_markdown(&md).unwrap();
+        assert_eq!(parsed.title, "Weekly Sync");
+        assert!(!parsed.is_ooo);
+        assert_eq!(parsed.start_time_str, "10:00");
+        assert_eq!(parsed.end_time_str, "11:00");
+        assert_eq!(parsed.attendees_str, "alice@example.com, bob@example.com");
+        assert_eq!(parsed.location, "Room 101");
+        assert_eq!(parsed.description, "Agenda:\n- Updates");
+        assert!(parsed.effective_rrule().is_some());
+
+        // Toggle OOO & Markdown round-trip (OOO)
+        let mut ooo = EventFormDraft::new_ooo_for_date(d);
+        ooo.end_date_str = "2026-07-17".to_string();
+        ooo.ooo_decline_mode = OooDeclineMode::OnlyNew;
+        ooo.ooo_decline_message = "On vacation".to_string();
+        let ooo_md = ooo.to_markdown();
+
+        let mut ooo_parsed = EventFormDraft::new_for_date(d, false);
+        ooo_parsed.apply_markdown(&ooo_md).unwrap();
+        assert!(ooo_parsed.is_ooo);
+        assert_eq!(ooo_parsed.title, "Out of Office");
+        assert_eq!(ooo_parsed.end_date_str, "2026-07-17");
+        assert!(ooo_parsed.ooo_auto_decline);
+        assert_eq!(ooo_parsed.ooo_decline_mode, OooDeclineMode::OnlyNew);
+        assert_eq!(ooo_parsed.ooo_decline_message, "On vacation");
+
+        ooo_parsed.toggle_ooo();
+        assert!(!ooo_parsed.is_ooo);
+        assert!(ooo_parsed.title.is_empty());
+
+        // from_event preserves recurring rules & attendees
+        let ev = CalendarEvent {
+            id: "ev1".to_string(),
+            ical_uid: None,
+            summary: "Planning".to_string(),
+            description: Some("Sprint notes".to_string()),
+            location: Some("HQ".to_string()),
+            start_rfc3339: Some("2026-07-15T14:00:00-07:00".to_string()),
+            end_rfc3339: Some("2026-07-15T15:00:00-07:00".to_string()),
+            start_date: None,
+            end_date: None,
+            all_day: false,
+            event_type: "default".to_string(),
+            work_location: None,
+            ooo_decline_mode: None,
+            ooo_decline_message: None,
+            recurring_event_id: Some("master1".to_string()),
+            recurrence_rules: vec!["RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE".to_string()],
+            hangout_link: Some("https://meet.google.com/abc-defg-hij".to_string()),
+            html_link: None,
+            self_rsvp: RsvpStatus::Accepted,
+            is_organizer: true,
+            organizer_email: None,
+            attendees: vec![
+                Attendee {
+                    email: "me@example.com".to_string(),
+                    display_name: None,
+                    response_status: RsvpStatus::Accepted,
+                    is_self: true,
+                    is_organizer: true,
+                    optional: false,
+                    comment: None,
+                },
+                Attendee {
+                    email: "bob@example.com".to_string(),
+                    display_name: None,
+                    response_status: RsvpStatus::NeedsAction,
+                    is_self: false,
+                    is_organizer: false,
+                    optional: false,
+                    comment: None,
+                },
+            ],
+            conference_rooms: Vec::new(),
+            conference_room_emails: Vec::new(),
+            attachments: Vec::new(),
+            html_links: Vec::new(),
+            color_id: None,
+            visibility: None,
+            guests_can_modify: true,
+            transparency: None,
+        };
+        let from_ev = EventFormDraft::from_event(&ev, true);
+        assert!(!from_ev.is_dirty());
+        assert_eq!(from_ev.title, "Planning");
+        assert_eq!(from_ev.attendees_str, "bob@example.com");
+        assert_eq!(from_ev.recurrence_preset, RecurrencePreset::Biweekly);
+        assert!(from_ev.by_days[0] && from_ev.by_days[2]);
+        assert!(from_ev.attach_gvc);
     }
 }

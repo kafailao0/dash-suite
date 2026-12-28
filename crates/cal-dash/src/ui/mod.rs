@@ -1,5 +1,6 @@
 //! Top-level 6-slice UI layout and module exports for `cal-dash`.
 
+pub mod forms;
 pub mod login;
 pub mod modals;
 pub mod month_grid;
@@ -23,6 +24,10 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use crate::models::{
     CalendarEvent, CalendarView, WorkLocationType, WorkingHoursSchedule, YearDaySummary,
 };
+use crate::ui::forms::{
+    DeleteConfirmModal, EventFormModal, MoveConfirmModal, RecurringRsvpModal, RecurringScopeModal,
+    WorkLocationModal,
+};
 use crate::ui::login::LoginModal;
 use crate::ui::modals::{
     ApiErrorModal, EventDetailsPopup, MeetingStartAlertModal, TimezoneModalState, ViewPickerModal,
@@ -33,7 +38,7 @@ use crate::ui::sidebar::render_bottom_inspector;
 use crate::ui::status_bar::{
     render_alert_banner, render_keybinding_bar, render_status_bar, render_top_header, StatusSummary,
 };
-use crate::ui::week_grid::{render_week_grid, WeekGridProps};
+use crate::ui::week_grid::{render_week_grid, MoveOverlayProps, WeekGridProps};
 use crate::ui::year_grid::render_year_grid;
 
 /// Snapshot of state required to render one frame of `cal-dash`.
@@ -56,6 +61,8 @@ pub struct RenderContext<'a> {
     pub conflicting_by_date: &'a HashMap<NaiveDate, HashSet<String>>,
     pub today_work_location: Option<&'a WorkLocationType>,
     pub alert_banner: Option<&'a str>,
+    pub move_overlay: Option<MoveOverlayProps<'a>>,
+    pub move_status: Option<String>,
     pub syncing: bool,
     pub loading_year_summary: bool,
     pub spinner_tick: usize,
@@ -79,21 +86,31 @@ pub struct RenderOutput {
     pub cursor_pos: Option<(u16, u16)>,
 }
 
+/// Collection of mutable modal states rendered on top of the active calendar view.
+pub struct ModalBundle<'a> {
+    pub details_popup: &'a mut EventDetailsPopup,
+    pub view_picker: &'a ViewPickerModal,
+    pub tz_modal: &'a TimezoneModalState,
+    pub alert_modal: &'a mut MeetingStartAlertModal,
+    pub rsvp_modal: &'a mut RecurringRsvpModal,
+    pub event_form: &'a mut EventFormModal,
+    pub recurring_scope: &'a RecurringScopeModal,
+    pub delete_confirm: &'a DeleteConfirmModal,
+    pub move_confirm: &'a MoveConfirmModal,
+    pub work_loc_modal: &'a mut WorkLocationModal,
+    pub api_error_modal: &'a ApiErrorModal,
+    pub login_modal: &'a LoginModal,
+    pub help_modal: &'a mut HelpModal,
+    pub exit_modal: &'a ExitModal,
+}
+
 /// Render the full 6-slice `cal-dash` layout plus any open floating modal.
-#[allow(clippy::too_many_arguments)]
 pub fn render_app<F>(
     area: Rect,
     buf: &mut Buffer,
     ctx: &RenderContext<'_>,
     year_summary_fn: F,
-    details_popup: &mut EventDetailsPopup,
-    view_picker: &ViewPickerModal,
-    tz_modal: &TimezoneModalState,
-    alert_modal: &mut MeetingStartAlertModal,
-    api_error_modal: &ApiErrorModal,
-    login_modal: &LoginModal,
-    help_modal: &mut HelpModal,
-    exit_modal: &ExitModal,
+    modals: &mut ModalBundle<'_>,
     hyperlinks: &mut HyperlinkRegistry,
 ) -> RenderOutput
 where
@@ -107,13 +124,6 @@ where
     let alert_h = if ctx.alert_banner.is_some() { 1 } else { 0 };
     let inspector_h = if area.height >= 26 { 9 } else { 7 };
 
-    // 6 vertical slices:
-    // 1. Top Header Bar (1)
-    // 2. Meeting Alert Banner (0 or 1)
-    // 3. Active View (Min(10))
-    // 4. Bottom Inspector Strip (9 if h>=26 else 7)
-    // 5. Status / Search Bar (1)
-    // 6. Context-sensitive Keybinding Bar (1)
     let slices = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -165,6 +175,7 @@ where
                 selected_event_id: selected_id,
                 working_hours: ctx.working_hours,
                 conflicting_by_date: ctx.conflicting_by_date,
+                move_overlay: ctx.move_overlay.as_ref(),
             };
             output.grid_body_height = render_week_grid(slices[2], buf, &grid_props);
         }
@@ -233,6 +244,7 @@ where
         search_active: ctx.search_active,
         search_query: ctx.search_query,
         search_match_count: ctx.visible_events.len(),
+        move_status: ctx.move_status.clone(),
         syncing: ctx.syncing,
         spinner_tick: ctx.spinner_tick,
         toast: ctx.toast,
@@ -256,11 +268,14 @@ where
         has_map,
         ctx.search_active,
         !ctx.search_query.is_empty(),
+        ctx.move_overlay.is_some(),
     );
 
-    // Floating Modals (painted in priority order)
+    // Floating Modals
     if let Some(ev) = ctx.selected_event {
-        details_popup.render(area, buf, ev, is_selected_conflict, hyperlinks);
+        modals
+            .details_popup
+            .render(area, buf, ev, is_selected_conflict, hyperlinks);
     }
     if let Some(alert_ev) = ctx.alert_modal_event {
         let alert_conflict = alert_ev
@@ -268,16 +283,30 @@ where
             .map(|dt| dt.date_naive())
             .and_then(|d| ctx.conflicting_by_date.get(&d))
             .is_some_and(|set| set.contains(&alert_ev.id));
-        alert_modal.render(area, buf, alert_ev, alert_conflict, hyperlinks);
+        modals
+            .alert_modal
+            .render(area, buf, alert_ev, alert_conflict, hyperlinks);
     }
-    view_picker.render(area, buf, ctx.view);
-    tz_modal.render(area, buf, ctx.calendar_api_tz);
-    api_error_modal.render(area, buf, hyperlinks);
-    if login_modal.open {
-        output.cursor_pos = login_modal.render(area, buf, hyperlinks);
+    if let Some(c) = modals.rsvp_modal.render(area, buf) {
+        output.cursor_pos = Some(c);
     }
-    help_modal.render(area, buf);
-    exit_modal.render(area, buf);
+    if let Some(c) = modals.event_form.render(area, buf) {
+        output.cursor_pos = Some(c);
+    }
+    modals.recurring_scope.render(area, buf);
+    modals.delete_confirm.render(area, buf);
+    modals.move_confirm.render(area, buf);
+    if let Some(c) = modals.work_loc_modal.render(area, buf) {
+        output.cursor_pos = Some(c);
+    }
+    modals.view_picker.render(area, buf, ctx.view);
+    modals.tz_modal.render(area, buf, ctx.calendar_api_tz);
+    modals.api_error_modal.render(area, buf, hyperlinks);
+    if modals.login_modal.open {
+        output.cursor_pos = modals.login_modal.render(area, buf, hyperlinks);
+    }
+    modals.help_modal.render(area, buf);
+    modals.exit_modal.render(area, buf);
 
     output
 }

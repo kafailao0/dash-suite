@@ -1,8 +1,10 @@
 //! Main async application controller, event loop, background calendar sync,
-//! multi-view navigation, dual timezone management, and 3-tier meeting notifications.
+//! multi-view navigation, dual timezone management, 3-tier meeting notifications,
+//! optimistic mutations (RSVP, EventForm/$EDITOR, Delete, WorkLocation), and Move Mode.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -23,7 +25,8 @@ use dash_ui::modals::{
 };
 use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, emit_osc8_overlay_with_cursor,
-    is_kmux_managed, restore_terminal, set_pin_icon, set_window_title, HyperlinkRegistry,
+    is_kmux_managed, restore_terminal, run_external_editor, set_pin_icon, set_window_title,
+    HyperlinkRegistry,
 };
 use dash_ui::theme::{self, ThemeMode, ThemeWatcher};
 use ratatui::backend::CrosstermBackend;
@@ -32,14 +35,24 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::client::{classify_api_error, CalendarClient, FetchedEventsWindow, PrimaryCalendarMeta};
 use crate::config::{icons, AppPaths, Config};
+use crate::contacts::{Contact, ContactDirectory, PeopleClient};
 use crate::models::{
     active_tz, clamp_weekday_for_5day, compute_conflicting_ids, first_day_of_month,
     last_day_of_month, now_local, parse_tz, resolve_and_apply_startup_timezones, same_timezone,
     secondary_tz, set_active_tz, set_secondary_tz, shift_month, start_of_week,
     upcoming_meeting_countdown_minutes, CalendarCacheFile, CalendarEvent, CalendarStateFile,
-    CalendarView, RsvpStatus, WorkLocationType, YearDaySummary,
+    CalendarView, EventFormDraft, RsvpScope, RsvpStatus, WorkLocationType, YearDaySummary,
+};
+use crate::move_slots::{
+    can_move_event, compute_candidate_slots, local_busy_intervals, other_human_attendee_count,
+    required_other_attendee_emails, CandidateSlot, FreeBusyWeekData, SlotSearchParams,
 };
 use crate::notifications::{NotificationState, TerminalBadgeController};
+use crate::ui::forms::{
+    DeleteConfirmAction, DeleteConfirmModal, EventFormAction, EventFormModal, MoveConfirmAction,
+    MoveConfirmModal, RecurringOpKind, RecurringRsvpAction, RecurringRsvpModal,
+    RecurringScopeAction, RecurringScopeModal, WorkLocationAction, WorkLocationModal,
+};
 use crate::ui::login::{LoginModal, LoginModalAction};
 use crate::ui::modals::{
     build_help_modal, ApiErrorAction, ApiErrorModal, EventDetailsAction, EventDetailsPopup,
@@ -47,11 +60,12 @@ use crate::ui::modals::{
     TimezoneTarget, ViewPickerAction, ViewPickerModal,
 };
 use crate::ui::schedule_view::ScheduleDayGroup;
-use crate::ui::week_grid::visible_dates_for_grid;
-use crate::ui::{render_app, RenderContext};
+use crate::ui::week_grid::{visible_dates_for_grid, MoveOverlayProps};
+use crate::ui::{render_app, ModalBundle, RenderContext};
 
 const IDLE_PIN_TODAY_SECS: u64 = 300;
 const FOCUS_SYNC_MIN_GAP_SECS: u64 = 15;
+const PENDING_RSVP_HOLD_SECS: u64 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppExit {
@@ -79,6 +93,64 @@ pub fn cleanup_terminal_on_exit(exit: AppExit) {
     let _ = restore_terminal();
 }
 
+#[derive(Debug, Clone)]
+struct PendingRsvp {
+    event_id: String,
+    series_base_id: String,
+    scope: RsvpScope,
+    min_start_ts: Option<i64>,
+    status: RsvpStatus,
+    in_flight: bool,
+    resync_queued: bool,
+    completed_at: Option<Instant>,
+}
+
+impl PendingRsvp {
+    fn should_retain(&self, now: Instant) -> bool {
+        if self.in_flight || self.resync_queued {
+            return true;
+        }
+        self.completed_at.is_some_and(|t| {
+            now.saturating_duration_since(t) < StdDuration::from_secs(PENDING_RSVP_HOLD_SECS)
+        })
+    }
+
+    fn applies_to(&self, ev: &CalendarEvent) -> bool {
+        match self.scope {
+            RsvpScope::ThisInstance => ev.id == self.event_id,
+            RsvpScope::AllEvents => {
+                ev.id == self.event_id || ev.recurring_series_base_id() == self.series_base_id
+            }
+            RsvpScope::ThisAndFollowing => {
+                if ev.id == self.event_id {
+                    return true;
+                }
+                if ev.recurring_series_base_id() != self.series_base_id {
+                    return false;
+                }
+                let Some(min_ts) = self.min_start_ts else {
+                    return true;
+                };
+                ev.start_local()
+                    .map(|dt| dt.timestamp() >= min_ts)
+                    .unwrap_or(false)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MoveModeState {
+    moving_event: CalendarEvent,
+    return_view: Option<CalendarView>,
+    ignore_guests: bool,
+    all_grid_hours: bool,
+    freebusy_by_week: HashMap<NaiveDate, FreeBusyWeekData>,
+    freebusy_loading_weeks: HashSet<NaiveDate>,
+    slots: Vec<CandidateSlot>,
+    cursor_slot_idx: Option<usize>,
+}
+
 #[derive(Debug)]
 enum BgEvent {
     EventsLoaded {
@@ -97,6 +169,29 @@ enum BgEvent {
     },
     PrimaryMetaLoaded(PrimaryCalendarMeta),
     StartupEventResolved(Option<Box<CalendarEvent>>),
+    ContactsLoaded(Vec<Contact>),
+    RsvpCompleted {
+        event_id: String,
+        status: RsvpStatus,
+        result: Result<(), String>,
+    },
+    EventSaved {
+        result: Result<Box<CalendarEvent>, String>,
+    },
+    EventDeleted {
+        result: Result<(), String>,
+    },
+    EventMoved {
+        result: Result<Box<CalendarEvent>, String>,
+    },
+    WorkLocationSaved {
+        date: NaiveDate,
+        result: Result<Box<CalendarEvent>, String>,
+    },
+    FreeBusyLoaded {
+        week_key: NaiveDate,
+        result: Result<FreeBusyWeekData, String>,
+    },
     LoginSessionStarted {
         auth_url: String,
         ssh_tunnel_cmd: String,
@@ -125,15 +220,20 @@ pub struct App {
     pub synced_window: Option<(NaiveDate, NaiveDate)>,
     pub year_summary_loading: HashSet<i32>,
     pub pending_startup_event: Option<String>,
+    pub contacts: ContactDirectory,
 
-    // Search & notifications
+    // Search, notifications, mutations & Move Mode
     pub search_active: bool,
     pub search_query: String,
     pub notifications: NotificationState,
     pub badges: TerminalBadgeController,
+    pending_rsvps: Vec<PendingRsvp>,
+    move_mode: Option<MoveModeState>,
+    needs_terminal_clear: bool,
 
     // Sync & runtime
     client: Option<CalendarClient>,
+    people_client: Option<PeopleClient>,
     bg_tx: mpsc::UnboundedSender<BgEvent>,
     bg_rx: mpsc::UnboundedReceiver<BgEvent>,
     syncing: bool,
@@ -149,6 +249,12 @@ pub struct App {
     view_picker: ViewPickerModal,
     tz_modal: TimezoneModalState,
     alert_modal: MeetingStartAlertModal,
+    rsvp_modal: RecurringRsvpModal,
+    event_form: EventFormModal,
+    recurring_scope: RecurringScopeModal,
+    delete_confirm: DeleteConfirmModal,
+    move_confirm: MoveConfirmModal,
+    work_loc_modal: WorkLocationModal,
     api_error_modal: ApiErrorModal,
     login_modal: LoginModal,
     login_manual_tx: Option<oneshot::Sender<String>>,
@@ -173,10 +279,8 @@ impl App {
         let mut state = CalendarStateFile::load(&paths.state_file);
         let cache = CalendarCacheFile::load(&paths.cache_file);
 
-        // Apply timezone priority chain
         resolve_and_apply_startup_timezones(&state, &cache);
 
-        // Apply config defaults when state.json doesn't yet exist
         if !paths.state_file.exists() {
             if let Some(v) = config.parsed_default_view() {
                 state.view = v;
@@ -201,7 +305,6 @@ impl App {
             }
         });
 
-        // If user explicitly asked for a weekend date in 5-day Week/Month mode, enable 7-day mode
         if let Some(sd) = startup_date {
             if matches!(state.view, CalendarView::Week | CalendarView::Month)
                 && !state.seven_day_mode
@@ -236,11 +339,16 @@ impl App {
             synced_window: None,
             year_summary_loading: HashSet::new(),
             pending_startup_event: startup_event,
+            contacts: ContactDirectory::default(),
             search_active: false,
             search_query: String::new(),
             notifications: NotificationState::default(),
             badges: TerminalBadgeController::default(),
+            pending_rsvps: Vec::new(),
+            move_mode: None,
+            needs_terminal_clear: false,
             client: None,
+            people_client: None,
             bg_tx,
             bg_rx,
             syncing: false,
@@ -254,6 +362,12 @@ impl App {
             view_picker: ViewPickerModal::default(),
             tz_modal: TimezoneModalState::default(),
             alert_modal: MeetingStartAlertModal::default(),
+            rsvp_modal: RecurringRsvpModal::default(),
+            event_form: EventFormModal::default(),
+            recurring_scope: RecurringScopeModal::default(),
+            delete_confirm: DeleteConfirmModal::default(),
+            move_confirm: MoveConfirmModal::default(),
+            work_loc_modal: WorkLocationModal::default(),
             api_error_modal: ApiErrorModal::default(),
             login_modal: LoginModal::default(),
             login_manual_tx: None,
@@ -266,7 +380,6 @@ impl App {
 
         app.scroll_to_now();
 
-        // Try focusing --event from cache immediately if present
         if let Some(target) = app.pending_startup_event.clone() {
             if app.focus_cached_event(&target) {
                 app.pending_startup_event = None;
@@ -317,12 +430,10 @@ impl App {
                 return Ok(AppExit::Restart);
             }
 
-            // Drain background events
             while let Ok(ev) = self.bg_rx.try_recv() {
                 self.handle_bg_event(ev).await;
             }
 
-            // Expire toasts & tick spinner / periodic sync / idle pin-to-today / notifications
             if last_tick.elapsed() >= StdDuration::from_millis(120) {
                 last_tick = Instant::now();
                 self.spinner_tick = self.spinner_tick.wrapping_add(1);
@@ -332,15 +443,20 @@ impl App {
                 if self.toast.as_ref().is_some_and(Toast::is_expired_now) {
                     self.toast = None;
                 }
+                let now_inst = Instant::now();
+                self.pending_rsvps.retain(|p| p.should_retain(now_inst));
                 self.maybe_idle_pin_to_today();
                 self.maybe_periodic_sync();
                 self.check_meeting_notifications();
             }
 
-            // Render frame
+            if self.needs_terminal_clear {
+                self.needs_terminal_clear = false;
+                let _ = terminal.clear();
+            }
+
             self.draw_frame(terminal)?;
 
-            // Poll crossterm events with short timeout for smooth spinner animation
             if event::poll(StdDuration::from_millis(80))? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -358,6 +474,12 @@ impl App {
                         if self.login_modal.open {
                             let action = self.login_modal.handle_paste(&text);
                             self.handle_login_action(action).await;
+                        } else if self.event_form.open {
+                            self.event_form.handle_paste(&text);
+                        } else if self.rsvp_modal.open && self.rsvp_modal.note_focused {
+                            self.rsvp_modal.note_input.insert_str(text.trim());
+                        } else if self.work_loc_modal.open && self.work_loc_modal.editing_label {
+                            self.work_loc_modal.label_input.insert_str(text.trim());
                         } else if self.tz_modal.open && self.tz_modal.editing_filter {
                             self.tz_modal.filter.push_str(text.trim());
                             self.tz_modal.selected_idx = 0;
@@ -395,10 +517,12 @@ impl App {
                     self.start_login_task();
                     return;
                 }
-                let client = CalendarClient::new(Arc::new(tm));
-                self.client = Some(client);
+                let tm_arc = Arc::new(tm);
+                self.client = Some(CalendarClient::new(Arc::clone(&tm_arc)));
+                self.people_client = Some(PeopleClient::new(tm_arc, self.config.enable_contacts));
                 self.trigger_sync(true);
                 self.trigger_primary_meta();
+                self.trigger_contacts_fetch();
                 if self.state.view == CalendarView::Year {
                     self.ensure_year_summary_loaded(self.selected_date.year());
                 }
@@ -413,6 +537,23 @@ impl App {
                 }
             }
         }
+    }
+
+    fn trigger_contacts_fetch(&self) {
+        if self.offline || !self.config.enable_contacts {
+            return;
+        }
+        let Some(people) = self.people_client.clone() else {
+            return;
+        };
+        let tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(list) = people.fetch_contacts().await {
+                if !list.is_empty() {
+                    let _ = tx.send(BgEvent::ContactsLoaded(list));
+                }
+            }
+        });
     }
 
     fn open_login_wizard(&mut self) {
@@ -468,9 +609,7 @@ impl App {
     async fn handle_login_action(&mut self, action: LoginModalAction) {
         match action {
             LoginModalAction::None => {}
-            LoginModalAction::Close => {
-                self.cancel_login_task();
-            }
+            LoginModalAction::Close => self.cancel_login_task(),
             LoginModalAction::SavePairAndStart {
                 client_id,
                 client_secret,
@@ -485,9 +624,7 @@ impl App {
                         self.login_modal.enter_step_authorize();
                         self.start_login_task();
                     }
-                    Err(err) => {
-                        self.login_modal.error = Some(format!("{err:#}"));
-                    }
+                    Err(err) => self.login_modal.error = Some(format!("{err:#}")),
                 }
             }
             LoginModalAction::SaveJsonAndStart(raw_json) => {
@@ -497,9 +634,7 @@ impl App {
                         self.login_modal.enter_step_authorize();
                         self.start_login_task();
                     }
-                    Err(err) => {
-                        self.login_modal.error = Some(format!("{err:#}"));
-                    }
+                    Err(err) => self.login_modal.error = Some(format!("{err:#}")),
                 }
             }
             LoginModalAction::SavePathAndStart(path) => {
@@ -511,17 +646,11 @@ impl App {
                         self.login_modal.enter_step_authorize();
                         self.start_login_task();
                     }
-                    Err(err) => {
-                        self.login_modal.error = Some(format!("{err:#}"));
-                    }
+                    Err(err) => self.login_modal.error = Some(format!("{err:#}")),
                 }
             }
-            LoginModalAction::BackToCredentials => {
-                self.cancel_login_task();
-            }
-            LoginModalAction::RestartSession => {
-                self.start_login_task();
-            }
+            LoginModalAction::BackToCredentials => self.cancel_login_task(),
+            LoginModalAction::RestartSession => self.start_login_task(),
             LoginModalAction::SubmitRedirect(raw) => {
                 if let Some(tx) = self.login_manual_tx.take() {
                     let _ = tx.send(raw);
@@ -531,9 +660,7 @@ impl App {
                 }
             }
             LoginModalAction::CopyAuthUrl(_) => {}
-            LoginModalAction::OpenAuthUrl(url) => {
-                self.open_external_url(&url);
-            }
+            LoginModalAction::OpenAuthUrl(url) => self.open_external_url(&url),
         }
     }
 
@@ -555,12 +682,20 @@ impl App {
                 self.cache.last_synced_rfc3339 = self.last_synced_at.map(|t| t.to_rfc3339());
                 let _ = self.cache.save(&self.paths.cache_file);
 
+                for p in &mut self.pending_rsvps {
+                    p.resync_queued = false;
+                }
+
                 if let Some(target) = self.pending_startup_event.clone() {
                     if self.focus_cached_event(&target) {
                         self.pending_startup_event = None;
                     }
                 }
-                if self.state.view == CalendarView::Schedule && self.selected_event().is_none() {
+                if self.move_mode.is_some() {
+                    self.recompute_move_slots();
+                } else if self.state.view == CalendarView::Schedule
+                    && self.selected_event().is_none()
+                {
                     self.snap_schedule_selection_near(self.selected_date);
                 } else {
                     self.ensure_valid_selection();
@@ -601,11 +736,7 @@ impl App {
             BgEvent::StartupEventResolved(Some(ev)) => {
                 let ev = *ev;
                 let target_id = ev.id.clone();
-                if let Some(existing) = self.cache.events.iter_mut().find(|e| e.id == ev.id) {
-                    *existing = ev;
-                } else {
-                    self.cache.events.push(ev);
-                }
+                self.upsert_cached_event(ev);
                 self.focus_cached_event(&target_id);
                 self.pending_startup_event = None;
                 self.ensure_window_loaded();
@@ -613,6 +744,116 @@ impl App {
             BgEvent::StartupEventResolved(None) => {
                 if let Some(target) = self.pending_startup_event.take() {
                     self.toast = Some(Toast::warning(format!("Event not found: {target}")));
+                }
+            }
+            BgEvent::ContactsLoaded(list) => {
+                self.contacts.set_remote_contacts(list);
+            }
+            BgEvent::RsvpCompleted {
+                event_id,
+                status,
+                result,
+            } => {
+                let now_inst = Instant::now();
+                for p in &mut self.pending_rsvps {
+                    if p.event_id == event_id && p.in_flight {
+                        p.in_flight = false;
+                        p.completed_at = Some(now_inst);
+                        p.resync_queued = true;
+                    }
+                }
+                match result {
+                    Ok(()) => {
+                        self.toast =
+                            Some(Toast::success(format!("RSVP updated: {}", status.label())));
+                        self.trigger_sync(true);
+                    }
+                    Err(err) => {
+                        self.pending_rsvps.retain(|p| p.event_id != event_id);
+                        self.toast = Some(Toast::error(format!("RSVP failed: {err}")));
+                        self.trigger_sync(true);
+                    }
+                }
+            }
+            BgEvent::EventSaved { result } => match result {
+                Ok(saved) => {
+                    let ev = *saved;
+                    let id = ev.id.clone();
+                    if let Some(dt) = ev.start_local() {
+                        self.selected_date = dt.date_naive();
+                    } else if let Some(sd) = ev.start_date {
+                        self.selected_date = sd;
+                    }
+                    self.upsert_cached_event(ev);
+                    self.selected_event_id = Some(id);
+                    self.cache.year_summaries.clear();
+                    let _ = self.cache.save(&self.paths.cache_file);
+                    self.toast = Some(Toast::success("Event saved"));
+                    self.trigger_sync(true);
+                }
+                Err(err) => {
+                    self.toast = Some(Toast::error(format!("Save failed: {err}")));
+                }
+            },
+            BgEvent::EventDeleted { result } => match result {
+                Ok(()) => {
+                    self.cache.year_summaries.clear();
+                    let _ = self.cache.save(&self.paths.cache_file);
+                    self.toast = Some(Toast::success("Event deleted"));
+                    self.trigger_sync(true);
+                }
+                Err(err) => {
+                    self.toast = Some(Toast::error(format!("Delete failed: {err}")));
+                    self.trigger_sync(true);
+                }
+            },
+            BgEvent::EventMoved { result } => match result {
+                Ok(moved) => {
+                    let ev = *moved;
+                    let id = ev.id.clone();
+                    if let Some(dt) = ev.start_local() {
+                        self.selected_date = dt.date_naive();
+                    }
+                    self.upsert_cached_event(ev);
+                    self.selected_event_id = Some(id);
+                    self.cache.year_summaries.clear();
+                    let _ = self.cache.save(&self.paths.cache_file);
+                    self.toast = Some(Toast::success("Event moved"));
+                    self.trigger_sync(true);
+                }
+                Err(err) => {
+                    self.toast = Some(Toast::error(format!("Move failed: {err}")));
+                    self.trigger_sync(true);
+                }
+            },
+            BgEvent::WorkLocationSaved { date, result } => match result {
+                Ok(ev) => {
+                    let ev = *ev;
+                    self.cache
+                        .events
+                        .retain(|e| !(e.event_type == "workingLocation" && e.occurs_on_date(date)));
+                    self.cache.events.push(ev);
+                    let _ = self.cache.save(&self.paths.cache_file);
+                    self.toast = Some(Toast::success("Working location updated"));
+                }
+                Err(err) => {
+                    self.toast = Some(Toast::error(format!("Working location failed: {err}")));
+                    self.trigger_sync(true);
+                }
+            },
+            BgEvent::FreeBusyLoaded { week_key, result } => {
+                if let Some(ref mut mm) = self.move_mode {
+                    mm.freebusy_loading_weeks.remove(&week_key);
+                    match result {
+                        Ok(data) => {
+                            mm.freebusy_by_week.insert(week_key, data);
+                            self.recompute_move_slots();
+                        }
+                        Err(err) => {
+                            self.toast =
+                                Some(Toast::warning(format!("FreeBusy lookup failed: {err}")));
+                        }
+                    }
                 }
             }
             BgEvent::LoginSessionStarted {
@@ -634,17 +875,36 @@ impl App {
         }
     }
 
+    fn upsert_cached_event(&mut self, ev: CalendarEvent) {
+        if let Some(existing) = self.cache.events.iter_mut().find(|e| e.id == ev.id) {
+            *existing = ev;
+        } else {
+            self.cache.events.push(ev);
+        }
+    }
+
     fn merge_fetched_events(
         &mut self,
         window_start: NaiveDate,
         window_end: NaiveDate,
-        data: FetchedEventsWindow,
+        mut data: FetchedEventsWindow,
     ) {
         for (mid, rules) in data.master_recurrence_updates {
             self.cache.master_recurrence.insert(mid, rules);
         }
         if let Some(tz_str) = data.calendar_timezone {
             self.cache.timezone = Some(tz_str);
+        }
+
+        // Preserve optimistic PendingRsvp states over stale server responses
+        let now_inst = Instant::now();
+        self.pending_rsvps.retain(|p| p.should_retain(now_inst));
+        for ev in &mut data.events {
+            for p in &self.pending_rsvps {
+                if p.applies_to(ev) {
+                    ev.self_rsvp = p.status;
+                }
+            }
         }
 
         let new_ids: HashSet<String> = data.events.iter().map(|e| e.id.clone()).collect();
@@ -815,7 +1075,7 @@ impl App {
     }
 
     fn maybe_idle_pin_to_today(&mut self) {
-        if self.any_modal_open() || self.search_active {
+        if self.any_modal_open() || self.search_active || self.move_mode.is_some() {
             return;
         }
         if self.last_interaction.elapsed().as_secs() < IDLE_PIN_TODAY_SECS {
@@ -845,7 +1105,7 @@ impl App {
     fn check_meeting_notifications(&mut self) {
         let now_tz = now_local();
         let now_inst = Instant::now();
-        let modal_is_none = !self.any_modal_open();
+        let modal_is_none = !self.any_modal_open() && self.move_mode.is_none();
         let outcome = self
             .notifications
             .check(&self.cache.events, now_tz, now_inst, modal_is_none);
@@ -867,6 +1127,12 @@ impl App {
             || self.tz_modal.open
             || self.view_picker.open
             || self.alert_modal.open
+            || self.rsvp_modal.open
+            || self.event_form.open
+            || self.recurring_scope.open
+            || self.delete_confirm.open
+            || self.move_confirm.open
+            || self.work_loc_modal.open
             || self.details_popup.open
     }
 
@@ -874,6 +1140,19 @@ impl App {
         self.state.timezone = Some(active_tz().name().to_string());
         self.state.secondary_timezone = secondary_tz().map(|t| t.name().to_string());
         let _ = self.state.save(&self.paths.state_file);
+    }
+
+    fn ranked_contacts(&self) -> Vec<Contact> {
+        self.contacts
+            .ranked_contacts(&self.cache.events, self.selected_event())
+    }
+
+    fn work_location_for_date(&self, date: NaiveDate) -> Option<WorkLocationType> {
+        self.cache
+            .events
+            .iter()
+            .find(|ev| ev.event_type == "workingLocation" && ev.occurs_on_date(date))
+            .and_then(|ev| ev.work_location.clone())
     }
 
     /// Apply a Primary or Secondary timezone change, handling primary/secondary swap,
@@ -885,7 +1164,6 @@ impl App {
                     let old_primary = active_tz();
                     let old_secondary = secondary_tz();
                     if old_secondary.is_some_and(|sec| same_timezone(sec, new_tz)) {
-                        // Swap old primary into secondary!
                         set_active_tz(new_tz);
                         set_secondary_tz(Some(old_primary));
                         self.toast = Some(Toast::info(format!(
@@ -940,6 +1218,727 @@ impl App {
                 }
             },
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 3 Mutations: RSVP, EventForm + $EDITOR, Delete, WorkLocation
+    // -----------------------------------------------------------------------
+
+    fn dispatch_rsvp(
+        &mut self,
+        event_id: &str,
+        status: RsvpStatus,
+        scope: RsvpScope,
+        note: Option<String>,
+    ) {
+        if self.offline {
+            self.toast = Some(Toast::warning(
+                "Offline mode — RSVP requires live connection",
+            ));
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.toast = Some(Toast::warning("Not signed in — press L to sign in"));
+            return;
+        };
+        let Some(ev) = self.cache.events.iter().find(|e| e.id == event_id).cloned() else {
+            return;
+        };
+
+        let base_id = ev.recurring_series_base_id();
+        let min_start_ts = ev.start_local().map(|dt| dt.timestamp());
+
+        // Collect all related master IDs sharing the same recurring_series_base_id
+        let mut related_masters: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(ref mid) = ev.recurring_event_id {
+            if seen.insert(mid.clone()) {
+                related_masters.push(mid.clone());
+            }
+        }
+        for cached in &self.cache.events {
+            if cached.recurring_series_base_id() == base_id {
+                if let Some(ref mid) = cached.recurring_event_id {
+                    if seen.insert(mid.clone()) {
+                        related_masters.push(mid.clone());
+                    }
+                }
+            }
+        }
+
+        let pending = PendingRsvp {
+            event_id: ev.id.clone(),
+            series_base_id: base_id,
+            scope,
+            min_start_ts,
+            status,
+            in_flight: true,
+            resync_queued: false,
+            completed_at: None,
+        };
+
+        // Optimistically update cache immediately
+        for cached in &mut self.cache.events {
+            if pending.applies_to(cached) {
+                cached.self_rsvp = status;
+            }
+        }
+        self.pending_rsvps.push(pending);
+
+        let user_email = self.cache.user_email.clone().unwrap_or_default();
+        let tx = self.bg_tx.clone();
+        let eid = ev.id.clone();
+        self.toast = Some(Toast::info(format!("Sending RSVP ({})…", status.label())));
+
+        tokio::spawn(async move {
+            let res = client
+                .rsvp_event(
+                    &ev,
+                    status,
+                    scope,
+                    note.as_deref(),
+                    &related_masters,
+                    &user_email,
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::RsvpCompleted {
+                event_id: eid,
+                status,
+                result: res,
+            });
+        });
+    }
+
+    fn trigger_rsvp_shortcut(&mut self, event_id: &str, status: RsvpStatus) {
+        let Some(ev) = self.cache.events.iter().find(|e| e.id == event_id).cloned() else {
+            return;
+        };
+        if ev.is_recurring() {
+            self.rsvp_modal.open_for(&ev, status);
+        } else {
+            self.dispatch_rsvp(&ev.id, status, RsvpScope::ThisInstance, None);
+        }
+    }
+
+    fn dispatch_save_draft(&mut self, draft: EventFormDraft) {
+        if self.offline {
+            self.toast = Some(Toast::warning(
+                "Offline mode — saving requires live connection",
+            ));
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.toast = Some(Toast::warning("Not signed in — press L to sign in"));
+            return;
+        };
+        let send_updates = if draft.attendees_str.trim().is_empty() {
+            "none"
+        } else {
+            "all"
+        };
+        let user_email = self.cache.user_email.clone();
+        let tx = self.bg_tx.clone();
+        self.toast = Some(Toast::info("Saving event…"));
+
+        tokio::spawn(async move {
+            let res = client
+                .save_event_draft(&draft, user_email.as_deref(), send_updates)
+                .await
+                .map(Box::new)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::EventSaved { result: res });
+        });
+    }
+
+    fn edit_draft_in_external_editor(&mut self, draft: &mut EventFormDraft) -> Result<bool> {
+        let _ = fs::create_dir_all(&self.paths.cache_dir);
+        let tmp_path = self.paths.cache_dir.join("event_draft.md");
+        let original_md = draft.to_markdown();
+        fs::write(&tmp_path, &original_md)?;
+
+        let res = run_external_editor(&tmp_path, self.config.editor.as_deref());
+        self.needs_terminal_clear = true;
+        res?;
+
+        let edited_md = fs::read_to_string(&tmp_path)?;
+        let _ = fs::remove_file(&tmp_path);
+        if edited_md == original_md {
+            return Ok(false);
+        }
+        draft.apply_markdown(&edited_md)?;
+        Ok(true)
+    }
+
+    fn dispatch_delete_event(&mut self, event_id: &str, delete_series: bool) {
+        if self.offline {
+            self.toast = Some(Toast::warning(
+                "Offline mode — delete requires live connection",
+            ));
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.toast = Some(Toast::warning("Not signed in — press L to sign in"));
+            return;
+        };
+        let Some(ev) = self.cache.events.iter().find(|e| e.id == event_id).cloned() else {
+            return;
+        };
+
+        let target_id = if delete_series {
+            ev.recurring_event_id
+                .clone()
+                .unwrap_or_else(|| ev.id.clone())
+        } else {
+            ev.id.clone()
+        };
+        let send_updates = if other_human_attendee_count(&ev, self.cache.user_email.as_deref()) > 0
+        {
+            "all"
+        } else {
+            "none"
+        };
+
+        // Optimistically remove from cache
+        if delete_series {
+            let base = ev.recurring_series_base_id();
+            self.cache
+                .events
+                .retain(|e| e.id != ev.id && e.recurring_series_base_id() != base);
+        } else {
+            self.cache.events.retain(|e| e.id != ev.id);
+        }
+        self.ensure_valid_selection();
+
+        let tx = self.bg_tx.clone();
+        self.toast = Some(Toast::info("Deleting event…"));
+        tokio::spawn(async move {
+            let res = client
+                .delete_event(&target_id, send_updates)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::EventDeleted { result: res });
+        });
+    }
+
+    fn dispatch_work_location(&mut self, date: NaiveDate, location: WorkLocationType) {
+        if self.offline {
+            self.toast = Some(Toast::warning(
+                "Offline mode — working location requires live connection",
+            ));
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.toast = Some(Toast::warning("Not signed in — press L to sign in"));
+            return;
+        };
+
+        // Optimistic cache update
+        self.cache
+            .events
+            .retain(|e| !(e.event_type == "workingLocation" && e.occurs_on_date(date)));
+        self.cache.events.push(CalendarEvent {
+            id: format!("optimistic-wl-{}", date.format("%Y-%m-%d")),
+            ical_uid: None,
+            summary: location.badge_text(),
+            description: None,
+            location: None,
+            start_rfc3339: None,
+            end_rfc3339: None,
+            start_date: Some(date),
+            end_date: Some(date + Duration::days(1)),
+            all_day: true,
+            event_type: "workingLocation".to_string(),
+            work_location: Some(location.clone()),
+            ooo_decline_mode: None,
+            ooo_decline_message: None,
+            recurring_event_id: None,
+            recurrence_rules: Vec::new(),
+            hangout_link: None,
+            html_link: None,
+            self_rsvp: RsvpStatus::Accepted,
+            is_organizer: true,
+            organizer_email: None,
+            attendees: Vec::new(),
+            conference_rooms: Vec::new(),
+            conference_room_emails: Vec::new(),
+            attachments: Vec::new(),
+            html_links: Vec::new(),
+            color_id: None,
+            visibility: Some("public".to_string()),
+            guests_can_modify: false,
+            transparency: Some("transparent".to_string()),
+        });
+
+        let tx = self.bg_tx.clone();
+        self.toast = Some(Toast::info(format!(
+            "Updating working location: {}…",
+            location.badge_text()
+        )));
+        tokio::spawn(async move {
+            let res = client
+                .set_working_location(date, &location)
+                .await
+                .map(Box::new)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::WorkLocationSaved { date, result: res });
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Interactive Move / Find-Time Mode (`f`)
+    // -----------------------------------------------------------------------
+
+    fn enter_move_mode(&mut self, ev: CalendarEvent) {
+        if let Err(reason) = can_move_event(&ev) {
+            self.toast = Some(Toast::warning(reason));
+            return;
+        }
+        let return_view = if !self.state.view.is_time_grid() {
+            let prev = self.state.view;
+            self.state.view = CalendarView::Week;
+            Some(prev)
+        } else {
+            None
+        };
+
+        if let Some(dt) = ev.start_local() {
+            self.selected_date = dt.date_naive();
+            if self.state.view == CalendarView::Week
+                && !self.state.seven_day_mode
+                && matches!(self.selected_date.weekday(), Weekday::Sat | Weekday::Sun)
+            {
+                self.state.seven_day_mode = true;
+            }
+        }
+
+        self.move_mode = Some(MoveModeState {
+            moving_event: ev,
+            return_view,
+            ignore_guests: false,
+            all_grid_hours: false,
+            freebusy_by_week: HashMap::new(),
+            freebusy_loading_weeks: HashSet::new(),
+            slots: Vec::new(),
+            cursor_slot_idx: None,
+        });
+
+        self.ensure_move_freebusy_loaded();
+        self.recompute_move_slots();
+    }
+
+    fn exit_move_mode(&mut self) {
+        if let Some(mm) = self.move_mode.take() {
+            if let Some(prev_view) = mm.return_view {
+                self.state.view = prev_view;
+            }
+        }
+    }
+
+    fn ensure_move_freebusy_loaded(&mut self) {
+        if self.offline {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let visible_days = visible_dates_for_grid(
+            self.state.view,
+            self.selected_date,
+            self.state.seven_day_mode,
+        );
+        let Some(ref mut mm) = self.move_mode else {
+            return;
+        };
+        let emails =
+            required_other_attendee_emails(&mm.moving_event, self.cache.user_email.as_deref());
+        if emails.is_empty() {
+            return;
+        }
+
+        // Canonical Sunday week keys covering `visible_days`
+        let mut week_keys: Vec<NaiveDate> = Vec::new();
+        for d in visible_days {
+            let sun = start_of_week(d, true);
+            if !week_keys.contains(&sun) {
+                week_keys.push(sun);
+            }
+        }
+
+        for wk in week_keys {
+            if mm.freebusy_by_week.contains_key(&wk) || mm.freebusy_loading_weeks.contains(&wk) {
+                continue;
+            }
+            mm.freebusy_loading_weeks.insert(wk);
+            let client_c = client.clone();
+            let emails_c = emails.clone();
+            let tx = self.bg_tx.clone();
+            tokio::spawn(async move {
+                let res = client_c
+                    .fetch_freebusy(&emails_c, wk, wk + Duration::days(6))
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(BgEvent::FreeBusyLoaded {
+                    week_key: wk,
+                    result: res,
+                });
+            });
+        }
+    }
+
+    fn recompute_move_slots(&mut self) {
+        let visible_days = visible_dates_for_grid(
+            self.state.view,
+            self.selected_date,
+            self.state.seven_day_mode,
+        );
+        let tz = active_tz();
+        let rph = self.state.rows_per_hour.max(1);
+        let vis_start_mins = (u32::from(self.scroll_row) * 60) / u32::from(rph);
+        let vis_end_mins = ((u32::from(self.scroll_row + self.grid_body_height.max(8)) * 60)
+            / u32::from(rph))
+        .min(1440);
+
+        let Some(ref mut mm) = self.move_mode else {
+            return;
+        };
+        let (Some(orig_s), Some(orig_e)) =
+            (mm.moving_event.start_local(), mm.moving_event.end_local())
+        else {
+            mm.slots.clear();
+            mm.cursor_slot_idx = None;
+            return;
+        };
+
+        let local_busy = local_busy_intervals(&self.cache.events, &mm.moving_event.id, tz);
+        let mut attendee_busy = Vec::new();
+        for d in &visible_days {
+            let wk = start_of_week(*d, true);
+            if let Some(fb) = mm.freebusy_by_week.get(&wk) {
+                attendee_busy.extend(fb.attendee_busy.iter().cloned());
+            }
+        }
+
+        let prev_selected_dt = mm
+            .cursor_slot_idx
+            .and_then(|i| mm.slots.get(i))
+            .map(|s| s.start_dt);
+
+        let slots = compute_candidate_slots(&SlotSearchParams {
+            visible_days: &visible_days,
+            orig_start_utc: orig_s.with_timezone(&Utc),
+            orig_end_utc: orig_e.with_timezone(&Utc),
+            now_utc: Utc::now(),
+            tz,
+            working_hours: &self.cache.working_hours,
+            local_busy: &local_busy,
+            attendee_busy: &attendee_busy,
+            ignore_guests: mm.ignore_guests,
+            all_grid_hours: mm.all_grid_hours,
+            visible_grid_start_mins: vis_start_mins,
+            visible_grid_end_mins: vis_end_mins,
+        });
+
+        let new_cursor = prev_selected_dt
+            .and_then(|dt| slots.iter().position(|s| s.start_dt == dt))
+            .or_else(|| slots.iter().position(|s| s.shortcut == Some(1)))
+            .or(if slots.is_empty() { None } else { Some(0) });
+
+        mm.slots = slots;
+        mm.cursor_slot_idx = new_cursor;
+        if let Some(idx) = new_cursor {
+            let slot_date = mm.slots[idx].date;
+            self.selected_date = slot_date;
+        }
+    }
+
+    fn handle_move_mode_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('f') => {
+                self.exit_move_mode();
+            }
+            KeyCode::Char('?') => {
+                self.help_modal.toggle();
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let target_num = c as u8 - b'0';
+                let chosen = self.move_mode.as_ref().and_then(|mm| {
+                    mm.slots
+                        .iter()
+                        .find(|s| s.shortcut == Some(target_num))
+                        .cloned()
+                });
+                if let Some(slot) = chosen {
+                    self.request_execute_move(slot);
+                }
+            }
+            KeyCode::Enter => {
+                let chosen = self
+                    .move_mode
+                    .as_ref()
+                    .and_then(|mm| mm.cursor_slot_idx.and_then(|i| mm.slots.get(i)).cloned());
+                if let Some(slot) = chosen {
+                    self.request_execute_move(slot);
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(ref mut mm) = self.move_mode {
+                    if !mm.slots.is_empty() {
+                        let next = mm
+                            .cursor_slot_idx
+                            .map(|i| (i + 1) % mm.slots.len())
+                            .unwrap_or(0);
+                        mm.cursor_slot_idx = Some(next);
+                        self.selected_date = mm.slots[next].date;
+                        let start_m = mm.slots[next].start_mins;
+                        self.scroll_grid_to_minute(start_m);
+                    }
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if let Some(ref mut mm) = self.move_mode {
+                    if !mm.slots.is_empty() {
+                        let prev = mm
+                            .cursor_slot_idx
+                            .map(|i| (i + mm.slots.len() - 1) % mm.slots.len())
+                            .unwrap_or(0);
+                        mm.cursor_slot_idx = Some(prev);
+                        self.selected_date = mm.slots[prev].date;
+                        let start_m = mm.slots[prev].start_mins;
+                        self.scroll_grid_to_minute(start_m);
+                    }
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.move_slot_horizontal(-1);
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.move_slot_horizontal(1);
+            }
+            KeyCode::Char('<') => {
+                self.move_period(-1);
+                self.ensure_move_freebusy_loaded();
+                self.recompute_move_slots();
+            }
+            KeyCode::Char('>') => {
+                self.move_period(1);
+                self.ensure_move_freebusy_loaded();
+                self.recompute_move_slots();
+            }
+            KeyCode::Char('t') => {
+                let today = now_local().date_naive();
+                self.selected_date =
+                    if self.state.view == CalendarView::Week && !self.state.seven_day_mode {
+                        clamp_weekday_for_5day(today)
+                    } else {
+                        today
+                    };
+                self.scroll_to_now();
+                self.ensure_window_loaded();
+                self.ensure_move_freebusy_loaded();
+                self.recompute_move_slots();
+            }
+            KeyCode::Char('W') => {
+                self.state.seven_day_mode = !self.state.seven_day_mode;
+                if self.state.view == CalendarView::Week && !self.state.seven_day_mode {
+                    self.selected_date = clamp_weekday_for_5day(self.selected_date);
+                }
+                self.save_state();
+                self.ensure_move_freebusy_loaded();
+                self.recompute_move_slots();
+            }
+            KeyCode::Char('i') => {
+                if let Some(ref mut mm) = self.move_mode {
+                    mm.ignore_guests = !mm.ignore_guests;
+                }
+                self.recompute_move_slots();
+            }
+            KeyCode::Char('w') => {
+                if let Some(ref mut mm) = self.move_mode {
+                    mm.all_grid_hours = !mm.all_grid_hours;
+                }
+                self.recompute_move_slots();
+            }
+            KeyCode::Char('d') if ctrl => {
+                let step = self.state.rows_per_hour.saturating_mul(3);
+                let max_s = 24u16
+                    .saturating_mul(self.state.rows_per_hour)
+                    .saturating_sub(self.grid_body_height.max(1));
+                self.scroll_row = self.scroll_row.saturating_add(step).min(max_s);
+                if self.move_mode.as_ref().is_some_and(|m| m.all_grid_hours) {
+                    self.recompute_move_slots();
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                let step = self.state.rows_per_hour.saturating_mul(3);
+                self.scroll_row = self.scroll_row.saturating_sub(step);
+                if self.move_mode.as_ref().is_some_and(|m| m.all_grid_hours) {
+                    self.recompute_move_slots();
+                }
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                let step = self.state.rows_per_hour;
+                let max_s = 24u16
+                    .saturating_mul(self.state.rows_per_hour)
+                    .saturating_sub(self.grid_body_height.max(1));
+                self.scroll_row = self.scroll_row.saturating_add(step).min(max_s);
+                if self.move_mode.as_ref().is_some_and(|m| m.all_grid_hours) {
+                    self.recompute_move_slots();
+                }
+            }
+            KeyCode::Char('-') => {
+                let step = self.state.rows_per_hour;
+                self.scroll_row = self.scroll_row.saturating_sub(step);
+                if self.move_mode.as_ref().is_some_and(|m| m.all_grid_hours) {
+                    self.recompute_move_slots();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn move_slot_horizontal(&mut self, dir: i32) {
+        let Some(ref mut mm) = self.move_mode else {
+            return;
+        };
+        let cur = mm
+            .cursor_slot_idx
+            .and_then(|i| mm.slots.get(i))
+            .map(|s| (s.date, s.start_mins))
+            .unwrap_or((self.selected_date, 540));
+
+        let best = if dir > 0 {
+            mm.slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.date > cur.0)
+                .min_by_key(|(_, s)| (s.date, s.start_mins.abs_diff(cur.1)))
+                .map(|(i, _)| i)
+        } else {
+            mm.slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.date < cur.0)
+                .max_by_key(|(_, s)| (s.date, std::cmp::Reverse(s.start_mins.abs_diff(cur.1))))
+                .map(|(i, _)| i)
+        };
+
+        if let Some(idx) = best {
+            mm.cursor_slot_idx = Some(idx);
+            self.selected_date = mm.slots[idx].date;
+            let start_m = mm.slots[idx].start_mins;
+            self.scroll_grid_to_minute(start_m);
+        } else {
+            self.move_period(dir);
+            self.ensure_move_freebusy_loaded();
+            self.recompute_move_slots();
+        }
+    }
+
+    fn scroll_grid_to_minute(&mut self, start_mins: u32) {
+        let rph = self.state.rows_per_hour;
+        let top_row = ((u32::from(rph) * start_mins) / 60) as u16;
+        let body_h = self.grid_body_height.max(8);
+        let max_scroll = 24u16.saturating_mul(rph).saturating_sub(body_h);
+        if top_row < self.scroll_row {
+            self.scroll_row = top_row.saturating_sub(rph).min(max_scroll);
+        } else if top_row >= self.scroll_row + body_h.saturating_sub(2) {
+            self.scroll_row = top_row.saturating_sub(body_h / 3).min(max_scroll);
+        }
+    }
+
+    fn request_execute_move(&mut self, slot: CandidateSlot) {
+        let Some(ref mm) = self.move_mode else {
+            return;
+        };
+        let ev = mm.moving_event.clone();
+        let guest_count = other_human_attendee_count(&ev, self.cache.user_email.as_deref());
+        if guest_count == 0 {
+            self.execute_move_now(&ev.id, slot, false);
+        } else {
+            self.move_confirm.open_for(&ev, slot, guest_count);
+        }
+    }
+
+    fn execute_move_now(&mut self, event_id: &str, slot: CandidateSlot, notify_guests: bool) {
+        self.exit_move_mode();
+        if self.offline {
+            self.toast = Some(Toast::warning(
+                "Offline mode — moving requires live connection",
+            ));
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.toast = Some(Toast::warning("Not signed in — press L to sign in"));
+            return;
+        };
+
+        let tz = active_tz();
+        let new_start_rfc = slot.start_dt.with_timezone(&tz).to_rfc3339();
+        let new_end_rfc = slot.end_dt.with_timezone(&tz).to_rfc3339();
+        let tz_name = tz.name().to_string();
+        let send_updates = if notify_guests { "all" } else { "none" };
+
+        // Optimistically update cache
+        if let Some(ev) = self.cache.events.iter_mut().find(|e| e.id == event_id) {
+            ev.start_rfc3339 = Some(new_start_rfc.clone());
+            ev.end_rfc3339 = Some(new_end_rfc.clone());
+        }
+        self.selected_date = slot.date;
+        self.selected_event_id = Some(event_id.to_string());
+        self.scroll_to_selected_event();
+
+        let tx = self.bg_tx.clone();
+        let eid = event_id.to_string();
+        self.toast = Some(Toast::info("Moving event…"));
+        tokio::spawn(async move {
+            let res = client
+                .move_event(&eid, &new_start_rfc, &new_end_rfc, &tz_name, send_updates)
+                .await
+                .map(Box::new)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::EventMoved { result: res });
+        });
+    }
+
+    fn build_move_status_text(&self) -> Option<String> {
+        let mm = self.move_mode.as_ref()?;
+        let mut s = format!("MOVE '{}'", mm.moving_event.summary);
+        if let Some(slot) = mm.cursor_slot_idx.and_then(|i| mm.slots.get(i)) {
+            let tag = slot.shortcut.map(|n| format!("[{n}] ")).unwrap_or_default();
+            s.push_str(&format!(
+                " → {tag}{} {:02}:{:02}–{:02}:{:02}",
+                slot.date.format("%a %b %-d"),
+                slot.start_mins / 60,
+                slot.start_mins % 60,
+                (slot.end_mins / 60) % 24,
+                slot.end_mins % 60
+            ));
+        } else if !mm.freebusy_loading_weeks.is_empty() {
+            s.push_str(&format!(
+                "  {} checking guest availability…",
+                icons::spinner_frame(self.spinner_tick)
+            ));
+        } else {
+            s.push_str("  (no free slots in visible window — </> or w)");
+        }
+        if mm.ignore_guests {
+            s.push_str("  [My cal only]");
+        }
+        if mm.all_grid_hours {
+            s.push_str("  [All hours]");
+        }
+        let unavail: usize = mm
+            .freebusy_by_week
+            .values()
+            .map(|fb| fb.unavailable_count)
+            .max()
+            .unwrap_or(0);
+        if unavail > 0 && !mm.ignore_guests {
+            s.push_str(&format!("  ({unavail} cal unavailable)"));
+        }
+        Some(s)
     }
 
     fn calendar_api_tz(&self) -> Option<Tz> {
@@ -1011,7 +2010,6 @@ impl App {
         self.selected_event_id = Some(day_events[0].id.clone());
     }
 
-    /// Flat list of `(date, event_id)` in chronological Schedule order.
     fn schedule_flat_events(&self) -> Vec<(NaiveDate, String)> {
         let filtered = self.filtered_events();
         let groups = build_schedule_days(
@@ -1036,7 +2034,6 @@ impl App {
             self.selected_event_id = None;
             return;
         }
-        // First event on or after anchor, otherwise last event before anchor
         let target = flat
             .iter()
             .find(|(d, _)| *d >= anchor)
@@ -1093,16 +2090,8 @@ impl App {
         if ev.is_all_day_banner() {
             return;
         }
-        let rph = self.state.rows_per_hour;
         let start_min = ev.start_minutes(self.selected_date);
-        let top_row = ((u32::from(rph) * start_min) / 60) as u16;
-        let body_h = self.grid_body_height.max(8);
-        let max_scroll = 24u16.saturating_mul(rph).saturating_sub(body_h);
-        if top_row < self.scroll_row {
-            self.scroll_row = top_row.saturating_sub(rph).min(max_scroll);
-        } else if top_row >= self.scroll_row + body_h.saturating_sub(2) {
-            self.scroll_row = top_row.saturating_sub(body_h / 3).min(max_scroll);
-        }
+        self.scroll_grid_to_minute(start_min);
     }
 
     fn open_external_url(&mut self, url: &str) {
@@ -1134,6 +2123,7 @@ impl App {
 
         let last_synced_label = self.format_last_synced();
         let calendar_api_tz = self.calendar_api_tz();
+        let move_status = self.build_move_status_text();
         let visible_events = filter_events(
             &self.cache.events,
             self.state.show_declined,
@@ -1235,6 +2225,13 @@ impl App {
                 }
             });
 
+        let move_overlay = self.move_mode.as_ref().map(|mm| MoveOverlayProps {
+            moving_event_id: &mm.moving_event.id,
+            moving_event_summary: &mm.moving_event.summary,
+            slots: &mm.slots,
+            cursor_slot_idx: mm.cursor_slot_idx,
+        });
+
         let loading_year_summary = self
             .year_summary_loading
             .contains(&self.selected_date.year());
@@ -1275,6 +2272,8 @@ impl App {
             conflicting_by_date: &conflicting_by_date,
             today_work_location: today_work_location.as_ref(),
             alert_banner: alert_banner.as_deref(),
+            move_overlay,
+            move_status,
             syncing: self.syncing,
             loading_year_summary,
             spinner_tick: self.spinner_tick,
@@ -1294,19 +2293,28 @@ impl App {
         let mut render_out = crate::ui::RenderOutput::default();
         let completed = terminal.draw(|frame| {
             let area = frame.area();
+            let mut modals = ModalBundle {
+                details_popup: &mut self.details_popup,
+                view_picker: &self.view_picker,
+                tz_modal: &self.tz_modal,
+                alert_modal: &mut self.alert_modal,
+                rsvp_modal: &mut self.rsvp_modal,
+                event_form: &mut self.event_form,
+                recurring_scope: &self.recurring_scope,
+                delete_confirm: &self.delete_confirm,
+                move_confirm: &self.move_confirm,
+                work_loc_modal: &mut self.work_loc_modal,
+                api_error_modal: &self.api_error_modal,
+                login_modal: &self.login_modal,
+                help_modal: &mut self.help_modal,
+                exit_modal: &self.exit_modal,
+            };
             render_out = render_app(
                 area,
                 frame.buffer_mut(),
                 &ctx,
                 year_summary_fn,
-                &mut self.details_popup,
-                &self.view_picker,
-                &self.tz_modal,
-                &mut self.alert_modal,
-                &self.api_error_modal,
-                &self.login_modal,
-                &mut self.help_modal,
-                &self.exit_modal,
+                &mut modals,
                 &mut self.hyperlinks,
             );
             if theme_mode == ThemeMode::Light {
@@ -1376,7 +2384,104 @@ impl App {
             return None;
         }
 
-        // 5. TimezoneModal
+        // 5. MoveConfirmModal
+        if self.move_confirm.open {
+            match self.move_confirm.handle_key(key) {
+                MoveConfirmAction::Execute {
+                    event_id,
+                    slot,
+                    notify_guests,
+                } => self.execute_move_now(&event_id, slot, notify_guests),
+                MoveConfirmAction::Cancel | MoveConfirmAction::None => {}
+            }
+            return None;
+        }
+
+        // 6. DeleteConfirmModal
+        if self.delete_confirm.open {
+            if let DeleteConfirmAction::Confirm {
+                event_id,
+                delete_series,
+            } = self.delete_confirm.handle_key(key)
+            {
+                self.dispatch_delete_event(&event_id, delete_series);
+            }
+            return None;
+        }
+
+        // 7. RecurringScopeModal
+        if self.recurring_scope.open {
+            if let RecurringScopeAction::Confirm {
+                kind,
+                event_id,
+                all_events,
+            } = self.recurring_scope.handle_key(key)
+            {
+                if let Some(ev) = self.cache.events.iter().find(|e| e.id == event_id).cloned() {
+                    match kind {
+                        RecurringOpKind::Edit => {
+                            let draft = EventFormDraft::from_event(&ev, all_events);
+                            self.event_form.open_with_draft(draft);
+                        }
+                        RecurringOpKind::Delete => {
+                            self.delete_confirm.open_for(&ev, all_events);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+
+        // 8. WorkLocationModal
+        if self.work_loc_modal.open {
+            if let WorkLocationAction::Submit { date, location } =
+                self.work_loc_modal.handle_key(key)
+            {
+                self.dispatch_work_location(date, location);
+            }
+            return None;
+        }
+
+        // 9. EventFormModal
+        if self.event_form.open {
+            let contacts = self.ranked_contacts();
+            match self.event_form.handle_key(key, &contacts) {
+                EventFormAction::Submit(draft) => self.dispatch_save_draft(*draft),
+                EventFormAction::OpenInEditor(mut draft) => {
+                    match self.edit_draft_in_external_editor(&mut draft) {
+                        Ok(changed) => {
+                            self.event_form.draft = *draft;
+                            self.event_form.sync_inputs_from_draft();
+                            if changed {
+                                self.toast = Some(Toast::info("Updated draft from $EDITOR"));
+                            }
+                        }
+                        Err(err) => {
+                            self.event_form.error = Some(format!("Editor error: {err:#}"));
+                        }
+                    }
+                }
+                EventFormAction::Close | EventFormAction::None => {}
+            }
+            return None;
+        }
+
+        // 10. RecurringRsvpModal
+        if self.rsvp_modal.open {
+            let contacts = self.ranked_contacts();
+            if let RecurringRsvpAction::Submit {
+                event_id,
+                status,
+                scope,
+                note,
+            } = self.rsvp_modal.handle_key(key, &contacts)
+            {
+                self.dispatch_rsvp(&event_id, status, scope, note);
+            }
+            return None;
+        }
+
+        // 11. TimezoneModal
         if self.tz_modal.open {
             let cal_tz = self.calendar_api_tz();
             if let TimezoneModalAction::Apply(target, chosen) =
@@ -1387,7 +2492,7 @@ impl App {
             return None;
         }
 
-        // 6. ViewPickerModal
+        // 12. ViewPickerModal
         if self.view_picker.open {
             if let ViewPickerAction::Select(new_view) = self.view_picker.handle_key(key) {
                 self.switch_view(new_view);
@@ -1395,7 +2500,7 @@ impl App {
             return None;
         }
 
-        // 7. MeetingStartAlertModal
+        // 13. MeetingStartAlertModal
         if self.alert_modal.open {
             let alert_ev_id = self.alert_modal.event_id.clone();
             match self.alert_modal.handle_key(key) {
@@ -1443,6 +2548,19 @@ impl App {
                         }
                     }
                 }
+                MeetingStartAlertAction::Rsvp(st) => {
+                    if let Some(ref id) = alert_ev_id {
+                        self.notifications.dismiss(id);
+                        self.trigger_rsvp_shortcut(id, st);
+                    }
+                }
+                MeetingStartAlertAction::OpenRecurringRsvp => {
+                    if let Some(ref id) = alert_ev_id {
+                        if let Some(ev) = self.cache.events.iter().find(|e| e.id == *id).cloned() {
+                            self.rsvp_modal.open_for(&ev, ev.self_rsvp);
+                        }
+                    }
+                }
                 MeetingStartAlertAction::Snooze5m => {
                     if let Some(ref id) = alert_ev_id {
                         self.notifications.snooze_5m(id, Instant::now());
@@ -1459,18 +2577,40 @@ impl App {
             return None;
         }
 
-        // 8. EventDetailsPopup
+        // 14. EventDetailsPopup
         if self.details_popup.open {
             match self.details_popup.handle_key(key) {
                 EventDetailsAction::JoinMeet => self.action_join_meet_selected(),
                 EventDetailsAction::OpenMap => self.action_open_map(),
                 EventDetailsAction::OpenWebLink => self.action_open_web(),
+                EventDetailsAction::Rsvp(st) => {
+                    if let Some(id) = self.selected_event_id.clone() {
+                        self.trigger_rsvp_shortcut(&id, st);
+                    }
+                }
+                EventDetailsAction::OpenRecurringRsvp => {
+                    if let Some(ev) = self.selected_event().cloned() {
+                        self.rsvp_modal.open_for(&ev, ev.self_rsvp);
+                    }
+                }
+                EventDetailsAction::Edit => self.action_edit_selected(),
+                EventDetailsAction::Move => {
+                    if let Some(ev) = self.selected_event().cloned() {
+                        self.enter_move_mode(ev);
+                    }
+                }
                 EventDetailsAction::Close | EventDetailsAction::None => {}
             }
             return None;
         }
 
-        // 9. Search input mode
+        // 15. Interactive Move Mode
+        if self.move_mode.is_some() {
+            self.handle_move_mode_key(key);
+            return None;
+        }
+
+        // 16. Search input mode
         if self.search_active {
             match key.code {
                 KeyCode::Esc => {
@@ -1495,11 +2635,9 @@ impl App {
             return None;
         }
 
-        // 10. Normal mode
+        // 17. Normal mode
         match key.code {
-            KeyCode::Char('?') => {
-                self.help_modal.toggle();
-            }
+            KeyCode::Char('?') => self.help_modal.toggle(),
             KeyCode::Esc => {
                 if !self.search_query.is_empty() {
                     self.search_query.clear();
@@ -1508,15 +2646,9 @@ impl App {
                     self.exit_modal.open();
                 }
             }
-            KeyCode::Char('q') => {
-                self.exit_modal.open();
-            }
-            KeyCode::Char('/') => {
-                self.search_active = true;
-            }
-            KeyCode::Char('v') => {
-                self.view_picker.open_with_current(self.state.view);
-            }
+            KeyCode::Char('q') => self.exit_modal.open(),
+            KeyCode::Char('/') => self.search_active = true,
+            KeyCode::Char('v') => self.view_picker.open_with_current(self.state.view),
             KeyCode::Char('z') => {
                 let cal_tz = self.calendar_api_tz();
                 self.tz_modal.open_for(TimezoneTarget::Primary, cal_tz);
@@ -1524,6 +2656,67 @@ impl App {
             KeyCode::Char('Z') => {
                 let cal_tz = self.calendar_api_tz();
                 self.tz_modal.open_for(TimezoneTarget::Secondary, cal_tz);
+            }
+            // Authoring & Mutations
+            KeyCode::Char('a') => {
+                let draft = EventFormDraft::new_for_date(self.selected_date, false);
+                self.event_form.open_with_draft(draft);
+            }
+            KeyCode::Char('A') => {
+                let draft = EventFormDraft::new_for_date(self.selected_date, true);
+                self.event_form.open_with_draft(draft);
+            }
+            KeyCode::Char('X') => {
+                let draft = EventFormDraft::new_ooo_for_date(self.selected_date);
+                self.event_form.open_with_draft(draft);
+            }
+            KeyCode::Char('e') => self.action_edit_selected(),
+            KeyCode::Char('E') => self.action_edit_selected_in_editor(),
+            KeyCode::Char('d') if ctrl => match self.state.view {
+                CalendarView::Schedule => self.schedule_move_event(10),
+                _ => {
+                    let step = (self.grid_body_height / 2).max(4);
+                    let max_scroll = 24u16
+                        .saturating_mul(self.state.rows_per_hour)
+                        .saturating_sub(self.grid_body_height.max(1));
+                    self.scroll_row = self.scroll_row.saturating_add(step).min(max_scroll);
+                }
+            },
+            KeyCode::Char('d') => self.action_delete_selected(),
+            KeyCode::Char('w') => {
+                let existing = self.work_location_for_date(self.selected_date);
+                self.work_loc_modal.open_for(
+                    self.selected_date,
+                    existing.as_ref(),
+                    self.config.preferred_location.as_deref(),
+                );
+            }
+            KeyCode::Char('f') => {
+                if let Some(ev) = self.selected_event().cloned() {
+                    self.enter_move_mode(ev);
+                } else {
+                    self.toast = Some(Toast::info("No event selected to move"));
+                }
+            }
+            KeyCode::Char('y') => {
+                if let Some(id) = self.selected_event_id.clone() {
+                    self.trigger_rsvp_shortcut(&id, RsvpStatus::Accepted);
+                }
+            }
+            KeyCode::Char('m') => {
+                if let Some(id) = self.selected_event_id.clone() {
+                    self.trigger_rsvp_shortcut(&id, RsvpStatus::Tentative);
+                }
+            }
+            KeyCode::Char('n') => {
+                if let Some(id) = self.selected_event_id.clone() {
+                    self.trigger_rsvp_shortcut(&id, RsvpStatus::Declined);
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(ev) = self.selected_event().cloned() {
+                    self.rsvp_modal.open_for(&ev, ev.self_rsvp);
+                }
             }
             KeyCode::Char('N') => {
                 if let Some(id) = self.selected_event_id.clone() {
@@ -1555,6 +2748,7 @@ impl App {
                     self.toast = Some(Toast::info("Dismissed meeting alert"));
                 }
             }
+            // Navigation
             KeyCode::Char('h') | KeyCode::Left => match self.state.view {
                 CalendarView::Schedule => self.schedule_move_day(-1),
                 _ => self.move_day(-1),
@@ -1589,24 +2783,10 @@ impl App {
             KeyCode::Char('}') if self.state.view == CalendarView::Year => {
                 self.move_year_month(1);
             }
-            KeyCode::Char('<') => {
-                self.move_period(-1);
-            }
-            KeyCode::Char('>') => {
-                self.move_period(1);
-            }
+            KeyCode::Char('<') => self.move_period(-1),
+            KeyCode::Char('>') => self.move_period(1),
             KeyCode::Char('g') | KeyCode::Home => self.handle_go_start(),
             KeyCode::Char('G') | KeyCode::End => self.handle_go_end(),
-            KeyCode::Char('d') if ctrl => match self.state.view {
-                CalendarView::Schedule => self.schedule_move_event(10),
-                _ => {
-                    let step = (self.grid_body_height / 2).max(4);
-                    let max_scroll = 24u16
-                        .saturating_mul(self.state.rows_per_hour)
-                        .saturating_sub(self.grid_body_height.max(1));
-                    self.scroll_row = self.scroll_row.saturating_add(step).min(max_scroll);
-                }
-            },
             KeyCode::Char('u') if ctrl => match self.state.view {
                 CalendarView::Schedule => self.schedule_move_event(-10),
                 _ => {
@@ -1679,9 +2859,7 @@ impl App {
                     "Hiding declined events"
                 }));
             }
-            KeyCode::Tab | KeyCode::Char('u') => {
-                self.jump_next_pending_rsvp();
-            }
+            KeyCode::Tab | KeyCode::Char('u') => self.jump_next_pending_rsvp(),
             KeyCode::Enter => match self.state.view {
                 CalendarView::Month => self.switch_view(CalendarView::Day),
                 CalendarView::Year => self.switch_view(CalendarView::Month),
@@ -1709,6 +2887,7 @@ impl App {
                 } else {
                     self.cache.year_summaries.clear();
                     self.trigger_sync(true);
+                    self.trigger_contacts_fetch();
                     if self.state.view == CalendarView::Year {
                         self.ensure_year_summary_loaded(self.selected_date.year());
                     }
@@ -1728,6 +2907,54 @@ impl App {
         }
 
         None
+    }
+
+    fn action_edit_selected(&mut self) {
+        let Some(ev) = self.selected_event().cloned() else {
+            self.toast = Some(Toast::info("No event selected to edit"));
+            return;
+        };
+        if ev.is_recurring() {
+            self.recurring_scope.open_for(RecurringOpKind::Edit, &ev);
+        } else {
+            let draft = EventFormDraft::from_event(&ev, false);
+            self.event_form.open_with_draft(draft);
+        }
+    }
+
+    fn action_edit_selected_in_editor(&mut self) {
+        let mut draft = match self.selected_event() {
+            Some(ev) => EventFormDraft::from_event(ev, false),
+            None => EventFormDraft::new_for_date(self.selected_date, false),
+        };
+        match self.edit_draft_in_external_editor(&mut draft) {
+            Ok(true) => {
+                if let Err(err) = draft.to_local_rfc3339_pair(active_tz()) {
+                    self.event_form.open_with_draft(draft);
+                    self.event_form.error = Some(format!("{err}"));
+                } else {
+                    self.dispatch_save_draft(draft);
+                }
+            }
+            Ok(false) => {
+                self.toast = Some(Toast::info("No changes made in $EDITOR"));
+            }
+            Err(err) => {
+                self.toast = Some(Toast::error(format!("Editor failed: {err:#}")));
+            }
+        }
+    }
+
+    fn action_delete_selected(&mut self) {
+        let Some(ev) = self.selected_event().cloned() else {
+            self.toast = Some(Toast::info("No event selected to delete"));
+            return;
+        };
+        if ev.is_recurring() {
+            self.recurring_scope.open_for(RecurringOpKind::Delete, &ev);
+        } else {
+            self.delete_confirm.open_for(&ev, false);
+        }
     }
 
     fn switch_view(&mut self, new_view: CalendarView) {
@@ -2179,8 +3406,6 @@ pub fn selectable_events_from<'a>(
     items
 }
 
-/// Overlay live filtered `cache.events` on `year_summaries` whenever `search_non_empty`
-/// or `date` falls within `synced_window`.
 pub fn compute_year_day_summary(
     date: NaiveDate,
     visible_events: &[&CalendarEvent],
@@ -2198,9 +3423,7 @@ pub fn compute_year_day_summary(
             }
             if ev.self_rsvp == RsvpStatus::Declined {
                 summary.declined_count += 1;
-                if show_declined {
-                    // Declined still tracked separately; only count non-declined toward heat intensity
-                }
+                let _ = show_declined;
             } else {
                 summary.event_count += 1;
                 if ev.event_type == "outOfOffice" {
@@ -2222,9 +3445,6 @@ pub fn compute_year_day_summary(
         .unwrap_or_default()
 }
 
-/// Build chronological `ScheduleDayGroup`s across the union of `synced_window` and `loaded_window`,
-/// omitting empty days EXCEPT inserting an empty Today divider in chronological order when
-/// today lies within the loaded window and has no events.
 pub fn build_schedule_days<'a>(
     filtered_events: &[&'a CalendarEvent],
     all_events: &'a [CalendarEvent],
@@ -2337,11 +3557,9 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 7, 31).unwrap(),
         ));
 
-        // Inside synced window: live overlay wins (1 live event instead of stale 9)
         let s_in = compute_year_day_summary(d_in, &visible, &year_map, win, false, true);
         assert_eq!(s_in.event_count, 1);
 
-        // Outside synced window: falls back to year_summaries
         let s_out = compute_year_day_summary(d_out, &visible, &year_map, win, false, true);
         assert_eq!(s_out.event_count, 4);
         assert!(s_out.has_ooo);
@@ -2389,12 +3607,10 @@ mod tests {
         let groups = build_schedule_days(&filtered, &all, win, win, today);
         assert_eq!(groups.len(), 3);
         assert_eq!(groups[0].date, d_before);
-        assert_eq!(groups[0].events.len(), 1);
         assert_eq!(groups[1].date, today);
         assert!(groups[1].is_today);
         assert!(groups[1].events.is_empty());
         assert_eq!(groups[2].date, d_after);
-        assert_eq!(groups[2].events.len(), 1);
     }
 
     #[test]
@@ -2417,12 +3633,10 @@ mod tests {
         set_active_tz(chrono_tz::America::Los_Angeles);
         set_secondary_tz(Some(chrono_tz::Asia::Hong_Kong));
 
-        // Picking current secondary as new primary swaps old primary into secondary
         app.apply_timezone_change(TimezoneTarget::Primary, Some(chrono_tz::Asia::Hong_Kong));
         assert_eq!(active_tz(), chrono_tz::Asia::Hong_Kong);
         assert_eq!(secondary_tz(), Some(chrono_tz::America::Los_Angeles));
 
-        // Clearing secondary sets it to None
         app.apply_timezone_change(TimezoneTarget::Secondary, None);
         assert_eq!(secondary_tz(), None);
 

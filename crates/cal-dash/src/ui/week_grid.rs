@@ -16,6 +16,7 @@ use crate::models::{
     active_tz, convert_grid_slot_to_tz, now_local, secondary_tz, start_of_week, tz_short_abbrev,
     CalendarEvent, CalendarView, RsvpStatus, WorkingHoursSchedule,
 };
+use crate::move_slots::CandidateSlot;
 use crate::ui::status_bar::truncate_display;
 
 /// Computed grid placement for a single timed event in a day column.
@@ -221,6 +222,14 @@ pub fn layout_day_events(
     layouts
 }
 
+/// Interactive Move Mode overlay state rendered on top of the hourly grid.
+pub struct MoveOverlayProps<'a> {
+    pub moving_event_id: &'a str,
+    pub moving_event_summary: &'a str,
+    pub slots: &'a [CandidateSlot],
+    pub cursor_slot_idx: Option<usize>,
+}
+
 /// Parameters for rendering the Day / Week / 4-Day hourly grid.
 pub struct WeekGridProps<'a> {
     pub view: CalendarView,
@@ -232,6 +241,7 @@ pub struct WeekGridProps<'a> {
     pub selected_event_id: Option<&'a str>,
     pub working_hours: &'a WorkingHoursSchedule,
     pub conflicting_by_date: &'a HashMap<NaiveDate, HashSet<String>>,
+    pub move_overlay: Option<&'a MoveOverlayProps<'a>>,
 }
 
 /// Render Day, Week (5d/7d), or 4-Day grid view into `area`.
@@ -604,13 +614,15 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
             .collect();
         let conflicts = props.conflicting_by_date.get(&date);
 
+        let moving_id = props.move_overlay.map(|m| m.moving_event_id);
         let mut selected_pair: Option<(&DayEventLayout, &CalendarEvent)> = None;
         for layout in &layouts {
             let Some(&ev) = event_by_id.get(layout.event_id.as_str()) else {
                 continue;
             };
-            let is_sel = props.selected_event_id == Some(ev.id.as_str());
-            if is_sel {
+            let is_moving_src = moving_id == Some(ev.id.as_str());
+            let is_sel = !is_moving_src && props.selected_event_id == Some(ev.id.as_str());
+            if is_sel || is_moving_src {
                 selected_pair = Some((layout, ev));
                 continue;
             }
@@ -620,6 +632,7 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
                 layout,
                 ev,
                 false,
+                false,
                 is_conflict,
                 is_day_view,
                 body_top,
@@ -628,20 +641,62 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
             );
         }
 
-        // Paint selected card LAST on top for unobstructed readability.
+        // Paint selected / moving source card LAST on top for unobstructed readability.
         if let Some((layout, ev)) = selected_pair {
+            let is_moving_src = moving_id == Some(ev.id.as_str());
             let is_conflict = conflicts.is_some_and(|set| set.contains(&ev.id));
             paint_event_card(
                 buf,
                 layout,
                 ev,
-                true,
+                !is_moving_src,
+                is_moving_src,
                 is_conflict,
                 is_day_view,
                 body_top,
                 body_h,
                 scroll_row,
             );
+        }
+
+        // Step 2b: Paint Interactive Move Mode candidate slots on this day column
+        if let Some(overlay) = props.move_overlay {
+            let mut focused_slot: Option<&CandidateSlot> = None;
+            for (s_idx, slot) in overlay.slots.iter().enumerate() {
+                if slot.date != date {
+                    continue;
+                }
+                if overlay.cursor_slot_idx == Some(s_idx) {
+                    focused_slot = Some(slot);
+                    continue;
+                }
+                paint_move_slot(
+                    buf,
+                    slot,
+                    false,
+                    overlay.moving_event_summary,
+                    cx,
+                    cw,
+                    props.rows_per_hour,
+                    body_top,
+                    body_h,
+                    scroll_row,
+                );
+            }
+            if let Some(slot) = focused_slot {
+                paint_move_slot(
+                    buf,
+                    slot,
+                    true,
+                    overlay.moving_event_summary,
+                    cx,
+                    cw,
+                    props.rows_per_hour,
+                    body_top,
+                    body_h,
+                    scroll_row,
+                );
+            }
         }
     }
 
@@ -740,6 +795,7 @@ fn paint_event_card(
     layout: &DayEventLayout,
     ev: &CalendarEvent,
     is_selected: bool,
+    is_moving_source: bool,
     is_conflict: bool,
     is_day_view: bool,
     body_top: u16,
@@ -751,9 +807,17 @@ fn paint_event_card(
         return;
     }
 
-    let (fg, bg, accent) = card_palette(ev, is_selected);
+    let (fg, bg, accent) = if is_moving_source {
+        (
+            theme::MOCHA_MAUVE,
+            theme::MOCHA_SURFACE1,
+            theme::MOCHA_MAUVE,
+        )
+    } else {
+        card_palette(ev, is_selected)
+    };
     let mut base_text_style = Style::default().fg(fg).bg(bg);
-    if is_selected {
+    if is_selected || is_moving_source {
         base_text_style = base_text_style.add_modifier(Modifier::BOLD);
     }
     if ev.self_rsvp == RsvpStatus::Declined && !is_selected {
@@ -817,10 +881,14 @@ fn paint_event_card(
     }
 
     let badge_w = badges.width();
-    let prefix_icon = match ev.event_type.as_str() {
-        "focusTime" => format!("{} ", icons::FOCUS),
-        "outOfOffice" => format!("{} ", icons::OOO),
-        _ => String::new(),
+    let prefix_icon = if is_moving_source {
+        " ⇄ ".to_string()
+    } else {
+        match ev.event_type.as_str() {
+            "focusTime" => format!("{} ", icons::FOCUS),
+            "outOfOffice" => format!("{} ", icons::OOO),
+            _ => String::new(),
+        }
     };
 
     let mut card_lines: Vec<Line<'static>> = Vec::new();
@@ -927,6 +995,130 @@ fn paint_event_card(
         }
         let sy = body_top + (gr - scroll_row);
         buf.set_line(text_x, sy, line, text_w);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_move_slot(
+    buf: &mut Buffer,
+    slot: &CandidateSlot,
+    is_cursor: bool,
+    moving_summary: &str,
+    col_x: u16,
+    col_w: u16,
+    rows_per_hour: u16,
+    body_top: u16,
+    body_h: u16,
+    scroll_row: u16,
+) {
+    if col_w < 4 || rows_per_hour == 0 {
+        return;
+    }
+    let total_rows = 24u16.saturating_mul(rows_per_hour);
+    let top_row = ((u32::from(rows_per_hour) * slot.start_mins) / 60) as u16;
+    let raw_bottom = (u32::from(rows_per_hour) * slot.end_mins).div_ceil(60) as u16;
+    let top_row = top_row.min(total_rows.saturating_sub(1));
+    let bottom_row = raw_bottom.max(top_row + 1).min(total_rows);
+    let view_bottom = scroll_row + body_h;
+    if bottom_row <= scroll_row || top_row >= view_bottom {
+        return;
+    }
+
+    let range_str = format!(
+        "{:02}:{:02}–{:02}:{:02}",
+        slot.start_mins / 60,
+        slot.start_mins % 60,
+        (slot.end_mins / 60) % 24,
+        slot.end_mins % 60
+    );
+    let start_str = format!("{:02}:{:02}", slot.start_mins / 60, slot.start_mins % 60);
+
+    let vis_top = top_row.max(scroll_row);
+    let vis_bottom = bottom_row.min(view_bottom);
+
+    if is_cursor {
+        let style = Style::default()
+            .fg(theme::MOCHA_CRUST)
+            .bg(theme::MOCHA_GREEN)
+            .add_modifier(Modifier::BOLD);
+        for gr in vis_top..vis_bottom {
+            let sy = body_top + (gr - scroll_row);
+            for x in col_x..col_x + col_w {
+                buf[(x, sy)].set_symbol(" ").set_style(style);
+            }
+        }
+        if top_row >= scroll_row && top_row < view_bottom {
+            let sy = body_top + (top_row - scroll_row);
+            let label = match slot.shortcut {
+                Some(n) => format!(" ▶ [{n}] {range_str}"),
+                None => format!(" ▶ {range_str}"),
+            };
+            buf.set_line(
+                col_x,
+                sy,
+                &Line::from(Span::styled(
+                    truncate_display(&label, usize::from(col_w)),
+                    style,
+                )),
+                col_w,
+            );
+        }
+        if top_row + 1 >= scroll_row && top_row + 1 < vis_bottom {
+            let sy = body_top + (top_row + 1 - scroll_row);
+            let sub = format!("   {moving_summary}");
+            buf.set_line(
+                col_x,
+                sy,
+                &Line::from(Span::styled(
+                    truncate_display(&sub, usize::from(col_w)),
+                    Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(theme::MOCHA_GREEN),
+                )),
+                col_w,
+            );
+        }
+    } else if let Some(n) = slot.shortcut {
+        let bar_style = Style::default().fg(theme::MOCHA_GREEN);
+        for gr in vis_top..vis_bottom {
+            let sy = body_top + (gr - scroll_row);
+            buf[(col_x, sy)].set_symbol("┃").set_style(bar_style);
+        }
+        if top_row >= scroll_row && top_row < view_bottom {
+            let sy = body_top + (top_row - scroll_row);
+            let line = Line::from(vec![
+                Span::styled("┃", bar_style),
+                Span::styled(
+                    format!(" {n} "),
+                    Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(theme::MOCHA_GREEN)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {range_str}"),
+                    Style::default().fg(theme::MOCHA_GREEN),
+                ),
+            ]);
+            buf.set_line(col_x, sy, &line, col_w);
+        }
+    } else {
+        let bar_style = Style::default().fg(theme::MOCHA_TEAL);
+        for gr in vis_top..vis_bottom {
+            let sy = body_top + (gr - scroll_row);
+            buf[(col_x, sy)].set_symbol("┊").set_style(bar_style);
+        }
+        if top_row >= scroll_row && top_row < view_bottom {
+            let sy = body_top + (top_row - scroll_row);
+            let line = Line::from(vec![
+                Span::styled("┊", bar_style),
+                Span::styled(
+                    format!(" {start_str}"),
+                    Style::default().fg(theme::MOCHA_OVERLAY1),
+                ),
+            ]);
+            buf.set_line(col_x, sy, &line, col_w);
+        }
     }
 }
 
