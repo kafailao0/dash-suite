@@ -7,8 +7,17 @@ A fast, keyboard-first terminal client for **Google Calendar**, built in Rust (`
 ### Week Grid — Dual Timezones, Cascading Overlaps, Working Locations & Event Inspector
 ![cal-dash week view](../../docs/screenshots/cal-week.png)
 
+### Month Grid — Work Location Icons, OOO/All-Day Strips & Day Agenda
+![cal-dash month view](../../docs/screenshots/cal-month.png)
+
+### Schedule View (Cozy) — Chronological Agenda with Dual-TZ Times & Guest Counts
+![cal-dash schedule view](../../docs/screenshots/cal-schedule.png)
+
 ### Year 12-Month Heatmap — Activity Density, OOO Blocks & Day Agenda
 ![cal-dash year heatmap](../../docs/screenshots/cal-year.png)
+
+### Interactive Move / Find-Time Mode (`f`) — Candidate Slots (`[1]`–`[9]`) & `Moving Event` Inspector
+![cal-dash move mode](../../docs/screenshots/cal-move.png)
 
 > Captured from 100% synthetic offline fixtures via `./scripts/capture-screenshots.sh cal`.
 

@@ -48,8 +48,11 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 ### `cal-dash` — Google Calendar Week Grid (Dual Timezones, Overlaps, Working Locations & Event Inspector)
 ![cal-dash week view](docs/screenshots/cal-week.png)
 
-### `cal-dash` — Year 12-Month Heatmap & Day Agenda
+### `cal-dash` — Month Grid, Schedule (Cozy), Year Heatmap & Interactive Move Mode (`f`)
+![cal-dash month view](docs/screenshots/cal-month.png)
+![cal-dash schedule view](docs/screenshots/cal-schedule.png)
 ![cal-dash year heatmap](docs/screenshots/cal-year.png)
+![cal-dash move mode](docs/screenshots/cal-move.png)
 
 ### `keep-dash` — Google Keep Card Stream (Pill Tabs, Color Cards & CJK Alignment)
 ![keep-dash card stream](docs/screenshots/keep-stream.png)
