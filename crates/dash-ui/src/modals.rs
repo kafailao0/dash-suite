@@ -341,7 +341,7 @@ impl HelpModal {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let max_line = self.total_table_lines().saturating_sub(1);
         match key.code {
-            KeyCode::Char('?') | KeyCode::Char('q') => {
+            KeyCode::Char('?') => {
                 self.open = false;
                 self.filtering = false;
             }
@@ -658,14 +658,35 @@ pub struct ExitModal {
     pub selected: usize,
     /// Optional custom title (defaults to `" Exit "`).
     pub title: Option<String>,
+    /// Optional application name rendered in the prompt (`Quit or restart <app_name>?`).
+    pub app_name: Option<String>,
 }
 
 impl ExitModal {
-    pub fn with_title(title: impl Into<String>) -> Self {
+    /// Construct an Exit modal tailored to `app_name` (`" Exit <app_name> "` / `"Quit or restart <app_name>?"`).
+    pub fn for_app(app_name: impl Into<String>) -> Self {
+        let name = app_name.into();
         Self {
             open: false,
             selected: 0,
-            title: Some(title.into()),
+            title: Some(format!(" Exit {name} ")),
+            app_name: Some(name),
+        }
+    }
+
+    pub fn with_title(title: impl Into<String>) -> Self {
+        let title_str = title.into();
+        let app_name = title_str
+            .trim()
+            .strip_prefix("Exit ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        Self {
+            open: false,
+            selected: 0,
+            title: Some(title_str),
+            app_name,
         }
     }
 
@@ -682,12 +703,21 @@ impl ExitModal {
         if !self.open {
             return ExitAction::None;
         }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+            self.open = false;
+            return ExitAction::Quit;
+        }
+        if ctrl || alt {
+            return ExitAction::None;
+        }
         match key.code {
-            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('c') => {
+            KeyCode::Esc | KeyCode::Char('n') => {
                 self.open = false;
                 ExitAction::Cancel
             }
-            KeyCode::Char('q') | KeyCode::Char('y') => {
+            KeyCode::Char('y') => {
                 self.open = false;
                 ExitAction::Quit
             }
@@ -719,7 +749,7 @@ impl ExitModal {
         if !self.open || area.width < 20 || area.height < 5 {
             return;
         }
-        let popup = centered_fixed_rect(48, 7, area);
+        let popup = centered_fixed_rect(54, 7, area);
         Clear.render(popup, buf);
 
         let title = self.title.as_deref().unwrap_or(" Exit ");
@@ -737,30 +767,32 @@ impl ExitModal {
         let inner = block.inner(popup);
         block.render(popup, buf);
 
-        let btn = |label: &str, idx: usize| -> Span<'static> {
+        let btn = |label: &str, idx: usize, accent: Color| -> Span<'static> {
             let style = if self.selected == idx {
                 Style::default()
                     .bg(theme::MOCHA_BLUE)
                     .fg(theme::MOCHA_CRUST)
                     .add_modifier(Modifier::BOLD)
             } else {
-                theme::subtext_style()
+                Style::default().fg(accent)
             };
             Span::styled(format!(" {label} "), style)
         };
 
+        let prompt = match self.app_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(name) => format!("Quit or restart {name}?"),
+            None => "Quit or restart the application?".to_string(),
+        };
+
         let lines = vec![
-            Line::from(Span::styled(
-                "Quit or restart the application?",
-                theme::text_style(),
-            )),
+            Line::from(Span::styled(prompt, theme::text_style())),
             Line::default(),
             Line::from(vec![
-                btn("[y] Quit", 0),
-                Span::raw("  "),
-                btn("[r] Restart", 1),
-                Span::raw("  "),
-                btn("[Esc] Cancel", 2),
+                btn("[y/Enter] Quit", 0, theme::MOCHA_GREEN),
+                Span::styled(" · ", theme::dim_style()),
+                btn("[r] Restart", 1, theme::MOCHA_PEACH),
+                Span::styled(" · ", theme::dim_style()),
+                btn("[n/Esc] Cancel", 2, theme::MOCHA_RED),
             ]),
         ];
 
@@ -788,7 +820,7 @@ pub enum DiscardAction {
 pub struct DiscardModal {
     pub open: bool,
     pub message: String,
-    /// 0 = Cancel, 1 = Discard
+    /// 0 = Discard (default), 1 = Keep
     pub selected: usize,
 }
 
@@ -817,12 +849,18 @@ impl DiscardModal {
         if !self.open {
             return DiscardAction::None;
         }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return DiscardAction::None;
+        }
         match key.code {
-            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('c') => {
+            KeyCode::Esc | KeyCode::Char('n') => {
                 self.open = false;
                 DiscardAction::Cancel
             }
-            KeyCode::Char('d') | KeyCode::Char('y') => {
+            KeyCode::Char('y') => {
                 self.open = false;
                 DiscardAction::Discard
             }
@@ -837,7 +875,7 @@ impl DiscardModal {
             }
             KeyCode::Enter => {
                 self.open = false;
-                if self.selected == 1 {
+                if self.selected == 0 {
                     DiscardAction::Discard
                 } else {
                     DiscardAction::Cancel
@@ -851,7 +889,7 @@ impl DiscardModal {
         if !self.open || area.width < 20 || area.height < 5 {
             return;
         }
-        let popup = centered_fixed_rect(48, 7, area);
+        let popup = centered_fixed_rect(52, 7, area);
         Clear.render(popup, buf);
 
         let block = Block::default()
@@ -880,7 +918,12 @@ impl DiscardModal {
                     .fg(theme::MOCHA_CRUST)
                     .add_modifier(Modifier::BOLD)
             } else {
-                theme::subtext_style()
+                let fg = if danger {
+                    theme::MOCHA_RED
+                } else {
+                    theme::MOCHA_GREEN
+                };
+                Style::default().fg(fg)
             };
             Span::styled(format!(" {label} "), style)
         };
@@ -889,9 +932,9 @@ impl DiscardModal {
             Line::from(Span::styled(self.message.clone(), theme::text_style())),
             Line::default(),
             Line::from(vec![
-                btn("[Esc] Cancel", 0, false),
-                Span::raw("  "),
-                btn("[d] Discard", 1, true),
+                btn("[y/Enter] Discard", 0, true),
+                Span::styled(" · ", theme::dim_style()),
+                btn("[n/Esc] Keep", 1, false),
             ]),
         ];
 
@@ -1764,19 +1807,111 @@ mod tests {
     }
 
     #[test]
-    fn exit_modal_returns_restart_and_quit_actions() {
-        let mut modal = ExitModal::with_title(" Exit gdocs-dash ");
+    fn exit_modal_parity_keys_and_app_name() {
+        let mut modal = ExitModal::for_app("gdocs-dash");
+        assert_eq!(modal.title.as_deref(), Some(" Exit gdocs-dash "));
+        assert_eq!(modal.app_name.as_deref(), Some("gdocs-dash"));
+
+        // y, Enter (default 0), and Ctrl-c all confirm Quit
         modal.open();
+        assert_eq!(modal.handle_key(key(KeyCode::Char('y'))), ExitAction::Quit);
+        assert!(!modal.open);
+
+        modal.open();
+        assert_eq!(modal.handle_key(key(KeyCode::Enter)), ExitAction::Quit);
+        assert!(!modal.open);
+
+        modal.open();
+        assert_eq!(
+            modal.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            ExitAction::Quit
+        );
+        assert!(!modal.open);
+
+        // q, c, Ctrl-r, Alt-y must NOT trigger actions
+        modal.open();
+        assert_eq!(modal.handle_key(key(KeyCode::Char('q'))), ExitAction::None);
+        assert!(modal.open);
+        assert_eq!(modal.handle_key(key(KeyCode::Char('c'))), ExitAction::None);
+        assert!(modal.open);
+        assert_eq!(
+            modal.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            ExitAction::None
+        );
+        assert!(modal.open);
+        assert_eq!(
+            modal.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT)),
+            ExitAction::None
+        );
+        assert!(modal.open);
+
+        // r -> Restart
         assert_eq!(
             modal.handle_key(key(KeyCode::Char('r'))),
             ExitAction::Restart
         );
         assert_eq!(EXIT_CODE_RESTART, 75);
 
+        // n and Esc -> Cancel
         modal.open();
-        assert_eq!(modal.handle_key(key(KeyCode::Char('y'))), ExitAction::Quit);
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('n'))),
+            ExitAction::Cancel
+        );
         modal.open();
-        assert_eq!(modal.handle_key(key(KeyCode::Char('q'))), ExitAction::Quit);
+        assert_eq!(modal.handle_key(key(KeyCode::Esc)), ExitAction::Cancel);
+    }
+
+    #[test]
+    fn discard_modal_parity_keys() {
+        let mut modal = DiscardModal::default();
+
+        // Default selection 0 = Discard -> Enter confirms Discard
+        modal.open_with_message("Discard unsaved draft?");
+        assert_eq!(modal.selected, 0);
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Enter)),
+            DiscardAction::Discard
+        );
+        assert!(!modal.open);
+
+        // y -> Discard; d, c, Ctrl-y, Alt-n -> None
+        modal.open_with_message("Discard?");
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('d'))),
+            DiscardAction::None
+        );
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('c'))),
+            DiscardAction::None
+        );
+        assert_eq!(
+            modal.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            DiscardAction::None
+        );
+        assert_eq!(
+            modal.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT)),
+            DiscardAction::None
+        );
+        assert!(modal.open);
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('y'))),
+            DiscardAction::Discard
+        );
+
+        // Toggle to 1 = Keep -> Enter cancels; n / Esc cancel
+        modal.open_with_message("Discard?");
+        assert_eq!(modal.handle_key(key(KeyCode::Right)), DiscardAction::None);
+        assert_eq!(modal.selected, 1);
+        assert_eq!(modal.handle_key(key(KeyCode::Enter)), DiscardAction::Cancel);
+
+        modal.open_with_message("Discard?");
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('n'))),
+            DiscardAction::Cancel
+        );
+        modal.open_with_message("Discard?");
+        assert_eq!(modal.handle_key(key(KeyCode::Esc)), DiscardAction::Cancel);
     }
 
     #[test]
@@ -1789,6 +1924,10 @@ mod tests {
             ],
         )]);
         assert!(modal.handle_key(key(KeyCode::Char('?'))));
+        assert!(modal.open);
+
+        // Bare `q` must NOT close HelpModal
+        modal.handle_key(key(KeyCode::Char('q')));
         assert!(modal.open);
 
         modal.handle_key(key(KeyCode::Char('/')));
@@ -1841,7 +1980,7 @@ mod tests {
         exit.open();
         let mut buf = Buffer::empty(area);
         exit.render(area, &mut buf);
-        let popup = centered_fixed_rect(48, 7, area);
+        let popup = centered_fixed_rect(54, 7, area);
         assert_eq!(buf[(popup.x, popup.y)].bg, ratatui::style::Color::Reset);
         assert_eq!(
             buf[(popup.x + 1, popup.y + 1)].bg,
@@ -1853,7 +1992,7 @@ mod tests {
         discard.open_with_message("Discard draft?");
         let mut buf = Buffer::empty(area);
         discard.render(area, &mut buf);
-        let popup = centered_fixed_rect(48, 7, area);
+        let popup = centered_fixed_rect(52, 7, area);
         assert_eq!(buf[(popup.x, popup.y)].bg, ratatui::style::Color::Reset);
         assert_eq!(
             buf[(popup.x + 1, popup.y + 1)].bg,

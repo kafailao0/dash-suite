@@ -803,19 +803,19 @@ pub fn run_external_editor(file_path: &Path, editor_override: Option<&str>) -> R
 pub struct SignalFlags {
     /// Flips to `true` on `SIGHUP`, `SIGINT`, or `SIGTERM`.
     pub should_exit: Arc<AtomicBool>,
-    /// Flips to `true` on `SIGUSR1` (clean live restart).
+    /// Flips to `true` on `SIGUSR1` or `SIGUSR2` (clean live restart).
     pub should_restart: Arc<AtomicBool>,
 }
 
-/// Install signal handlers for `SIGHUP`, `SIGINT`, `SIGTERM` (exit) and `SIGUSR1` (restart),
-/// plus a panic hook that restores the terminal and clears terminal badges cleanly.
+/// Install signal handlers for `SIGHUP`, `SIGINT`, `SIGTERM` (exit) and `SIGUSR1` / `SIGUSR2`
+/// (restart), plus a panic hook that restores the terminal and clears terminal badges cleanly.
 pub fn install_signal_handlers_with_restart() -> Result<SignalFlags> {
     let should_exit = Arc::new(AtomicBool::new(false));
     let should_restart = Arc::new(AtomicBool::new(false));
 
     #[cfg(unix)]
     {
-        use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
+        use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
         use signal_hook::flag;
 
         flag::register(SIGHUP, Arc::clone(&should_exit))
@@ -826,6 +826,8 @@ pub fn install_signal_handlers_with_restart() -> Result<SignalFlags> {
             .context("failed to register SIGTERM handler")?;
         flag::register(SIGUSR1, Arc::clone(&should_restart))
             .context("failed to register SIGUSR1 handler")?;
+        flag::register(SIGUSR2, Arc::clone(&should_restart))
+            .context("failed to register SIGUSR2 handler")?;
     }
 
     let prev_hook = std::panic::take_hook();
