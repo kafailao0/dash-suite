@@ -777,7 +777,8 @@ impl EventFormModal {
                     self.draft.toggle_ooo();
                     self.sync_inputs_from_draft();
                 }
-                KeyCode::Char('j') | KeyCode::Down | KeyCode::Enter => self.advance_field(true),
+                KeyCode::Enter => return self.try_submit(),
+                KeyCode::Char('j') | KeyCode::Down => self.advance_field(true),
                 KeyCode::Char('k') | KeyCode::Up => self.advance_field(false),
                 _ => {}
             }
@@ -793,7 +794,8 @@ impl EventFormModal {
                 KeyCode::Char('h') | KeyCode::Left => {
                     self.cycle_recurrence(false);
                 }
-                KeyCode::Char('j') | KeyCode::Down | KeyCode::Enter => self.advance_field(true),
+                KeyCode::Enter => return self.try_submit(),
+                KeyCode::Char('j') | KeyCode::Down => self.advance_field(true),
                 KeyCode::Char('k') | KeyCode::Up => self.advance_field(false),
                 _ => {}
             }
@@ -819,7 +821,8 @@ impl EventFormModal {
                     self.draft.by_days[self.by_days_cursor] =
                         !self.draft.by_days[self.by_days_cursor];
                 }
-                KeyCode::Char('j') | KeyCode::Down | KeyCode::Enter => self.advance_field(true),
+                KeyCode::Enter => return self.try_submit(),
+                KeyCode::Char('j') | KeyCode::Down => self.advance_field(true),
                 KeyCode::Char('k') | KeyCode::Up => self.advance_field(false),
                 _ => {}
             }
@@ -846,7 +849,8 @@ impl EventFormModal {
                     self.draft.ooo_auto_decline = true;
                     self.draft.ooo_decline_mode = OooDeclineMode::OnlyNew;
                 }
-                KeyCode::Char('j') | KeyCode::Down | KeyCode::Enter => self.advance_field(true),
+                KeyCode::Enter => return self.try_submit(),
+                KeyCode::Char('j') | KeyCode::Down => self.advance_field(true),
                 KeyCode::Char('k') | KeyCode::Up => self.advance_field(false),
                 _ => {}
             }
@@ -872,7 +876,8 @@ impl EventFormModal {
                         _ => OooDeclineMode::NewAndExisting,
                     };
                 }
-                KeyCode::Char('j') | KeyCode::Down | KeyCode::Enter => self.advance_field(true),
+                KeyCode::Enter => return self.try_submit(),
+                KeyCode::Char('j') | KeyCode::Down => self.advance_field(true),
                 KeyCode::Char('k') | KeyCode::Up => self.advance_field(false),
                 _ => {}
             }
@@ -882,6 +887,9 @@ impl EventFormModal {
         // Text input fields via ViInput
         let is_multiline = !self.draft.is_ooo && self.focused_field == 9;
         if let Some(inp) = self.active_text_input_mut() {
+            if is_multiline && key.code == KeyCode::Enter && inp.mode() == ViMode::Normal {
+                return self.try_submit();
+            }
             if !is_multiline && key.code == KeyCode::Down && inp.mode() == ViMode::Normal {
                 self.advance_field(true);
                 return EventFormAction::None;
@@ -1536,7 +1544,7 @@ impl EventFormModal {
             pad_x,
             footer_y,
             &Line::from(vec![
-                Span::styled("Ctrl-s", theme::key_hint_style().bg(Color::Reset)),
+                Span::styled("Enter/Ctrl-s", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Save  ", theme::key_label_style().bg(Color::Reset)),
                 Span::styled("Tab", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Next  ", theme::key_label_style().bg(Color::Reset)),
@@ -1544,7 +1552,7 @@ impl EventFormModal {
                 Span::styled(" $EDITOR  ", theme::key_label_style().bg(Color::Reset)),
                 Span::styled("Ctrl-o", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" OOO  ", theme::key_label_style().bg(Color::Reset)),
-                Span::styled("Esc", theme::key_hint_style().bg(Color::Reset)),
+                Span::styled("Esc×2", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Close", theme::key_label_style().bg(Color::Reset)),
             ]),
             text_w,

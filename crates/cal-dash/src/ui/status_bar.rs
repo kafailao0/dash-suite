@@ -439,6 +439,24 @@ pub fn render_status_bar(area: Rect, buf: &mut Buffer, summary: &StatusSummary<'
     buf.set_line(area.x, y, &Line::from(spans), area.width);
 }
 
+/// Active floating modal context used to render accurate keybinding hints in the bottom bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveModalBarHint {
+    MoveConfirm,
+    EventForm,
+    RecurringRsvp,
+    WorkLocation,
+    QuickCommandPreview,
+    QuickCommandInput,
+    Timezone { is_secondary: bool },
+    ViewPicker,
+    MeetingStartAlert,
+    EventDetailsPopup,
+    DeleteConfirm,
+    RecurringScope,
+    LinkPicker,
+}
+
 /// Render slice 6: Context-sensitive Bottom Keybinding Bar (`Length(1)`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_keybinding_bar(
@@ -451,6 +469,7 @@ pub fn render_keybinding_bar(
     search_active: bool,
     has_filter: bool,
     in_move_mode: bool,
+    active_modal: Option<ActiveModalBarHint>,
 ) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -461,7 +480,103 @@ pub fn render_keybinding_bar(
     }
 
     let mut hints: Vec<(&str, &str)> = Vec::new();
-    if in_move_mode {
+    if let Some(modal) = active_modal {
+        match modal {
+            ActiveModalBarHint::MoveConfirm => {
+                hints.push(("y/Enter", "Move & Notify"));
+                hints.push(("s", "Silently"));
+                hints.push(("n/Esc", "Cancel"));
+            }
+            ActiveModalBarHint::EventForm => {
+                hints.push(("Enter/Ctrl-s", "Save"));
+                hints.push(("Tab/↑/↓", "Field"));
+                hints.push(("Ctrl-o", "OOO"));
+                hints.push(("Ctrl-v", "$EDITOR"));
+                hints.push(("Esc×2", "Cancel"));
+            }
+            ActiveModalBarHint::RecurringRsvp => {
+                hints.push(("Enter", "Confirm"));
+                hints.push(("Tab", "Scope/Note"));
+                hints.push(("y/m/n", "Status"));
+                hints.push(("t/f/a", "Scope"));
+                hints.push(("Esc", "Cancel"));
+            }
+            ActiveModalBarHint::WorkLocation => {
+                hints.push(("h", "Home"));
+                hints.push(("o/c", "Office/Custom"));
+                hints.push(("Tab", "Label"));
+                hints.push(("Enter", "Save"));
+                hints.push(("Esc", "Cancel"));
+            }
+            ActiveModalBarHint::QuickCommandPreview => {
+                hints.push(("y/Enter", "Apply & Notify"));
+                hints.push(("s", "Silently"));
+                hints.push(("Space", "Toggle"));
+                hints.push(("Ctrl-e", "EventForm"));
+                hints.push(("Esc", "Edit"));
+            }
+            ActiveModalBarHint::QuickCommandInput => {
+                hints.push(("Enter", "Plan (agy)"));
+                hints.push(("@", "Mention"));
+                hints.push(("Tab", "Complete"));
+                hints.push(("Esc", "Cancel"));
+            }
+            ActiveModalBarHint::Timezone { is_secondary } => {
+                hints.push(("Enter", "Apply"));
+                hints.push(("j/k", "Select"));
+                hints.push(("/", "Filter"));
+                if is_secondary {
+                    hints.push(("c", "Clear 2nd"));
+                } else {
+                    hints.push(("g", "Google TZ"));
+                }
+                hints.push(("Esc", "Close"));
+            }
+            ActiveModalBarHint::ViewPicker => {
+                hints.push(("d/w/m/y/s/f", "View"));
+                hints.push(("Enter", "Apply"));
+                hints.push(("Esc/v", "Close"));
+            }
+            ActiveModalBarHint::MeetingStartAlert => {
+                hints.push(("y/Enter", "Join"));
+                hints.push(("s", "Snooze 5m"));
+                hints.push(("m", "Maybe"));
+                hints.push(("n", "Decline"));
+                hints.push(("r", "Scope"));
+                hints.push(("M", "Map"));
+                hints.push(("O", "Links"));
+                hints.push(("Esc/x", "Dismiss"));
+            }
+            ActiveModalBarHint::EventDetailsPopup => {
+                hints.push(("j/k", "Scroll"));
+                hints.push(("J", "Meet"));
+                hints.push(("M", "Map"));
+                hints.push(("O", "Links"));
+                hints.push(("y/m/n/r", "RSVP"));
+                hints.push(("e", "Edit"));
+                hints.push(("f", "Move"));
+                hints.push(("Esc/o", "Close"));
+            }
+            ActiveModalBarHint::DeleteConfirm => {
+                hints.push(("y/Enter", "Delete"));
+                hints.push(("s", "Silently"));
+                hints.push(("n/Esc", "Cancel"));
+            }
+            ActiveModalBarHint::RecurringScope => {
+                hints.push(("t", "This event"));
+                hints.push(("a", "All events"));
+                hints.push(("Enter", "Confirm"));
+                hints.push(("Esc", "Cancel"));
+            }
+            ActiveModalBarHint::LinkPicker => {
+                hints.push(("Enter", "Open"));
+                hints.push(("t", "New tab"));
+                hints.push(("b", "Browser"));
+                hints.push(("y", "Copy"));
+                hints.push(("Esc", "Close"));
+            }
+        }
+    } else if in_move_mode {
         hints.push(("1-9", "Pick slot"));
         hints.push(("Enter", "Move here"));
         hints.push(("j/k/h/l", "Navigate"));

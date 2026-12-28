@@ -31,14 +31,16 @@ use crate::ui::forms::{
 };
 use crate::ui::login::LoginModal;
 use crate::ui::modals::{
-    ApiErrorModal, EventDetailsPopup, MeetingStartAlertModal, TimezoneModalState, ViewPickerModal,
+    ApiErrorModal, EventDetailsPopup, MeetingStartAlertModal, TimezoneModalState, TimezoneTarget,
+    ViewPickerModal,
 };
 use crate::ui::month_grid::{render_month_grid, MonthGridProps};
-use crate::ui::quick_command::QuickCommandModal;
+use crate::ui::quick_command::{QuickCommandModal, QuickCommandPhase};
 use crate::ui::schedule_view::{render_schedule_view, ScheduleDayGroup, ScheduleViewProps};
 use crate::ui::sidebar::render_bottom_inspector;
 use crate::ui::status_bar::{
-    render_alert_banner, render_keybinding_bar, render_status_bar, render_top_header, StatusSummary,
+    render_alert_banner, render_keybinding_bar, render_status_bar, render_top_header,
+    ActiveModalBarHint, StatusSummary,
 };
 use crate::ui::week_grid::{render_week_grid, MoveOverlayProps, WeekGridProps};
 use crate::ui::year_grid::render_year_grid;
@@ -58,6 +60,7 @@ pub struct RenderContext<'a> {
     pub day_events: &'a [&'a CalendarEvent],
     pub schedule_days: &'a [ScheduleDayGroup<'a>],
     pub selected_event: Option<&'a CalendarEvent>,
+    pub moving_event: Option<&'a CalendarEvent>,
     pub alert_modal_event: Option<&'a CalendarEvent>,
     pub working_hours: &'a WorkingHoursSchedule,
     pub conflicting_by_date: &'a HashMap<NaiveDate, HashSet<String>>,
@@ -239,6 +242,7 @@ where
         ctx.seven_day_mode,
         ctx.day_events,
         ctx.selected_event,
+        ctx.moving_event,
         is_selected_conflict,
         ctx.all_events,
         ctx.cursor_visible,
@@ -263,7 +267,41 @@ where
     };
     render_status_bar(slices[4], buf, &status);
 
-    // 6. Bottom Keybinding Bar
+    // 6. Bottom Keybinding Bar (context-sensitive for active modal, Move Mode, search, or view)
+    let active_modal_hint = if modals.move_confirm.open {
+        Some(ActiveModalBarHint::MoveConfirm)
+    } else if modals.event_form.open {
+        Some(ActiveModalBarHint::EventForm)
+    } else if modals.rsvp_modal.open {
+        Some(ActiveModalBarHint::RecurringRsvp)
+    } else if modals.work_loc_modal.open {
+        Some(ActiveModalBarHint::WorkLocation)
+    } else if modals.quick_command.open {
+        if modals.quick_command.phase == QuickCommandPhase::Preview {
+            Some(ActiveModalBarHint::QuickCommandPreview)
+        } else {
+            Some(ActiveModalBarHint::QuickCommandInput)
+        }
+    } else if modals.tz_modal.open {
+        Some(ActiveModalBarHint::Timezone {
+            is_secondary: modals.tz_modal.target == TimezoneTarget::Secondary,
+        })
+    } else if modals.view_picker.open {
+        Some(ActiveModalBarHint::ViewPicker)
+    } else if modals.alert_modal.open && ctx.alert_modal_event.is_some() {
+        Some(ActiveModalBarHint::MeetingStartAlert)
+    } else if modals.details_popup.open && ctx.selected_event.is_some() {
+        Some(ActiveModalBarHint::EventDetailsPopup)
+    } else if modals.delete_confirm.open {
+        Some(ActiveModalBarHint::DeleteConfirm)
+    } else if modals.recurring_scope.open {
+        Some(ActiveModalBarHint::RecurringScope)
+    } else if modals.link_picker.open {
+        Some(ActiveModalBarHint::LinkPicker)
+    } else {
+        None
+    };
+
     let has_meet = ctx
         .selected_event
         .is_some_and(|ev| ev.hangout_link.is_some());
@@ -280,6 +318,7 @@ where
         ctx.search_active,
         !ctx.search_query.is_empty(),
         ctx.move_overlay.is_some(),
+        active_modal_hint,
     );
 
     // Floating Modals

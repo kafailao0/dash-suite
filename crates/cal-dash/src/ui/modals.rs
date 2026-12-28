@@ -188,8 +188,14 @@ impl EventDetailsPopup {
             Span::styled("M", theme::key_hint_style().bg(Color::Reset)),
             Span::styled(" Map  ", theme::key_label_style().bg(Color::Reset)),
             Span::styled("O", theme::key_hint_style().bg(Color::Reset)),
-            Span::styled(" Web  ", theme::key_label_style().bg(Color::Reset)),
-            Span::styled("Esc/Enter", theme::key_hint_style().bg(Color::Reset)),
+            Span::styled(" Links  ", theme::key_label_style().bg(Color::Reset)),
+            Span::styled("y/m/n/r", theme::key_hint_style().bg(Color::Reset)),
+            Span::styled(" RSVP  ", theme::key_label_style().bg(Color::Reset)),
+            Span::styled("e", theme::key_hint_style().bg(Color::Reset)),
+            Span::styled(" Edit  ", theme::key_label_style().bg(Color::Reset)),
+            Span::styled("f", theme::key_hint_style().bg(Color::Reset)),
+            Span::styled(" Move  ", theme::key_label_style().bg(Color::Reset)),
+            Span::styled("Esc/o", theme::key_hint_style().bg(Color::Reset)),
             Span::styled(" Close", theme::key_label_style().bg(Color::Reset)),
         ]);
         buf.set_line(footer_rect.x, footer_rect.y, &hint_line, footer_rect.width);
@@ -1500,14 +1506,20 @@ impl MeetingStartAlertModal {
         let hint_line = Line::from(vec![
             Span::styled("y/Enter", theme::key_hint_style().bg(Color::Reset)),
             Span::styled(" Join  ", theme::key_label_style().bg(Color::Reset)),
-            Span::styled("M", theme::key_hint_style().bg(Color::Reset)),
-            Span::styled(" Map  ", theme::key_label_style().bg(Color::Reset)),
             Span::styled("s", theme::key_hint_style().bg(Color::Reset)),
             Span::styled(" Snooze 5m  ", theme::key_label_style().bg(Color::Reset)),
+            Span::styled("m", theme::key_hint_style().bg(Color::Reset)),
+            Span::styled(" Maybe  ", theme::key_label_style().bg(Color::Reset)),
+            Span::styled("n", theme::key_hint_style().bg(Color::Reset)),
+            Span::styled(" Decline  ", theme::key_label_style().bg(Color::Reset)),
+            Span::styled("r", theme::key_hint_style().bg(Color::Reset)),
+            Span::styled(" Scope  ", theme::key_label_style().bg(Color::Reset)),
+            Span::styled("M", theme::key_hint_style().bg(Color::Reset)),
+            Span::styled(" Map  ", theme::key_label_style().bg(Color::Reset)),
+            Span::styled("O", theme::key_hint_style().bg(Color::Reset)),
+            Span::styled(" Links  ", theme::key_label_style().bg(Color::Reset)),
             Span::styled("Esc/x", theme::key_hint_style().bg(Color::Reset)),
-            Span::styled(" Dismiss  ", theme::key_label_style().bg(Color::Reset)),
-            Span::styled("j/k", theme::key_hint_style().bg(Color::Reset)),
-            Span::styled(" Scroll", theme::key_label_style().bg(Color::Reset)),
+            Span::styled(" Dismiss", theme::key_label_style().bg(Color::Reset)),
         ]);
         buf.set_line(footer_rect.x, footer_rect.y, &hint_line, footer_rect.width);
     }

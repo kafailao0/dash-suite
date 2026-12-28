@@ -554,11 +554,7 @@ pub fn resolve_nl_plan(
                 let is_all_day = all_day.unwrap_or(ooo && start_time.is_none());
                 if is_all_day {
                     draft.start_time_str = "00:00".to_string();
-                    draft.end_time_str = if ooo {
-                        "23:59".to_string()
-                    } else {
-                        "24:00".to_string()
-                    };
+                    draft.end_time_str = "24:00".to_string();
                 } else {
                     if let Some(ref st) = start_time {
                         draft.start_time_str = st.trim().to_string();

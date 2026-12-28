@@ -1745,6 +1745,31 @@ impl App {
             let slot_date = mm.slots[idx].date;
             self.selected_date = slot_date;
         }
+        self.ensure_move_slot_visible();
+    }
+
+    /// Scroll the time grid (with ~1 hour top padding) whenever the active Move Mode slot
+    /// falls outside the visible viewport `[scroll_row, scroll_row + grid_body_height)`.
+    fn ensure_move_slot_visible(&mut self) {
+        let Some(slot) = self
+            .move_mode
+            .as_ref()
+            .and_then(|mm| mm.cursor_slot_idx.and_then(|i| mm.slots.get(i)))
+        else {
+            return;
+        };
+        let rph = self.state.rows_per_hour.max(1);
+        let body_h = self.grid_body_height.max(8);
+        let total_rows = 24u16.saturating_mul(rph);
+        let max_scroll = total_rows.saturating_sub(body_h);
+        let slot_top = ((u32::from(rph) * slot.start_mins) / 60) as u16;
+        let slot_bot = ((u32::from(rph) * slot.end_mins).div_ceil(60) as u16)
+            .max(slot_top.saturating_add(1))
+            .min(total_rows);
+
+        if slot_top < self.scroll_row || slot_bot > self.scroll_row.saturating_add(body_h) {
+            self.scroll_row = slot_top.saturating_sub(rph).min(max_scroll);
+        }
     }
 
     fn handle_move_mode_key(&mut self, key: KeyEvent) {
@@ -1786,10 +1811,9 @@ impl App {
                             .unwrap_or(0);
                         mm.cursor_slot_idx = Some(next);
                         self.selected_date = mm.slots[next].date;
-                        let start_m = mm.slots[next].start_mins;
-                        self.scroll_grid_to_minute(start_m);
                     }
                 }
+                self.ensure_move_slot_visible();
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 if let Some(ref mut mm) = self.move_mode {
@@ -1800,10 +1824,9 @@ impl App {
                             .unwrap_or(0);
                         mm.cursor_slot_idx = Some(prev);
                         self.selected_date = mm.slots[prev].date;
-                        let start_m = mm.slots[prev].start_mins;
-                        self.scroll_grid_to_minute(start_m);
                     }
                 }
+                self.ensure_move_slot_visible();
             }
             KeyCode::Char('h') | KeyCode::Left => {
                 self.move_slot_horizontal(-1);
@@ -1922,8 +1945,7 @@ impl App {
         if let Some(idx) = best {
             mm.cursor_slot_idx = Some(idx);
             self.selected_date = mm.slots[idx].date;
-            let start_m = mm.slots[idx].start_mins;
-            self.scroll_grid_to_minute(start_m);
+            self.ensure_move_slot_visible();
         } else {
             self.move_period(dir);
             self.ensure_move_freebusy_loaded();
@@ -2400,6 +2422,7 @@ impl App {
             day_events: &day_events,
             schedule_days: &schedule_days,
             selected_event,
+            moving_event: self.move_mode.as_ref().map(|mm| &mm.moving_event),
             alert_modal_event,
             working_hours: &self.cache.working_hours,
             conflicting_by_date: &conflicting_by_date,
@@ -4055,5 +4078,67 @@ mod tests {
         assert_eq!(effective_periodic_sync_interval_secs(600, false, 0), 7200);
         // Focus-gain sync guard is 300s (5 min)
         assert_eq!(FOCUS_SYNC_MIN_GAP_SECS, 300);
+    }
+
+    #[test]
+    fn ensure_move_slot_visible_scrolls_offscreen_slot_into_view_with_padding() {
+        let _tz_lock = crate::models::tz_test_guard();
+        set_active_tz(chrono_tz::America::Los_Angeles);
+        let tmp = std::env::temp_dir().join(format!("cal-dash-move-scroll-{}", std::process::id()));
+        let paths =
+            AppPaths::from_roots(tmp.join("cfg"), tmp.join("data"), tmp.join("cache"), None);
+        let mut app = App::new(
+            Config::default(),
+            paths.config_file.clone(),
+            paths,
+            None,
+            None,
+            true,
+            0,
+        )
+        .unwrap();
+
+        app.state.rows_per_hour = 4;
+        app.grid_body_height = 24; // 6 hours visible
+        app.scroll_row = 72; // 18:00..24:00 visible
+
+        let ev = make_ev(
+            "ev_move",
+            "2026-12-22T14:00:00-08:00",
+            "2026-12-22T14:30:00-08:00",
+        );
+        let slot_date = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let slot_start_dt = chrono::DateTime::parse_from_rfc3339("2026-12-30T09:30:00-08:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let slot_end_dt = chrono::DateTime::parse_from_rfc3339("2026-12-30T10:00:00-08:00")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        app.move_mode = Some(MoveModeState {
+            moving_event: ev,
+            return_view: None,
+            ignore_guests: false,
+            all_grid_hours: false,
+            freebusy_by_week: HashMap::new(),
+            freebusy_loading_weeks: HashSet::new(),
+            slots: vec![CandidateSlot {
+                date: slot_date,
+                start_mins: 9 * 60 + 30,
+                end_mins: 10 * 60,
+                start_dt: slot_start_dt,
+                end_dt: slot_end_dt,
+                score: 0,
+                shortcut: Some(1),
+            }],
+            cursor_slot_idx: Some(0),
+        });
+
+        app.ensure_move_slot_visible();
+        // Slot top = 9.5 * 4 = row 38; with 1h (4-row) padding -> scroll_row = 34 (08:30)
+        assert_eq!(app.scroll_row, 34);
+        assert!(38 >= app.scroll_row && 40 <= app.scroll_row + app.grid_body_height);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -2113,7 +2113,7 @@ impl EventFormDraft {
         draft.is_ooo = true;
         draft.title = "Out of Office".to_string();
         draft.start_time_str = "00:00".to_string();
-        draft.end_time_str = "23:59".to_string();
+        draft.end_time_str = "24:00".to_string();
         draft.attach_gvc = false;
         draft.ooo_auto_decline = true;
         draft.ooo_decline_mode = OooDeclineMode::NewAndExisting;
@@ -2226,9 +2226,8 @@ impl EventFormDraft {
             if self.end_date_str.trim().is_empty() {
                 self.end_date_str = self.date_str.clone();
             }
-            if self.end_time_str.trim() == "24:00" {
-                self.end_time_str = "23:59".to_string();
-            }
+            self.start_time_str = "00:00".to_string();
+            self.end_time_str = "24:00".to_string();
         } else if self.title.trim() == "Out of Office" {
             self.title.clear();
         }
@@ -2890,7 +2889,14 @@ mod tests {
         ooo_parsed.apply_markdown(&ooo_md).unwrap();
         assert!(ooo_parsed.is_ooo);
         assert_eq!(ooo_parsed.title, "Out of Office");
+        assert_eq!(ooo_parsed.start_time_str, "00:00");
+        assert_eq!(ooo_parsed.end_time_str, "24:00");
         assert_eq!(ooo_parsed.end_date_str, "2026-07-17");
+        let (s_rfc, e_rfc) = ooo_parsed
+            .to_local_rfc3339_pair(chrono_tz::America::Los_Angeles)
+            .unwrap();
+        assert_eq!(s_rfc, "2026-07-15T00:00:00-07:00");
+        assert_eq!(e_rfc, "2026-07-18T00:00:00-07:00");
         assert!(ooo_parsed.ooo_auto_decline);
         assert_eq!(ooo_parsed.ooo_decline_mode, OooDeclineMode::OnlyNew);
         assert_eq!(ooo_parsed.ooo_decline_message, "On vacation");

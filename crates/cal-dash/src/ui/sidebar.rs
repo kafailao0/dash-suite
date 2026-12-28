@@ -27,6 +27,7 @@ pub fn render_bottom_inspector(
     seven_day_mode: bool,
     day_events: &[&CalendarEvent],
     selected_event: Option<&CalendarEvent>,
+    moving_event: Option<&CalendarEvent>,
     is_selected_conflict: bool,
     all_events: &[CalendarEvent],
     cursor_visible: bool,
@@ -99,6 +100,7 @@ pub fn render_bottom_inspector(
             buf,
             selected_date,
             selected_event,
+            moving_event,
             is_selected_conflict,
             hyperlinks,
         );
@@ -108,6 +110,7 @@ pub fn render_bottom_inspector(
             buf,
             selected_date,
             selected_event,
+            moving_event,
             is_selected_conflict,
             hyperlinks,
         );
@@ -403,11 +406,13 @@ fn render_selected_day_events(
 }
 
 /// Right-hand Event Details inspector (responsive 2-column >= 90 cols, stacked < 90 cols).
+#[allow(clippy::too_many_arguments)]
 fn render_event_details(
     area: Rect,
     buf: &mut Buffer,
     selected_date: NaiveDate,
     selected_event: Option<&CalendarEvent>,
+    moving_event: Option<&CalendarEvent>,
     is_conflict: bool,
     hyperlinks: &mut HyperlinkRegistry,
 ) {
@@ -425,7 +430,9 @@ fn render_event_details(
         return;
     }
 
-    let Some(ev) = selected_event else {
+    let is_moving = moving_event.is_some();
+    let display_ev = moving_event.or(selected_event);
+    let Some(ev) = display_ev else {
         buf.set_line(
             inner.x,
             inner.y,
@@ -449,7 +456,8 @@ fn render_event_details(
         return;
     };
 
-    let primary_lines = build_primary_inspector_lines(ev, is_conflict, hyperlinks);
+    let primary_lines =
+        build_primary_inspector_lines(ev, !is_moving && is_conflict, is_moving, hyperlinks);
     let secondary_lines = build_secondary_inspector_lines(ev);
 
     if inner.width >= 90 {
@@ -495,12 +503,21 @@ fn render_event_details(
 fn build_primary_inspector_lines(
     ev: &CalendarEvent,
     is_conflict: bool,
+    is_moving: bool,
     hyperlinks: &mut HyperlinkRegistry,
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    // Line 1: Title + badges
+    // Line 1: Title + badges (or Moving Event indicator)
     let mut title_spans = Vec::new();
+    if is_moving {
+        title_spans.push(Span::styled(
+            "⇄ Moving Event  ",
+            Style::default()
+                .fg(theme::MOCHA_GREEN)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     match ev.event_type.as_str() {
         "focusTime" => title_spans.push(Span::styled(
             format!("{} ", icons::FOCUS),
@@ -782,4 +799,90 @@ fn build_secondary_inspector_lines(ev: &CalendarEvent) -> Vec<Line<'static>> {
     }
 
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::set_active_tz;
+
+    #[test]
+    fn inspector_shows_moving_event_even_when_selected_event_is_none() {
+        let _tz_lock = crate::models::tz_test_guard();
+        set_active_tz(chrono_tz::America::Los_Angeles);
+        let moving = CalendarEvent {
+            id: "mv1".to_string(),
+            ical_uid: None,
+            summary: "API v3 Architecture Review".to_string(),
+            description: Some("Discuss sync cursors".to_string()),
+            location: Some("400 Market St".to_string()),
+            start_rfc3339: Some("2026-12-21T11:00:00-08:00".to_string()),
+            end_rfc3339: Some("2026-12-21T12:00:00-08:00".to_string()),
+            start_date: None,
+            end_date: None,
+            all_day: false,
+            event_type: "default".to_string(),
+            work_location: None,
+            ooo_decline_mode: None,
+            ooo_decline_message: None,
+            recurring_event_id: None,
+            recurrence_rules: Vec::new(),
+            hangout_link: None,
+            html_link: None,
+            self_rsvp: RsvpStatus::Accepted,
+            is_organizer: true,
+            organizer_email: Some("alex.chen@example.com".to_string()),
+            attendees: Vec::new(),
+            conference_rooms: Vec::new(),
+            conference_room_emails: Vec::new(),
+            attachments: Vec::new(),
+            html_links: Vec::new(),
+            color_id: None,
+            visibility: None,
+            guests_can_modify: true,
+            transparency: None,
+        };
+
+        let area = Rect::new(0, 0, 120, 9);
+        let mut buf = Buffer::empty(area);
+        let mut hyperlinks = HyperlinkRegistry::new();
+        let future_date = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+
+        render_bottom_inspector(
+            area,
+            &mut buf,
+            CalendarView::Week,
+            future_date,
+            false,
+            &[],
+            None,
+            Some(&moving),
+            false,
+            &[],
+            true,
+            &mut hyperlinks,
+        );
+
+        let rendered: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            rendered.contains("Moving Event"),
+            "expected Moving Event header in inspector:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("API v3 Architecture Review"),
+            "expected moving event title in inspector:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("No event selected"),
+            "must not show No event selected while Move Mode is active"
+        );
+    }
 }

@@ -205,7 +205,8 @@ impl QuickCommandModal {
                     }
                 }
 
-                if key.code == KeyCode::Esc && self.prompt_input.mode() == ViMode::Normal {
+                // Single Esc immediately closes QuickCommand (autocomplete dismissal was handled above)
+                if key.code == KeyCode::Esc {
                     self.close();
                     return QuickCommandAction::Close;
                 }
@@ -744,5 +745,49 @@ impl QuickCommandModal {
         }
 
         cursor_pos
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_command_single_esc_closes_from_insert_and_dismisses_autocomplete_first() {
+        let contacts = vec![Contact {
+            name: Some("Priya Patel".to_string()),
+            email: "priya.patel@example.com".to_string(),
+            frequency: 5,
+            tier: crate::contacts::ContactRankTier::GoogleContacts,
+        }];
+
+        // 1. Single Esc in Input (ViMode::Insert) closes immediately
+        let mut modal = QuickCommandModal::default();
+        modal.open();
+        assert!(modal.open);
+        assert_eq!(modal.prompt_input.mode(), ViMode::Insert);
+        let act = modal.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &contacts);
+        assert!(matches!(act, QuickCommandAction::Close));
+        assert!(!modal.open);
+
+        // 2. When autocomplete dropdown is visible, first Esc dismisses autocomplete,
+        //    and second Esc closes the modal
+        modal.open();
+        for ch in ['@', 'p', 'r'] {
+            modal.handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &contacts,
+            );
+        }
+        assert!(modal.autocomplete.is_visible());
+
+        let act1 = modal.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &contacts);
+        assert!(matches!(act1, QuickCommandAction::None));
+        assert!(modal.open);
+        assert!(!modal.autocomplete.is_visible());
+
+        let act2 = modal.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &contacts);
+        assert!(matches!(act2, QuickCommandAction::Close));
+        assert!(!modal.open);
     }
 }
