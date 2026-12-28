@@ -495,10 +495,12 @@ pub fn render_keybinding_bar(
             }
         }
         hints.push(("t", "Today"));
+        hints.push(("q", "AI Cmd"));
         hints.push(("v", "View"));
         hints.push(("a/e/d", "Add/Edit/Del"));
         hints.push(("y/m/n", "RSVP"));
         hints.push(("f", "Move"));
+        hints.push(("O", "Links"));
         hints.push(("w", "Loc"));
         hints.push(("z/Z", "TZ"));
         if has_meet {

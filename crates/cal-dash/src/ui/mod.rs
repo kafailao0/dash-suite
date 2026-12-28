@@ -4,6 +4,7 @@ pub mod forms;
 pub mod login;
 pub mod modals;
 pub mod month_grid;
+pub mod quick_command;
 pub mod schedule_view;
 pub mod sidebar;
 pub mod status_bar;
@@ -16,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::NaiveDate;
 use chrono_tz::Tz;
 use dash_ui::footer::Toast;
-use dash_ui::modals::{ExitModal, HelpModal};
+use dash_ui::modals::{ExitModal, HelpModal, LinkPickerModal};
 use dash_ui::terminal::HyperlinkRegistry;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -33,6 +34,7 @@ use crate::ui::modals::{
     ApiErrorModal, EventDetailsPopup, MeetingStartAlertModal, TimezoneModalState, ViewPickerModal,
 };
 use crate::ui::month_grid::{render_month_grid, MonthGridProps};
+use crate::ui::quick_command::QuickCommandModal;
 use crate::ui::schedule_view::{render_schedule_view, ScheduleDayGroup, ScheduleViewProps};
 use crate::ui::sidebar::render_bottom_inspector;
 use crate::ui::status_bar::{
@@ -98,6 +100,8 @@ pub struct ModalBundle<'a> {
     pub delete_confirm: &'a DeleteConfirmModal,
     pub move_confirm: &'a MoveConfirmModal,
     pub work_loc_modal: &'a mut WorkLocationModal,
+    pub quick_command: &'a mut QuickCommandModal,
+    pub link_picker: &'a mut LinkPickerModal,
     pub api_error_modal: &'a ApiErrorModal,
     pub login_modal: &'a LoginModal,
     pub help_modal: &'a mut HelpModal,
@@ -299,6 +303,16 @@ where
     if let Some(c) = modals.work_loc_modal.render(area, buf) {
         output.cursor_pos = Some(c);
     }
+    if let Some(c) = modals.quick_command.render(
+        area,
+        buf,
+        ctx.selected_date,
+        ctx.selected_event,
+        ctx.spinner_tick,
+    ) {
+        output.cursor_pos = Some(c);
+    }
+    modals.link_picker.render(area, buf);
     modals.view_picker.render(area, buf, ctx.view);
     modals.tz_modal.render(area, buf, ctx.calendar_api_tz);
     modals.api_error_modal.render(area, buf, hyperlinks);

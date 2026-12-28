@@ -21,12 +21,13 @@ use dash_auth::{
 };
 use dash_ui::footer::Toast;
 use dash_ui::modals::{
-    open_url, ExitAction, ExitModal, HelpModal, OpenUrlStatus, EXIT_CODE_RESTART,
+    open_url, ExitAction, ExitModal, HelpModal, LinkPickerAction, LinkPickerModal, OpenUrlStatus,
+    EXIT_CODE_RESTART,
 };
 use dash_ui::terminal::{
-    clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, emit_osc8_overlay_with_cursor,
-    is_kmux_managed, restore_terminal, run_external_editor, set_pin_icon, set_window_title,
-    HyperlinkRegistry,
+    clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, copy_to_clipboard,
+    emit_osc8_overlay_with_cursor, enter_terminal, is_kmux_managed, restore_terminal,
+    run_external_editor, set_pin_icon, set_window_title, HyperlinkRegistry,
 };
 use dash_ui::theme::{self, ThemeMode, ThemeWatcher};
 use ratatui::backend::CrosstermBackend;
@@ -47,7 +48,14 @@ use crate::move_slots::{
     can_move_event, compute_candidate_slots, local_busy_intervals, other_human_attendee_count,
     required_other_attendee_emails, CandidateSlot, FreeBusyWeekData, SlotSearchParams,
 };
+use crate::nl_command::{
+    build_nl_prompt, invoke_agy_nl_planner, resolve_nl_plan, ResolvedNlAction, ResolvedNlPlan,
+};
 use crate::notifications::{NotificationState, TerminalBadgeController};
+use crate::routing::{
+    classify_cross_dash_url, collect_event_links, parse_event_cli_arg, resolve_sibling_binary,
+    CrossDashTarget,
+};
 use crate::ui::forms::{
     DeleteConfirmAction, DeleteConfirmModal, EventFormAction, EventFormModal, MoveConfirmAction,
     MoveConfirmModal, RecurringOpKind, RecurringRsvpAction, RecurringRsvpModal,
@@ -59,6 +67,7 @@ use crate::ui::modals::{
     MeetingStartAlertAction, MeetingStartAlertModal, TimezoneModalAction, TimezoneModalState,
     TimezoneTarget, ViewPickerAction, ViewPickerModal,
 };
+use crate::ui::quick_command::{QuickCommandAction, QuickCommandModal};
 use crate::ui::schedule_view::ScheduleDayGroup;
 use crate::ui::week_grid::{visible_dates_for_grid, MoveOverlayProps};
 use crate::ui::{render_app, ModalBundle, RenderContext};
@@ -192,6 +201,14 @@ enum BgEvent {
         week_key: NaiveDate,
         result: Result<FreeBusyWeekData, String>,
     },
+    NlPlanReady {
+        request_id: u64,
+        result: Result<ResolvedNlPlan, String>,
+    },
+    NlExecutionDone {
+        applied: usize,
+        errors: Vec<String>,
+    },
     LoginSessionStarted {
         auth_url: String,
         ssh_tunnel_cmd: String,
@@ -255,6 +272,8 @@ pub struct App {
     delete_confirm: DeleteConfirmModal,
     move_confirm: MoveConfirmModal,
     work_loc_modal: WorkLocationModal,
+    quick_command: QuickCommandModal,
+    link_picker: LinkPickerModal,
     api_error_modal: ApiErrorModal,
     login_modal: LoginModal,
     login_manual_tx: Option<oneshot::Sender<String>>,
@@ -338,7 +357,7 @@ impl App {
             loaded_window: None,
             synced_window: None,
             year_summary_loading: HashSet::new(),
-            pending_startup_event: startup_event,
+            pending_startup_event: startup_event.map(|s| parse_event_cli_arg(&s)),
             contacts: ContactDirectory::default(),
             search_active: false,
             search_query: String::new(),
@@ -368,6 +387,8 @@ impl App {
             delete_confirm: DeleteConfirmModal::default(),
             move_confirm: MoveConfirmModal::default(),
             work_loc_modal: WorkLocationModal::default(),
+            quick_command: QuickCommandModal::default(),
+            link_picker: LinkPickerModal::default(),
             api_error_modal: ApiErrorModal::default(),
             login_modal: LoginModal::default(),
             login_manual_tx: None,
@@ -474,6 +495,8 @@ impl App {
                         if self.login_modal.open {
                             let action = self.login_modal.handle_paste(&text);
                             self.handle_login_action(action).await;
+                        } else if self.quick_command.open {
+                            self.quick_command.handle_paste(&text);
                         } else if self.event_form.open {
                             self.event_form.handle_paste(&text);
                         } else if self.rsvp_modal.open && self.rsvp_modal.note_focused {
@@ -856,6 +879,23 @@ impl App {
                     }
                 }
             }
+            BgEvent::NlPlanReady { request_id, result } => {
+                self.quick_command.receive_plan(request_id, result);
+            }
+            BgEvent::NlExecutionDone { applied, errors } => {
+                self.cache.year_summaries.clear();
+                if errors.is_empty() {
+                    let noun = if applied == 1 { "action" } else { "actions" };
+                    self.toast = Some(Toast::success(format!("Applied {applied} {noun}")));
+                } else {
+                    self.toast = Some(Toast::warning(format!(
+                        "Applied {applied}, {} failed: {}",
+                        errors.len(),
+                        errors[0]
+                    )));
+                }
+                self.trigger_sync(true);
+            }
             BgEvent::LoginSessionStarted {
                 auth_url,
                 ssh_tunnel_cmd,
@@ -1133,6 +1173,8 @@ impl App {
             || self.delete_confirm.open
             || self.move_confirm.open
             || self.work_loc_modal.open
+            || self.quick_command.open
+            || self.link_picker.open
             || self.details_popup.open
     }
 
@@ -2304,6 +2346,8 @@ impl App {
                 delete_confirm: &self.delete_confirm,
                 move_confirm: &self.move_confirm,
                 work_loc_modal: &mut self.work_loc_modal,
+                quick_command: &mut self.quick_command,
+                link_picker: &mut self.link_picker,
                 api_error_modal: &self.api_error_modal,
                 login_modal: &self.login_modal,
                 help_modal: &mut self.help_modal,
@@ -2380,6 +2424,45 @@ impl App {
                     }
                 }
                 ApiErrorAction::Close | ApiErrorAction::None => {}
+            }
+            return None;
+        }
+
+        // 4b. LinkPickerModal
+        if self.link_picker.open {
+            match self.link_picker.handle_key(key) {
+                LinkPickerAction::Open(url) => self.dispatch_cross_dash_url(&url, false, false),
+                LinkPickerAction::OpenNewTab(url) => {
+                    self.dispatch_cross_dash_url(&url, true, false)
+                }
+                LinkPickerAction::OpenInBrowser(url) => {
+                    self.dispatch_cross_dash_url(&url, false, true)
+                }
+                LinkPickerAction::Copy(url) => {
+                    let _ = copy_to_clipboard(&url);
+                    self.toast = Some(Toast::success(format!("Copied: {url}")));
+                }
+                LinkPickerAction::Close | LinkPickerAction::None => {}
+            }
+            return None;
+        }
+
+        // 4c. QuickCommandModal (`q`)
+        if self.quick_command.open {
+            let contacts = self.ranked_contacts();
+            match self.quick_command.handle_key(key, &contacts) {
+                QuickCommandAction::SubmitPrompt {
+                    request_id,
+                    prompt_text,
+                } => self.spawn_nl_plan(request_id, prompt_text),
+                QuickCommandAction::ExecutePlan {
+                    actions,
+                    notify_guests,
+                } => self.spawn_nl_execution(actions, notify_guests),
+                QuickCommandAction::OpenInEventForm(draft) => {
+                    self.event_form.open_with_draft(*draft);
+                }
+                QuickCommandAction::Close | QuickCommandAction::None => {}
             }
             return None;
         }
@@ -2537,14 +2620,8 @@ impl App {
                 }
                 MeetingStartAlertAction::OpenLinks => {
                     if let Some(ref id) = alert_ev_id {
-                        let url = self
-                            .cache
-                            .events
-                            .iter()
-                            .find(|e| e.id == *id)
-                            .and_then(|e| e.html_link.clone().or_else(|| e.hangout_link.clone()));
-                        if let Some(u) = url {
-                            self.open_external_url(&u);
+                        if let Some(ev) = self.cache.events.iter().find(|e| e.id == *id).cloned() {
+                            self.open_link_picker_for_event(&ev);
                         }
                     }
                 }
@@ -2582,7 +2659,7 @@ impl App {
             match self.details_popup.handle_key(key) {
                 EventDetailsAction::JoinMeet => self.action_join_meet_selected(),
                 EventDetailsAction::OpenMap => self.action_open_map(),
-                EventDetailsAction::OpenWebLink => self.action_open_web(),
+                EventDetailsAction::OpenWebLink => self.action_open_link_picker(),
                 EventDetailsAction::Rsvp(st) => {
                     if let Some(id) = self.selected_event_id.clone() {
                         self.trigger_rsvp_shortcut(&id, st);
@@ -2646,7 +2723,8 @@ impl App {
                     self.exit_modal.open();
                 }
             }
-            KeyCode::Char('q') => self.exit_modal.open(),
+            KeyCode::Char('q') => self.quick_command.open(),
+            KeyCode::Char('Q') => self.exit_modal.open(),
             KeyCode::Char('/') => self.search_active = true,
             KeyCode::Char('v') => self.view_picker.open_with_current(self.state.view),
             KeyCode::Char('z') => {
@@ -2880,7 +2958,7 @@ impl App {
             }
             KeyCode::Char('J') => self.action_join_meet_banner_or_selected(),
             KeyCode::Char('M') => self.action_open_map(),
-            KeyCode::Char('O') => self.action_open_web(),
+            KeyCode::Char('O') => self.action_open_link_picker(),
             KeyCode::Char('R') => {
                 if self.offline {
                     self.toast = Some(Toast::warning("Offline mode — live sync disabled"));
@@ -3330,12 +3408,230 @@ impl App {
         }
     }
 
-    fn action_open_web(&mut self) {
-        if let Some(url) = self.selected_event().and_then(|e| e.html_link.clone()) {
-            self.open_external_url(&url);
-        } else {
-            self.toast = Some(Toast::info("Selected event has no web link"));
+    fn action_open_link_picker(&mut self) {
+        let target_ev = self.selected_event().cloned().or_else(|| {
+            self.notifications
+                .active_starting_banner_event(&self.cache.events, now_local(), Instant::now())
+                .map(|(ev, _)| ev.clone())
+        });
+        let Some(ev) = target_ev else {
+            self.toast = Some(Toast::info("No event selected"));
+            return;
+        };
+        self.open_link_picker_for_event(&ev);
+    }
+
+    fn open_link_picker_for_event(&mut self, ev: &CalendarEvent) {
+        let links = collect_event_links(ev);
+        if links.is_empty() {
+            self.toast = Some(Toast::info("Selected event has no links"));
+            return;
         }
+        self.link_picker.open_with_links(links);
+    }
+
+    fn dispatch_cross_dash_url(&mut self, url: &str, new_tab: bool, force_browser: bool) {
+        if force_browser {
+            self.open_external_url(url);
+            return;
+        }
+        match classify_cross_dash_url(url) {
+            CrossDashTarget::GdocsDash(target_url) => {
+                self.launch_sibling_dash("gdocs-dash", &target_url, new_tab);
+            }
+            CrossDashTarget::DriveDash(target_url) => {
+                self.launch_sibling_dash("drive-dash", &target_url, new_tab);
+            }
+            CrossDashTarget::Browser(target_url) => {
+                self.open_external_url(&target_url);
+            }
+        }
+    }
+
+    fn launch_sibling_dash(&mut self, bin_name: &str, url: &str, new_tab: bool) {
+        let Some(bin_path) = resolve_sibling_binary(bin_name) else {
+            self.open_external_url(url);
+            return;
+        };
+
+        let mut args: Vec<String> = Vec::new();
+        if let Some(ref acct) = self.paths.account {
+            args.push("--account".to_string());
+            args.push(acct.clone());
+        }
+        args.push("--open".to_string());
+        args.push(url.to_string());
+
+        if new_tab && is_kmux_managed() {
+            let status = std::process::Command::new("kmux")
+                .args(["new-tab", "--location", "after", "--title", bin_name, "--"])
+                .arg(&bin_path)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                self.toast = Some(Toast::success(format!("Opened in new {bin_name} tab")));
+                return;
+            }
+        }
+
+        let _ = restore_terminal();
+        let status_res = std::process::Command::new(&bin_path).args(&args).status();
+        let _ = enter_terminal();
+        {
+            let mut stdout = io::stdout();
+            let _ = set_window_title(&mut stdout, "cal-dash");
+            if is_kmux_managed() {
+                let _ = set_pin_icon(&mut stdout, icons::CALENDAR);
+            }
+        }
+        self.needs_terminal_clear = true;
+
+        match status_res {
+            Ok(st) if st.success() => {
+                self.toast = Some(Toast::info(format!("Returned from {bin_name}")));
+            }
+            Ok(st) => {
+                self.toast = Some(Toast::warning(format!("{bin_name} exited with {st}")));
+            }
+            Err(_) => {
+                self.open_external_url(url);
+            }
+        }
+    }
+
+    fn spawn_nl_plan(&mut self, request_id: u64, prompt_text: String) {
+        let events_snapshot = self.cache.events.clone();
+        let contacts = self.ranked_contacts();
+        let selected_date = self.selected_date;
+        let selected_event_id = self.selected_event_id.clone();
+        let user_email = self.cache.user_email.clone();
+        let cfg = self.config.nl_command.clone();
+        let tx = self.bg_tx.clone();
+
+        tokio::spawn(async move {
+            let full_prompt = build_nl_prompt(
+                &prompt_text,
+                &events_snapshot,
+                selected_date,
+                selected_event_id.as_deref(),
+                &contacts,
+                user_email.as_deref(),
+            );
+            let res = invoke_agy_nl_planner(&cfg, &full_prompt)
+                .await
+                .map(|plan| {
+                    resolve_nl_plan(plan, &events_snapshot, selected_date, user_email.as_deref())
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::NlPlanReady {
+                request_id,
+                result: res,
+            });
+        });
+    }
+
+    fn spawn_nl_execution(&mut self, actions: Vec<ResolvedNlAction>, notify_guests: bool) {
+        if self.offline {
+            self.toast = Some(Toast::warning("Offline mode — cannot apply actions"));
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.toast = Some(Toast::warning("Not signed in — press L to sign in"));
+            return;
+        };
+
+        let cached_events = self.cache.events.clone();
+        let user_email = self.cache.user_email.clone();
+        let send_updates = if notify_guests { "all" } else { "none" }.to_string();
+        let count = actions.len();
+        let tx = self.bg_tx.clone();
+        self.toast = Some(Toast::info(format!("Applying {count} planned action(s)…")));
+
+        tokio::spawn(async move {
+            let mut applied = 0usize;
+            let mut errors: Vec<String> = Vec::new();
+
+            for action in actions {
+                match action {
+                    ResolvedNlAction::Add { draft } | ResolvedNlAction::Modify { draft } => {
+                        let su = if draft.attendees_str.trim().is_empty() {
+                            "none"
+                        } else {
+                            send_updates.as_str()
+                        };
+                        match client
+                            .save_event_draft(&draft, user_email.as_deref(), su)
+                            .await
+                        {
+                            Ok(_) => applied += 1,
+                            Err(e) => errors.push(format!("{e:#}")),
+                        }
+                    }
+                    ResolvedNlAction::Delete {
+                        event_id,
+                        delete_series,
+                        ..
+                    } => {
+                        let target_id = if delete_series {
+                            cached_events
+                                .iter()
+                                .find(|e| e.id == event_id)
+                                .and_then(|e| e.recurring_event_id.clone())
+                                .unwrap_or(event_id)
+                        } else {
+                            event_id
+                        };
+                        match client.delete_event(&target_id, &send_updates).await {
+                            Ok(()) => applied += 1,
+                            Err(e) => errors.push(format!("{e:#}")),
+                        }
+                    }
+                    ResolvedNlAction::Rsvp {
+                        event_id,
+                        status,
+                        scope,
+                        note,
+                        ..
+                    } => {
+                        if let Some(ev) = cached_events.iter().find(|e| e.id == event_id) {
+                            let base = ev.recurring_series_base_id();
+                            let masters: Vec<String> = cached_events
+                                .iter()
+                                .filter(|e| e.recurring_series_base_id() == base)
+                                .filter_map(|e| e.recurring_event_id.clone())
+                                .collect();
+                            match client
+                                .rsvp_event(
+                                    ev,
+                                    status,
+                                    scope,
+                                    note.as_deref(),
+                                    &masters,
+                                    user_email.as_deref().unwrap_or(""),
+                                )
+                                .await
+                            {
+                                Ok(()) => applied += 1,
+                                Err(e) => errors.push(format!("{e:#}")),
+                            }
+                        } else {
+                            errors.push(format!("RSVP event `{event_id}` not found"));
+                        }
+                    }
+                    ResolvedNlAction::WorkLocation { date, location } => {
+                        match client.set_working_location(date, &location).await {
+                            Ok(_) => applied += 1,
+                            Err(e) => errors.push(format!("{e:#}")),
+                        }
+                    }
+                }
+            }
+
+            let _ = tx.send(BgEvent::NlExecutionDone { applied, errors });
+        });
     }
 }
 

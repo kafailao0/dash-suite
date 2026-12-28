@@ -1047,6 +1047,7 @@ pub fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("r / a / f", "Reply / Reply All / Forward"),
                 HelpEntry::new("e / v / S / D", "Draft: edit / $EDITOR / send / discard"),
                 HelpEntry::new("Y / M / N", "Calendar invite RSVP (Yes / Maybe / No)"),
+                HelpEntry::new("K", "Open calendar invite in cal-dash"),
                 HelpEntry::new("r / D (Docs)", "Reply to / Resolve Google Docs comment"),
                 HelpEntry::new("i", "Download & preview attachment / image"),
                 HelpEntry::new(

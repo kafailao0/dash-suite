@@ -21,9 +21,9 @@ use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, copy_to_clipboard,
     delete_kitty_images, emit_kitty_placements, emit_osc8_overlay_with_cursor,
     encode_kitty_delete_all_data, encode_kitty_delete_placements, encode_kitty_image,
-    encode_kitty_transmit_png, is_kitty, query_terminal_cell_size, set_notify_priority,
-    set_pin_badge, set_pin_icon, set_tab_badge, set_window_title, HyperlinkRegistry,
-    KittyPlacement,
+    encode_kitty_transmit_png, enter_terminal, is_kitty, is_kmux_managed, query_terminal_cell_size,
+    restore_terminal, set_notify_priority, set_pin_badge, set_pin_icon, set_tab_badge,
+    set_window_title, HyperlinkRegistry, KittyPlacement,
 };
 use dash_ui::theme::{remap_buffer_to_latte, ThemeMode, ThemeWatcher};
 use dash_ui::vi_input::{ViAction, ViMode};
@@ -1442,21 +1442,23 @@ impl App {
         }
         if self.link_picker.open {
             match self.link_picker.handle_key(key) {
-                LinkPickerAction::Open(url)
-                | LinkPickerAction::OpenInBrowser(url)
-                | LinkPickerAction::OpenNewTab(url) => {
-                    match open_url(&url, self.config.open_command.as_deref()) {
-                        OpenUrlStatus::Opened { command } => {
-                            self.footer.toast =
-                                Some(Toast::info(format!("Opened link via {command}")));
-                        }
-                        OpenUrlStatus::Fallback { url, .. } => {
-                            let _ = copy_to_clipboard(&url);
-                            self.footer.toast = Some(Toast::warning(format!(
-                                "No browser opener; copied URL: {url}"
-                            )));
-                        }
+                LinkPickerAction::Open(url) => {
+                    if is_google_calendar_url(&url)
+                        && self.open_in_cal_dash(Some(&url), None, false)
+                    {
+                        return;
                     }
+                    self.open_link_in_browser(&url);
+                }
+                LinkPickerAction::OpenNewTab(url) => {
+                    if is_google_calendar_url(&url) && self.open_in_cal_dash(Some(&url), None, true)
+                    {
+                        return;
+                    }
+                    self.open_link_in_browser(&url);
+                }
+                LinkPickerAction::OpenInBrowser(url) => {
+                    self.open_link_in_browser(&url);
                 }
                 LinkPickerAction::Copy(url) => {
                     self.footer.toast = Some(Toast::success(format!("Copied URL: {url}")));
@@ -2165,6 +2167,7 @@ impl App {
             }
             KeyCode::Char('Y') => self.handle_rsvp(&focused_parsed, RsvpStatus::Accepted),
             KeyCode::Char('M') => self.handle_rsvp(&focused_parsed, RsvpStatus::Tentative),
+            KeyCode::Char('K') => self.handle_open_invite_in_cal_dash(&focused_parsed),
             KeyCode::Char('i') => {
                 if let (Some(m), Some(parsed)) = (&focused_msg, &focused_parsed) {
                     if let Some(att) = parsed.attachments.first() {
@@ -2231,6 +2234,128 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn open_link_in_browser(&mut self, url: &str) {
+        match open_url(url, self.config.open_command.as_deref()) {
+            OpenUrlStatus::Opened { command } => {
+                self.footer.toast = Some(Toast::info(format!("Opened link via {command}")));
+            }
+            OpenUrlStatus::Fallback { url, .. } => {
+                let _ = copy_to_clipboard(&url);
+                self.footer.toast = Some(Toast::warning(format!(
+                    "No browser opener; copied URL: {url}"
+                )));
+            }
+        }
+    }
+
+    fn open_in_cal_dash(
+        &mut self,
+        event_arg: Option<&str>,
+        date_opt: Option<&str>,
+        new_tab: bool,
+    ) -> bool {
+        let Some(bin) = resolve_cal_dash_binary() else {
+            return false;
+        };
+
+        let mut args: Vec<String> = Vec::new();
+        if let Some(ref acct) = self.paths.account {
+            args.push("--account".to_string());
+            args.push(acct.clone());
+        }
+        if let Some(ev) = event_arg.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--event".to_string());
+            args.push(ev.to_string());
+        }
+        if let Some(d) = date_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--date".to_string());
+            args.push(d.to_string());
+        }
+
+        if new_tab && is_kmux_managed() {
+            let kmux_bin = resolve_kmux_binary();
+            let mut cmd = std::process::Command::new(&kmux_bin);
+            cmd.args([
+                "new-tab",
+                "--location",
+                "after",
+                "--title",
+                "cal-dash",
+                "--",
+            ])
+            .arg(&bin)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+
+            if let Ok(st) = cmd.status() {
+                if st.success() {
+                    self.footer.toast = Some(Toast::success("Opened in new kmux tab (cal-dash)"));
+                    return true;
+                }
+            }
+        }
+
+        // In-place handoff: cleanly suspend gmail-dash TUI, run cal-dash, then restore.
+        self.clear_kitty_thread_images();
+        {
+            let mut stdout = io::stdout();
+            let _ = delete_kitty_images(&mut stdout);
+            let _ = restore_terminal();
+        }
+
+        let status_res = std::process::Command::new(&bin).args(&args).status();
+
+        let _ = enter_terminal();
+        self.init_terminal_pin();
+        self.publish_badges(true);
+        self.needs_full_redraw = true;
+
+        match status_res {
+            Ok(st) if st.success() => {
+                self.footer.toast = Some(Toast::info("Returned from cal-dash"));
+                true
+            }
+            Ok(st) => {
+                self.footer.toast =
+                    Some(Toast::warning(format!("cal-dash exited with status {st}")));
+                true
+            }
+            Err(err) => {
+                self.footer.toast = Some(Toast::error(format!(
+                    "Failed to launch {} ({err})",
+                    bin.display()
+                )));
+                false
+            }
+        }
+    }
+
+    fn handle_open_invite_in_cal_dash(&mut self, focused_parsed: &Option<ParsedMsgCache>) {
+        let Some(ev) = focused_parsed.as_ref().and_then(|p| p.ics.as_ref()) else {
+            return;
+        };
+        let event_arg = if !ev.uid.trim().is_empty() {
+            Some(ev.uid.as_str())
+        } else if let Some(ref id) = ev.decoded_event_id {
+            Some(id.as_str())
+        } else {
+            ev.calendar_url.as_deref()
+        };
+        let date_str = ev.start.map(|dt| dt.format("%Y-%m-%d").to_string());
+
+        if !self.open_in_cal_dash(event_arg, date_str.as_deref(), false) {
+            if let Some(ref url) = ev.calendar_url {
+                self.open_link_in_browser(url);
+            } else {
+                self.footer.toast = Some(Toast::warning(
+                    "cal-dash binary not found — install cal-dash to open calendar invites",
+                ));
+            }
         }
     }
 
@@ -3813,6 +3938,66 @@ impl App {
     }
 }
 
+/// Return `true` if `raw` is a Google Calendar URL that can be opened in `cal-dash`.
+pub fn is_google_calendar_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if host == "calendar.google.com" {
+        return true;
+    }
+    if (host == "www.google.com" || host == "google.com")
+        && (parsed.path() == "/calendar" || parsed.path().starts_with("/calendar/"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Locate the sibling `cal-dash` binary (same dir as current exe, `~/.local/bin`, or `$PATH`).
+pub fn resolve_cal_dash_binary() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("cal-dash");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let local_bin = home.join(".local").join("bin").join("cal-dash");
+        if local_bin.is_file() {
+            return Some(local_bin);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("cal-dash");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_kmux_binary() -> PathBuf {
+    if let Some(home) = dirs::home_dir() {
+        let local_bin = home.join(".local").join("bin").join("kmux");
+        if local_bin.is_file() {
+            return local_bin;
+        }
+    }
+    PathBuf::from("kmux")
+}
+
 /// Cleanly restore terminal and clear OSC 1337 / `kmux` badges based on exit kind.
 ///
 /// On [`AppExit::Restart`], preserves `pin_icon` and `tab_name` so the pinned tab pill does not
@@ -3844,6 +4029,33 @@ pub const fn exit_code_for(exit: AppExit) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn google_calendar_url_detection_matches_calendar_hosts_only() {
+        assert!(is_google_calendar_url(
+            "https://calendar.google.com/calendar/event?eid=YWJjMTIzIG1lQGV4YW1wbGUuY29t"
+        ));
+        assert!(is_google_calendar_url(
+            "https://calendar.google.com/calendar/u/0/r/eventedit/YWJjMTIz"
+        ));
+        assert!(is_google_calendar_url(
+            "https://www.google.com/calendar/event?action=VIEW&eid=abc"
+        ));
+        assert!(is_google_calendar_url("http://calendar.google.com/"));
+
+        assert!(!is_google_calendar_url(
+            "https://docs.google.com/document/d/12345/edit"
+        ));
+        assert!(!is_google_calendar_url(
+            "https://drive.google.com/file/d/12345/view"
+        ));
+        assert!(!is_google_calendar_url(
+            "https://www.google.com/search?q=cal"
+        ));
+        assert!(!is_google_calendar_url("https://example.com/calendar"));
+        assert!(!is_google_calendar_url("mailto:user@example.com"));
+        assert!(!is_google_calendar_url("not a url"));
+    }
 
     #[test]
     fn format_window_title_matches_pinned_tab_pattern() {

@@ -98,7 +98,10 @@ impl EventDetailsPopup {
             }
             KeyCode::Char('J') => EventDetailsAction::JoinMeet,
             KeyCode::Char('M') => EventDetailsAction::OpenMap,
-            KeyCode::Char('O') => EventDetailsAction::OpenWebLink,
+            KeyCode::Char('O') => {
+                self.close();
+                EventDetailsAction::OpenWebLink
+            }
             KeyCode::Char('y') => EventDetailsAction::Rsvp(RsvpStatus::Accepted),
             KeyCode::Char('m') => EventDetailsAction::Rsvp(RsvpStatus::Tentative),
             KeyCode::Char('n') => EventDetailsAction::Rsvp(RsvpStatus::Declined),
@@ -1369,7 +1372,10 @@ impl MeetingStartAlertModal {
                 MeetingStartAlertAction::JoinMeet
             }
             KeyCode::Char('M') => MeetingStartAlertAction::OpenMap,
-            KeyCode::Char('O') => MeetingStartAlertAction::OpenLinks,
+            KeyCode::Char('O') => {
+                self.close();
+                MeetingStartAlertAction::OpenLinks
+            }
             KeyCode::Char('m') => {
                 self.close();
                 MeetingStartAlertAction::Rsvp(RsvpStatus::Tentative)
@@ -1578,6 +1584,7 @@ pub fn build_help_modal() -> HelpModal {
         HelpSection::new(
             "Events, Authoring & Scheduling",
             vec![
+                HelpEntry::new("q", "Natural-language Quick Command planner (via agy -p)"),
                 HelpEntry::new(
                     "a / A / X",
                     "Create event / recurring event / Out of Office",
@@ -1594,7 +1601,7 @@ pub fn build_help_modal() -> HelpModal {
                 HelpEntry::new("f", "Interactive Move / Find-Time mode (/freeBusy)"),
                 HelpEntry::new("w", "Set Working Location (Home / Office / Custom)"),
                 HelpEntry::new("Enter / o", "Open Details (or drill Month→Day, Year→Month)"),
-                HelpEntry::new("J / M / O", "Join Meet / Open Google Maps / Open in Web"),
+                HelpEntry::new("J / M / O", "Join Meet / Open Google Maps / Link Picker"),
                 HelpEntry::new(
                     "s / x / N",
                     "Snooze 5m / Dismiss banner / Manual alert modal",
@@ -1607,7 +1614,7 @@ pub fn build_help_modal() -> HelpModal {
                 HelpEntry::new("R", "Force refresh calendar & year overview from Google"),
                 HelpEntry::new("L", "Open Google OAuth Sign-In wizard"),
                 HelpEntry::new("?", "Toggle this Help modal"),
-                HelpEntry::new("Esc / q", "Open Exit / Restart modal"),
+                HelpEntry::new("Esc / Q", "Open Exit / Restart modal"),
             ],
         ),
     ])

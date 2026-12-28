@@ -238,6 +238,7 @@ pub fn thread_footer_hints(
         KeyHint::new("S", "Send Draft", focused_is_draft),
         KeyHint::new("D", "Discard", focused_is_draft),
         KeyHint::new("Y/M/N", "RSVP", focused_has_ics),
+        KeyHint::new("K", "cal-dash", focused_has_ics),
         KeyHint::new("D", "Resolve", focused_has_docs && !focused_is_draft),
         KeyHint::new("i", "Preview", focused_has_attachments),
         KeyHint::new("h/l", "Pan Table", has_wide_table),
@@ -1065,7 +1066,7 @@ fn render_ics_card(
             Span::styled(rail, rail_style),
             Span::styled("│ ", border_style),
             Span::styled(
-                "RSVP: [Y] Yes  [M] Maybe  [N] No",
+                "RSVP: [Y] Yes  [M] Maybe  [N] No  ·  [K] Open in cal-dash",
                 if ended {
                     theme::muted_style()
                 } else {
