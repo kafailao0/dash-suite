@@ -9,6 +9,7 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 - **`crates/gmail-dash`** — Full-width, two-screen terminal Gmail client featuring incremental Gmail History API sync, local caching, three cycleable inbox layouts, structured HTML/Markdown/table rendering, Calendar RSVP & Google Docs comment cards, docked Markdown composer with contact autocomplete, and multi-account XDG isolation.
 - **`crates/drive-dash`** — Yazi-inspired 2-column (`Current | Preview`, optional 3-column parent toggle via `z`) terminal Google Drive file manager sharing Google OAuth login with `gmail-dash`, featuring persistent root tabs (`My Drive`, `Shared`, `Drives`, `Starred`, `Recent`, `Trash`), rich Markdown/CSV/code/Kitty inline image & PDF previews, background upload/download task queue, `$EDITOR` edit-and-sync-back with conflict checks, and a full Sharing & Permissions modal.
 - **`crates/gdocs-dash`** — Vim-first terminal client for **Google Docs** and **Google Sheets** built on 100% official public Workspace REST APIs (Drive v3, Docs v1, Sheets v4), featuring an action-first triage Dashboard (`Needs Attention` / `Recent` / `Snoozed`), multi-tab Docs reader with merged box-drawing tables, Smart Chip pills, read-only inline suggestion diffs, Kitty inline images + zoom modal, synchronized Drive v3 comments sidebar, in-TUI WYSIWYG Vim editor with surgical UTF-16 `docs.batchUpdate` diffing & revision-conflict rebasing, Sheets viewer/editor with dark-mode cell fills, floating multi-line cell editor, A1-shifting formula paste, and a Sharing & Permissions modal.
+- **`crates/cal-dash`** — Keyboard-first terminal **Google Calendar** dashboard sharing Google OAuth via `dash-auth`, featuring 6 views (Day, Week 5d/7d, Month, Year 12-month heatmap, Schedule, 4-Day), dual primary/secondary timezone gutter (`z`/`Z`), cascading & peer overlap grids, single & recurring RSVP (`y`/`m`/`n`/`r`), `EventForm` & `$EDITOR` Markdown authoring (`a`/`A`/`X`/`e`/`E`), interactive Move / Find-Time via `/freeBusy` (`f`), natural-language Quick Command via `agy -p` (`q`), 3-tier meeting alerts & tab badges, cross-dash Link Picker (`O` → `gdocs-dash` / `drive-dash` / Meet / Maps), and `gmail-dash` `K` invite handoff.
 - **`crates/keep-dash`** — Single-column card-stream terminal Google Keep notes & checklists dashboard with in-place Vi editing, `$EDITOR` Markdown diff reconciliation, color-coded cards, shared Login TUI (`dash-ui::login`), and a JSON-over-stdio CLI adapter backend.
 
 ## Demo Screencast (`drive-dash` · `gdocs-dash` Docs & Sheets)
@@ -44,6 +45,12 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 ### `gdocs-dash` — Google Sheets Viewer & Editor (Dark-Mode Fills, Formulas, Cell Notes & Comments)
 ![gdocs-dash sheet viewer](docs/screenshots/gdocs-sheet.png)
 
+### `cal-dash` — Google Calendar Week Grid (Dual Timezones, Overlaps, Working Locations & Event Inspector)
+![cal-dash week view](docs/screenshots/cal-week.png)
+
+### `cal-dash` — Year 12-Month Heatmap & Day Agenda
+![cal-dash year heatmap](docs/screenshots/cal-year.png)
+
 ### `keep-dash` — Google Keep Card Stream (Pill Tabs, Color Cards & CJK Alignment)
 ![keep-dash card stream](docs/screenshots/keep-stream.png)
 
@@ -51,14 +58,15 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 
 ## Google Cloud Console OAuth 2.0 Setup
 
-`gmail-dash`, `drive-dash`, and `gdocs-dash` authenticate directly with Google APIs using your own OAuth 2.0 Desktop App credentials and **share a single Google login** via `dash-auth` (`~/.config/dash-suite/google/`, no third-party relay server):
+`gmail-dash`, `drive-dash`, `gdocs-dash`, and `cal-dash` authenticate directly with Google APIs using your own OAuth 2.0 Desktop App credentials and **share a single Google login** via `dash-auth` (`~/.config/dash-suite/google/`, no third-party relay server):
 
 1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a project.
 2. Enable the APIs you want under *APIs & Services → Library*:
    - **Gmail API** (for `gmail-dash`)
    - **Google Drive API** (for `drive-dash`, `gdocs-dash`, and Docs comment reply/resolve in `gmail-dash`)
    - **Google Docs API** and **Google Sheets API** (for `gdocs-dash`)
-   - Optional APIs: **Google Calendar API** and **People API**.
+   - **Google Calendar API** (for `cal-dash` and Calendar RSVP in `gmail-dash`)
+   - Optional: **People API** (for contact autocomplete in `gmail-dash` and `cal-dash`).
 3. Configure the **OAuth consent screen** (*External* or *Internal*) and add your Google account under *Test users* if the app is in Testing mode.
 4. Go to *APIs & Services → Credentials → Create Credentials → OAuth client ID*, choose **Desktop app**, and copy your **Client ID** / **Client Secret** (or download the JSON file).
 5. Either paste them directly into the in-app OAuth wizard on first launch (which writes `~/.config/dash-suite/google/client_secret.json` with `0600` permissions automatically — no `scp` required), or save the file manually with restricted permissions:
@@ -93,10 +101,11 @@ ssh -L 8765:127.0.0.1:8765 <host>
 gmail-dash --login
 ```
 
-Opt in to additional scopes during login as needed:
+Opt in to additional scopes during login as needed (or sign in via `cal-dash --login`, `drive-dash --login`, or `gdocs-dash --login` to merge scopes into the same shared token):
 
 ```bash
 gmail-dash --login --calendar --drive --contacts
+cal-dash --login
 ```
 
 ### CLI Options
@@ -184,6 +193,7 @@ The 2-row dynamic footer always displays only the keybindings valid in the curre
 | `r` / `a` / `f` | Reply / Reply All / Forward |
 | `e` / `v` / `S` / `D` | On focused draft card: edit inline / edit in `$EDITOR` / send / discard |
 | `Y` / `M` / `N` | Calendar invite RSVP: Yes / Maybe / No |
+| `K` | Open focused Calendar invite directly in `cal-dash` (`--event` & `--date`) |
 | `r` / `D` | On Google Docs card: reply / resolve comment |
 | `A` / `c` / `*` / `#` / `U` / `m` | Archive / Label / Star / Trash / Undo / Mark unread & return |
 | `O` / `y` / `i` / `R` | Link Picker / Copy message ID / Preview image or attachment / Refresh |
@@ -376,14 +386,15 @@ cargo build --release --workspace
 install -Dm755 target/release/gmail-dash ~/.local/bin/gmail-dash
 install -Dm755 target/release/drive-dash ~/.local/bin/drive-dash
 install -Dm755 target/release/gdocs-dash ~/.local/bin/gdocs-dash
+install -Dm755 target/release/cal-dash ~/.local/bin/cal-dash
 install -Dm755 target/release/keep-dash ~/.local/bin/keep-dash
 ```
 
-See [`crates/gdocs-dash/README.md`](crates/gdocs-dash/README.md) and [`examples/gdocs-dash-config.toml`](examples/gdocs-dash-config.toml) for `gdocs-dash` CLI flags, Google Cloud OAuth setup, and full keybinding reference.
+See [`crates/gdocs-dash/README.md`](crates/gdocs-dash/README.md) ([`examples/gdocs-dash-config.toml`](examples/gdocs-dash-config.toml)) and [`crates/cal-dash/README.md`](crates/cal-dash/README.md) ([`examples/cal-dash-config.toml`](examples/cal-dash-config.toml)) for full CLI flags, Google Cloud OAuth setup, and keybinding references.
 
 ### Optional Restart Wrapper (Exit Code `75`)
 
-Choosing **Restart** (`r`) in the Exit modal exits cleanly with code `75`. To have your shell automatically relaunch `gmail-dash`, `drive-dash`, or `keep-dash` (for example after rebuilding or changing configuration), wrap them in a small function:
+Choosing **Restart** (`r`) in the Exit modal exits cleanly with code `75`. To have your shell automatically relaunch `gmail-dash`, `drive-dash`, `gdocs-dash`, `cal-dash`, or `keep-dash` (for example after rebuilding or changing configuration), wrap them in a small function:
 
 ```bash
 dash-loop() {
@@ -394,7 +405,7 @@ dash-loop() {
     [ "$rc" -eq 75 ] || return "$rc"
   done
 }
-# Usage: dash-loop gmail-dash  |  dash-loop drive-dash  |  dash-loop keep-dash
+# Usage: dash-loop gmail-dash | dash-loop drive-dash | dash-loop gdocs-dash | dash-loop cal-dash | dash-loop keep-dash
 ```
 
 ## License

@@ -1,0 +1,47 @@
+# Example configuration for cal-dash (~/.config/cal-dash/config.toml)
+#
+# Google OAuth credentials are shared automatically with gmail-dash, drive-dash,
+# and gdocs-dash at:
+#   ~/.config/dash-suite/google/client_secret.json
+#   ~/.config/dash-suite/google/token.json
+
+# Loopback port for Desktop OAuth 2.0 PKCE login (shared with dash-suite)
+oauth_port = 8765
+
+# Optional override for Google Cloud Desktop OAuth credentials JSON
+# Defaults to ~/.config/dash-suite/google/client_secret.json
+# client_secret_path = "~/.config/dash-suite/google/client_secret.json"
+
+# Opt-in to Google People API read-only scopes for attendee & @mention autocomplete
+enable_contacts = true
+
+# Optional browser opener override for `J` / `M` / `O` (defaults to xdg-open / open)
+# open_command = "xdg-open"
+
+# Optional external editor override for `E` event Markdown editing (defaults to $VISUAL -> $EDITOR -> nvim)
+# editor = "nvim"
+
+# Startup calendar view: "day" | "week" | "month" | "year" | "schedule" | "four_day"
+default_view = "week"
+
+# Show 7-day full week (Sun–Sat) instead of 5-day workweek (Mon–Fri) in Week & Month views (`W` toggles live)
+seven_day_mode = false
+
+# Display declined events in grids & schedule (`D` toggles live)
+show_declined = true
+
+# Optional default office label pre-filled in the Working Location modal (`w`)
+# preferred_location = "Downtown Office"
+
+[nl_command]
+# CLI backend used by the Natural-Language Quick Command modal (`q`)
+binary = "agy"
+
+# Optional model override passed via `--model <model>`
+model = "gemini-4-carbon-low"
+
+# Reasoning effort passed via `--effort <effort>`
+effort = "low"
+
+# Maximum seconds to wait for `agy -p` before timing out
+timeout_secs = 45

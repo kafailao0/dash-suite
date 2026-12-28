@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch gmail-dash, drive-dash, or keep-dash against 100% synthetic demo fixtures
+# Launch gmail-dash, drive-dash, gdocs-dash, cal-dash, or keep-dash against 100% synthetic demo fixtures
 # in isolated temporary XDG directories (never touches your real ~/.config, ~/.cache,
 # or ~/.local/share).
 #
@@ -7,6 +7,7 @@
 #   ./scripts/capture-screenshots.sh gmail
 #   ./scripts/capture-screenshots.sh drive
 #   ./scripts/capture-screenshots.sh gdocs
+#   ./scripts/capture-screenshots.sh cal
 #   ./scripts/capture-screenshots.sh keep
 set -euo pipefail
 
@@ -14,8 +15,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEMO_DIR="$REPO_ROOT/assets/demo"
 MODE="${1:-}"
 
-if [[ "$MODE" != "gmail" && "$MODE" != "drive" && "$MODE" != "gdocs" && "$MODE" != "keep" ]]; then
-  echo "Usage: $0 <gmail|drive|gdocs|keep>" >&2
+if [[ "$MODE" != "gmail" && "$MODE" != "drive" && "$MODE" != "gdocs" && "$MODE" != "cal" && "$MODE" != "keep" ]]; then
+  echo "Usage: $0 <gmail|drive|gdocs|cal|keep>" >&2
   exit 1
 fi
 
@@ -49,6 +50,17 @@ elif [[ "$MODE" == "gdocs" ]]; then
 
   BIN="$REPO_ROOT/target/release/gdocs-dash"
   [[ -x "$BIN" ]] || BIN="gdocs-dash"
+
+  shift || true
+  XDG_CACHE_HOME="$TMP_ROOT/cache" \
+  XDG_DATA_HOME="$TMP_ROOT/data" \
+  XDG_CONFIG_HOME="$TMP_ROOT/config" \
+    "$BIN" --offline "$@"
+elif [[ "$MODE" == "cal" ]]; then
+  python3 "$DEMO_DIR/cal-demo-setup.py" "$TMP_ROOT"
+
+  BIN="$REPO_ROOT/target/release/cal-dash"
+  [[ -x "$BIN" ]] || BIN="cal-dash"
 
   shift || true
   XDG_CACHE_HOME="$TMP_ROOT/cache" \
