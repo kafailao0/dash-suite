@@ -27,6 +27,8 @@ pub fn render_top_header(
     view: CalendarView,
     selected_date: NaiveDate,
     seven_day_mode: bool,
+    rows_per_hour: u16,
+    schedule_cozy: bool,
     today_work_location: Option<&WorkLocationType>,
     syncing: bool,
     spinner_tick: usize,
@@ -87,7 +89,7 @@ pub fn render_top_header(
         right_spans.push(Span::styled(
             format!("+{sec}"),
             Style::default()
-                .fg(theme::MOCHA_PEACH)
+                .fg(theme::MOCHA_SAPPHIRE)
                 .add_modifier(Modifier::BOLD),
         ));
         right_spans.push(Span::styled(
@@ -100,7 +102,9 @@ pub fn render_top_header(
         right_spans.push(Span::styled(" · ", theme::dim_style()));
         right_spans.push(Span::styled(
             wl.badge_text(),
-            Style::default().fg(theme::MOCHA_TEAL),
+            Style::default()
+                .fg(theme::MOCHA_TEAL)
+                .add_modifier(Modifier::BOLD),
         ));
     }
 
@@ -132,41 +136,52 @@ pub fn render_top_header(
         buf.set_line(right_x, y, &right_line, area.x + area.width - right_x);
     }
 
-    // Center navigation pill: ◀  <range_str>  ▶ [<view_detail> [v]]
+    // Center navigation pill: ◀  <range_str>  ▶  [<view_detail> [v]]
     let range_str = format_header_range(view, selected_date, seven_day_mode);
-    let view_detail = match view {
-        CalendarView::Week => {
-            if seven_day_mode {
-                "Week 7d"
-            } else {
-                "Week 5d"
-            }
-        }
+    let zoom_suffix = match rows_per_hour {
+        2 => " · Compact",
+        6 => " · Expanded",
+        _ => "",
+    };
+    let view_detail: String = match view {
+        CalendarView::Week => format!(
+            "Week · {}{zoom_suffix}",
+            if seven_day_mode { "7-Day" } else { "5-Day" }
+        ),
         CalendarView::Month => {
             if seven_day_mode {
-                "Month 7d"
+                "Month · 7-Day".to_string()
             } else {
-                "Month 5d"
+                "Month · 5-Day".to_string()
             }
         }
-        other => other.label(),
+        CalendarView::Day => format!("Day{zoom_suffix}"),
+        CalendarView::FourDay => format!("4-Day{zoom_suffix}"),
+        CalendarView::Schedule => {
+            if schedule_cozy {
+                "Schedule · Cozy".to_string()
+            } else {
+                "Schedule · Compact".to_string()
+            }
+        }
+        CalendarView::Year => "Year".to_string(),
     };
 
+    let nav_arrow_style = Style::default()
+        .fg(theme::MOCHA_BLUE)
+        .add_modifier(Modifier::BOLD);
     let center_line = Line::from(vec![
-        Span::styled("◀ ", Style::default().fg(theme::MOCHA_OVERLAY1)),
-        Span::styled(icons::PILL_LEFT, Style::default().fg(theme::MOCHA_SURFACE0)),
+        Span::styled("◀ ", nav_arrow_style),
+        Span::styled(icons::PILL_LEFT, Style::default().fg(theme::MOCHA_BLUE)),
         Span::styled(
             format!(" {range_str} "),
             Style::default()
-                .fg(theme::MOCHA_TEXT)
-                .bg(theme::MOCHA_SURFACE0)
+                .fg(theme::MOCHA_CRUST)
+                .bg(theme::MOCHA_BLUE)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            icons::PILL_RIGHT,
-            Style::default().fg(theme::MOCHA_SURFACE0),
-        ),
-        Span::styled(" ▶ ", Style::default().fg(theme::MOCHA_OVERLAY1)),
+        Span::styled(icons::PILL_RIGHT, Style::default().fg(theme::MOCHA_BLUE)),
+        Span::styled(" ▶  ", nav_arrow_style),
         Span::styled("[", theme::dim_style()),
         Span::styled(view_detail, Style::default().fg(theme::MOCHA_SUBTEXT1)),
         Span::styled(" ", theme::dim_style()),
@@ -203,7 +218,9 @@ pub fn format_header_range(
             let start = start_of_week(selected_date, seven_day_mode);
             let span_days = if seven_day_mode { 6 } else { 4 };
             let end = start + Duration::days(span_days);
-            if start.year() == end.year() && start.month() == end.month() {
+            let iso_ref = start + Duration::days(if seven_day_mode { 4 } else { 3 });
+            let iso_w = iso_ref.iso_week().week();
+            let base = if start.year() == end.year() && start.month() == end.month() {
                 format!(
                     "{}–{}, {}",
                     start.format("%b %-d"),
@@ -223,7 +240,8 @@ pub fn format_header_range(
                     start.format("%b %-d, %Y"),
                     end.format("%b %-d, %Y")
                 )
-            }
+            };
+            format!("{base} (W{iso_w:02})")
         }
         CalendarView::FourDay => {
             let start = selected_date;

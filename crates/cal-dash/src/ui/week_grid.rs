@@ -242,6 +242,7 @@ pub struct WeekGridProps<'a> {
     pub working_hours: &'a WorkingHoursSchedule,
     pub conflicting_by_date: &'a HashMap<NaiveDate, HashSet<String>>,
     pub move_overlay: Option<&'a MoveOverlayProps<'a>>,
+    pub cursor_visible: bool,
 }
 
 /// Render Day, Week (5d/7d), or 4-Day grid view into `area`.
@@ -269,10 +270,12 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
         None
     };
 
+    let sec_gutter_w: u16 = if sec_tz.is_some() { 8 } else { 0 }; // 7 chars + │ divider
     let primary_gutter_w: u16 = 7;
-    let sec_gutter_w: u16 = if sec_tz.is_some() { 8 } else { 0 };
-    let total_gutter_w = primary_gutter_w + sec_gutter_w;
-    let grid_x = area.x + total_gutter_w;
+    let total_gutter_w = sec_gutter_w + primary_gutter_w;
+    let sec_x = area.x;
+    let primary_x = area.x + sec_gutter_w;
+    let grid_x = primary_x + primary_gutter_w;
     let grid_w = area.width.saturating_sub(total_gutter_w);
     if grid_w < num_cols as u16 * 4 {
         return 0;
@@ -329,27 +332,45 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
     let mut y = area.y;
     let div_style = Style::default().fg(theme::MOCHA_SURFACE1);
 
-    // Gutter TZ labels on Row 0
-    let p_abbrev = tz_short_abbrev(primary_tz, props.selected_date);
-    buf.set_line(
-        area.x,
-        y,
-        &Line::from(Span::styled(
-            format!("{:>6} ", truncate_display(&p_abbrev, 6)),
-            theme::dim_style(),
-        )),
-        primary_gutter_w,
-    );
+    // Gutter TZ labels on Row 0: Secondary TZ (left) | Primary TZ (right)
     if let Some(stz) = sec_tz {
         let s_abbrev = tz_short_abbrev(stz, props.selected_date);
         buf.set_line(
-            area.x + primary_gutter_w,
+            sec_x,
             y,
             &Line::from(Span::styled(
-                format!("{:>7} ", truncate_display(&s_abbrev, 7)),
-                Style::default().fg(theme::MOCHA_PEACH),
+                format!("{:>6} ", truncate_display(&s_abbrev, 6)),
+                Style::default()
+                    .fg(theme::MOCHA_SAPPHIRE)
+                    .add_modifier(Modifier::BOLD),
             )),
-            sec_gutter_w,
+            7,
+        );
+        buf[(sec_x + 7, y)].set_symbol("│").set_style(div_style);
+
+        let p_abbrev = tz_short_abbrev(primary_tz, props.selected_date);
+        buf.set_line(
+            primary_x,
+            y,
+            &Line::from(Span::styled(
+                format!("{:>6} ", truncate_display(&p_abbrev, 6)),
+                Style::default()
+                    .fg(theme::MOCHA_SUBTEXT0)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            primary_gutter_w,
+        );
+    } else {
+        buf.set_line(
+            primary_x,
+            y,
+            &Line::from(Span::styled(
+                " Time  ",
+                Style::default()
+                    .fg(theme::MOCHA_SUBTEXT0)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            primary_gutter_w,
         );
     }
 
@@ -407,8 +428,11 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
 
     // Optional Working Location row
     if has_work_loc_row && y < area.y + area.height {
+        if sec_tz.is_some() {
+            buf[(sec_x + 7, y)].set_symbol("│").set_style(div_style);
+        }
         buf.set_line(
-            area.x,
+            primary_x,
             y,
             &Line::from(Span::styled("  Loc  ", theme::dim_style())),
             primary_gutter_w,
@@ -434,11 +458,19 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
         if y >= area.y + area.height {
             break;
         }
+        if sec_tz.is_some() {
+            buf[(sec_x + 7, y)].set_symbol("│").set_style(div_style);
+        }
         if row_idx == 0 {
             buf.set_line(
-                area.x,
+                primary_x,
                 y,
-                &Line::from(Span::styled("  All  ", theme::dim_style())),
+                &Line::from(Span::styled(
+                    "AllDay ",
+                    Style::default()
+                        .fg(theme::MOCHA_YELLOW)
+                        .add_modifier(Modifier::BOLD),
+                )),
                 primary_gutter_w,
             );
         }
@@ -466,27 +498,41 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
             } else {
                 let ev = col_events[r];
                 let is_sel = props.selected_event_id == Some(ev.id.as_str());
-                let (fg, bg, accent) = card_palette(ev, is_sel);
-                let mut text_style = Style::default().fg(fg).bg(bg);
-                if is_sel {
+                let is_ooo = ev.event_type == "outOfOffice";
+                let is_declined = ev.self_rsvp == RsvpStatus::Declined;
+                let icon = if is_ooo { icons::OOO } else { icons::CALENDAR };
+
+                let (fg, bg, bold, crossed) = if is_sel {
+                    (theme::MOCHA_CRUST, theme::MOCHA_BLUE, true, false)
+                } else if is_ooo {
+                    (theme::MOCHA_MAROON, theme::MOCHA_SURFACE0, true, false)
+                } else if is_declined {
+                    (theme::MOCHA_OVERLAY0, theme::MOCHA_SURFACE0, false, true)
+                } else {
+                    (theme::MOCHA_YELLOW, theme::MOCHA_SURFACE0, true, false)
+                };
+
+                let fill_style = Style::default().fg(fg).bg(bg);
+                for x in cx..cx + cw {
+                    buf[(x, y)].set_symbol(" ").set_style(fill_style);
+                }
+
+                let mut text_style = fill_style;
+                if bold {
                     text_style = text_style.add_modifier(Modifier::BOLD);
                 }
-                if ev.self_rsvp == RsvpStatus::Declined && !is_sel {
+                if crossed {
                     text_style = text_style.add_modifier(Modifier::CROSSED_OUT);
                 }
-                for x in cx..cx + cw {
-                    buf[(x, y)].set_symbol(" ").set_style(text_style);
-                }
-                buf[(cx, y)]
-                    .set_symbol("▏")
-                    .set_style(Style::default().fg(accent).bg(bg));
-                let title = truncate_display(&ev.summary, usize::from(cw.saturating_sub(1)));
-                buf.set_line(
-                    cx + 1,
-                    y,
-                    &Line::from(Span::styled(title, text_style)),
-                    cw.saturating_sub(1),
-                );
+
+                let raw_label = if is_sel {
+                    let cur = if props.cursor_visible { "▶ " } else { "  " };
+                    format!("{cur}{icon} {}", ev.summary)
+                } else {
+                    format!(" {icon} {}", ev.summary)
+                };
+                let display = truncate_display(&raw_label, usize::from(cw));
+                buf.set_line(cx, y, &Line::from(Span::styled(display, text_style)), cw);
             }
         }
         y += 1;
@@ -496,6 +542,9 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
     if y < area.y + area.height {
         for x in area.x..area.x + area.width {
             buf[(x, y)].set_symbol("─").set_style(div_style);
+        }
+        if sec_tz.is_some() {
+            buf[(sec_x + 7, y)].set_symbol("┼").set_style(div_style);
         }
         for &(cx, _) in &col_rects {
             buf[(cx - 1, y)].set_symbol("┼").set_style(div_style);
@@ -519,10 +568,17 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
     let now_in_view = now_row >= scroll_row && now_row < scroll_row + body_h;
     let today_col_idx = dates.iter().position(|&d| d == today);
 
-    // Step 1: Render time gutters, working-hours subtle shading, hour gridlines (`⠉`), and dividers (`│`)
+    // Step 1: Render time gutters (Secondary left | Primary right), :30 ticks, hour gridlines (`⠉`), and dividers (`│`)
     let gridline_style = Style::default().fg(theme::MOCHA_SURFACE1);
+    let tick_style = Style::default().fg(theme::MOCHA_OVERLAY0);
+    let sec_time_style = Style::default().fg(theme::MOCHA_SAPPHIRE);
+    let delta_style = Style::default()
+        .fg(theme::MOCHA_PEACH)
+        .add_modifier(Modifier::BOLD);
     let off_hours_bg = Color::Reset;
-    let _ = props.working_hours; // Working-hours schedule available for future subtle shading / indicators
+    let _ = props.working_hours;
+
+    let mut prev_sec_day_delta: Option<i32> = None;
 
     for screen_r in 0..body_h {
         let grid_r = scroll_row + screen_r;
@@ -530,21 +586,18 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
         if grid_r >= total_grid_rows {
             break;
         }
-        let is_hour = grid_r.is_multiple_of(props.rows_per_hour);
+        let sub_row = grid_r % props.rows_per_hour;
+        let is_hour = sub_row == 0;
+        let is_half_hour = props.rows_per_hour >= 4 && sub_row == props.rows_per_hour / 2;
         let hour = grid_r / props.rows_per_hour;
 
-        // Primary gutter
-        if is_hour {
-            let label = format!(" {:02}:00 ", hour);
-            buf.set_line(
-                area.x,
-                screen_y,
-                &Line::from(Span::styled(label, theme::muted_style())),
-                primary_gutter_w,
-            );
+        if sec_tz.is_some() {
+            buf[(sec_x + 7, screen_y)]
+                .set_symbol("│")
+                .set_style(div_style);
         }
 
-        // Secondary TZ gutter (with +1 / -1 rollover markers in PEACH)
+        // Secondary TZ gutter (left) — deduplicate +1/-1 rollover marker across consecutive hours
         if let Some(stz) = sec_tz {
             if is_hour {
                 let (sh, sm, delta) = convert_grid_slot_to_tz(
@@ -553,34 +606,59 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
                     u32::from(hour) * 60,
                     stz,
                 );
-                let mut spans = vec![Span::styled(
-                    format!("{:02}:{:02}", sh, sm),
-                    theme::dim_style(),
-                )];
-                if delta > 0 {
-                    spans.push(Span::styled(
-                        format!("+{delta}"),
-                        Style::default()
-                            .fg(theme::MOCHA_PEACH)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                } else if delta < 0 {
-                    spans.push(Span::styled(
-                        format!("{delta}"),
-                        Style::default()
-                            .fg(theme::MOCHA_PEACH)
-                            .add_modifier(Modifier::BOLD),
-                    ));
+                let show_delta = delta != 0
+                    && (prev_sec_day_delta.is_none() || prev_sec_day_delta != Some(delta));
+                prev_sec_day_delta = Some(delta);
+
+                let line = if show_delta {
+                    let delta_str = if delta > 0 {
+                        format!("+{delta}")
+                    } else {
+                        format!("{delta}")
+                    };
+                    Line::from(vec![
+                        Span::styled(format!("{:02}:{:02}", sh, sm), sec_time_style),
+                        Span::styled(delta_str, delta_style),
+                    ])
                 } else {
-                    spans.push(Span::raw("  "));
-                }
+                    Line::from(Span::styled(
+                        format!(" {:02}:{:02} ", sh, sm),
+                        sec_time_style,
+                    ))
+                };
+                buf.set_line(sec_x, screen_y, &line, 7);
+            } else if is_half_hour {
+                let (_, sm, _) = convert_grid_slot_to_tz(
+                    props.selected_date,
+                    primary_tz,
+                    u32::from(hour) * 60 + 30,
+                    stz,
+                );
                 buf.set_line(
-                    area.x + primary_gutter_w,
+                    sec_x,
                     screen_y,
-                    &Line::from(spans),
-                    sec_gutter_w,
+                    &Line::from(Span::styled(format!("   :{:02} ", sm), tick_style)),
+                    7,
                 );
             }
+        }
+
+        // Primary gutter (right, adjacent to day columns)
+        if is_hour {
+            let label = format!(" {:02}:00 ", hour);
+            buf.set_line(
+                primary_x,
+                screen_y,
+                &Line::from(Span::styled(label, theme::muted_style())),
+                primary_gutter_w,
+            );
+        } else if is_half_hour {
+            buf.set_line(
+                primary_x,
+                screen_y,
+                &Line::from(Span::styled("   :30 ", tick_style)),
+                primary_gutter_w,
+            );
         }
 
         // Columns: dividers + hour gridlines `⠉`
@@ -635,6 +713,7 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
                 false,
                 is_conflict,
                 is_day_view,
+                props.cursor_visible,
                 body_top,
                 body_h,
                 scroll_row,
@@ -653,6 +732,7 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
                 is_moving_src,
                 is_conflict,
                 is_day_view,
+                props.cursor_visible,
                 body_top,
                 body_h,
                 scroll_row,
@@ -704,32 +784,40 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
     if now_in_view {
         let screen_y = body_top + (now_row - scroll_row);
         let now_style = Style::default()
-            .fg(theme::MOCHA_RED)
+            .fg(theme::MOCHA_PEACH)
             .add_modifier(Modifier::BOLD);
-        let now_label = format!("●{:02}:{:02}", now.hour(), now.minute());
+        let now_label = format!("●{:02}:{:02} ", now.hour(), now.minute());
         buf.set_line(
-            area.x,
+            primary_x,
             screen_y,
             &Line::from(Span::styled(now_label, now_style)),
             primary_gutter_w,
         );
+        if let Some(stz) = sec_tz {
+            let sec_now = now.with_timezone(&stz);
+            let sec_label = format!(" {:02}:{:02} ", sec_now.hour(), sec_now.minute());
+            buf.set_line(
+                sec_x,
+                screen_y,
+                &Line::from(Span::styled(sec_label, now_style)),
+                7,
+            );
+        }
 
-        let other_line_style = Style::default().fg(theme::MOCHA_MAROON);
+        let other_line_style = Style::default().fg(theme::MOCHA_SURFACE2);
         for (ci, &(cx, cw)) in col_rects.iter().enumerate() {
             if Some(ci) == today_col_idx {
                 buf[(cx - 1, screen_y)].set_symbol("●").set_style(now_style);
                 for x in cx..cx + cw {
                     let cell = &mut buf[(x, screen_y)];
-                    if cell.symbol() == " " || cell.symbol() == "⠉" {
+                    if (cell.symbol() == " " || cell.symbol() == "⠉") && cell.bg == Color::Reset {
                         cell.set_symbol("═").set_style(now_style);
-                    } else {
-                        cell.set_fg(theme::MOCHA_RED);
                     }
                 }
             } else {
                 for x in cx..cx + cw {
                     let cell = &mut buf[(x, screen_y)];
-                    if cell.symbol() == " " || cell.symbol() == "⠉" {
+                    if (cell.symbol() == " " || cell.symbol() == "⠉") && cell.bg == Color::Reset {
                         cell.set_symbol("─").set_style(other_line_style);
                     }
                 }
@@ -742,17 +830,29 @@ pub fn render_week_grid(area: Rect, buf: &mut Buffer, props: &WeekGridProps<'_>)
         } else {
             ("▼", body_top + body_h.saturating_sub(1))
         };
-        let badge = format!(" {arrow} {:02}:{:02} ", now.hour(), now.minute());
-        let badge_w = (badge.width() as u16).min(cw);
+        let badge = if let Some(stz) = sec_tz {
+            let sec_now = now.with_timezone(&stz);
+            format!(
+                " {arrow} ●{:02}:{:02} ({:02}:{:02}) Now ",
+                now.hour(),
+                now.minute(),
+                sec_now.hour(),
+                sec_now.minute()
+            )
+        } else {
+            format!(" {arrow} ●{:02}:{:02} Now ", now.hour(), now.minute())
+        };
+        let display_badge = truncate_display(&badge, usize::from(cw));
+        let badge_w = (display_badge.width() as u16).min(cw);
         let bx = cx + cw.saturating_sub(badge_w);
         let badge_style = Style::default()
             .fg(theme::MOCHA_CRUST)
-            .bg(theme::MOCHA_RED)
+            .bg(theme::MOCHA_PEACH)
             .add_modifier(Modifier::BOLD);
         buf.set_line(
             bx,
             edge_y,
-            &Line::from(Span::styled(badge, badge_style)),
+            &Line::from(Span::styled(display_badge, badge_style)),
             badge_w,
         );
     }
@@ -798,6 +898,7 @@ fn paint_event_card(
     is_moving_source: bool,
     is_conflict: bool,
     is_day_view: bool,
+    cursor_visible: bool,
     body_top: u16,
     body_h: u16,
     scroll_row: u16,
@@ -816,7 +917,9 @@ fn paint_event_card(
     } else {
         card_palette(ev, is_selected)
     };
-    let mut base_text_style = Style::default().fg(fg).bg(bg);
+    // Fill blank background cells WITHOUT CROSSED_OUT so declined cards don't render stray lines
+    let fill_style = Style::default().fg(fg).bg(bg);
+    let mut base_text_style = fill_style;
     if is_selected || is_moving_source {
         base_text_style = base_text_style.add_modifier(Modifier::BOLD);
     }
@@ -847,7 +950,9 @@ fn paint_event_card(
             (layout.x, layout.width)
         };
         for x in rx..rx + rw {
-            buf[(x, sy)].set_symbol(" ").set_style(base_text_style);
+            let cell = &mut buf[(x, sy)];
+            cell.reset();
+            cell.set_symbol(" ").set_style(fill_style);
         }
         buf[(rx, sy)]
             .set_symbol("▏")
@@ -881,24 +986,47 @@ fn paint_event_card(
     }
 
     let badge_w = badges.width();
-    let prefix_icon = if is_moving_source {
-        " ⇄ ".to_string()
+
+    // Line 0 prefix: `▶ ` (or `  ` blinked) for selected card; RSVP / type icon for non-selected
+    let (prefix_str, prefix_style) = if is_moving_source {
+        ("⇄ ".to_string(), base_text_style)
+    } else if is_selected {
+        let cur = if cursor_visible { "▶ " } else { "  " };
+        (cur.to_string(), base_text_style)
     } else {
         match ev.event_type.as_str() {
-            "focusTime" => format!("{} ", icons::FOCUS),
-            "outOfOffice" => format!("{} ", icons::OOO),
-            _ => String::new(),
+            "focusTime" => (
+                format!("{} ", icons::FOCUS),
+                Style::default().fg(theme::MOCHA_TEAL).bg(bg),
+            ),
+            "outOfOffice" => (
+                format!("{} ", icons::OOO),
+                Style::default().fg(theme::MOCHA_MAROON).bg(bg),
+            ),
+            _ => {
+                let (sym, col) = match ev.self_rsvp {
+                    RsvpStatus::Accepted => (icons::CHECK, theme::MOCHA_GREEN),
+                    RsvpStatus::Tentative => (icons::QUESTION, theme::MOCHA_PEACH),
+                    RsvpStatus::Declined => (icons::CROSS, theme::MOCHA_OVERLAY0),
+                    RsvpStatus::NeedsAction => (icons::NEEDS_ACTION, theme::MOCHA_YELLOW),
+                };
+                (format!("{sym} "), Style::default().fg(col).bg(bg))
+            }
         }
     };
 
     let mut card_lines: Vec<Line<'static>> = Vec::new();
 
-    // Line 0: Title + trailing badges (and inline time range on wide Day cards if height == 1)
-    let title_raw = format!("{prefix_icon}{}", ev.summary);
-    let title_budget = wrap_w.saturating_sub(badge_w);
-    let title_text = truncate_display(&title_raw, title_budget.max(1));
-    let mut row0_spans = vec![Span::styled(title_text, base_text_style)];
-    if !badges.is_empty() && wrap_w > badge_w + 2 {
+    // Line 0: Prefix + Title + trailing badges
+    let prefix_w = prefix_str.width();
+    let title_budget = wrap_w.saturating_sub(prefix_w + badge_w);
+    let title_text = truncate_display(&ev.summary, title_budget.max(1));
+    let mut row0_spans = Vec::new();
+    if wrap_w > prefix_w {
+        row0_spans.push(Span::styled(prefix_str, prefix_style));
+    }
+    row0_spans.push(Span::styled(title_text, base_text_style));
+    if !badges.is_empty() && wrap_w > prefix_w + badge_w + 2 {
         let badge_color = if is_selected {
             theme::MOCHA_CRUST
         } else if is_conflict {
@@ -1223,5 +1351,92 @@ mod tests {
 
         // a_long's visible text rows are clamped by c_nested starting at 10:30 (row 42 vs row 40 -> 2 rows)
         assert_eq!(layouts[0].visible_text_rows, 2);
+    }
+
+    #[test]
+    fn week_grid_preserves_cards_under_now_line_dedupes_sec_tz_and_skips_declined_blank_strike() {
+        let _tz_lock = crate::models::tz_test_guard();
+        set_active_tz(chrono_tz::America::Los_Angeles);
+        crate::models::set_secondary_tz(Some(chrono_tz::Asia::Tokyo));
+
+        let now = now_local();
+        let today = now.date_naive();
+        let start_hr = now.hour().saturating_sub(1);
+        let end_hr = (now.hour() + 1).min(23);
+        let offset = now.format("%:z").to_string();
+
+        // Declined multi-hour event overlapping current hour on today
+        let declined = make_timed(
+            "dec_now",
+            &format!("{}T{:02}:00:00{offset}", today.format("%Y-%m-%d"), start_hr),
+            &format!(
+                "{}T{:02}:59:00{offset}",
+                today.format("%Y-%m-%d"),
+                end_hr.max(start_hr + 1).min(23)
+            ),
+            RsvpStatus::Declined,
+        );
+        let events = vec![&declined];
+        let conflicts = HashMap::new();
+        let wh = WorkingHoursSchedule::default();
+
+        let area = Rect::new(0, 0, 110, 26);
+        let mut buf = Buffer::empty(area);
+        let scroll_row = (start_hr as u16).saturating_mul(4);
+        render_week_grid(
+            area,
+            &mut buf,
+            &WeekGridProps {
+                view: CalendarView::Day,
+                selected_date: today,
+                seven_day_mode: false,
+                rows_per_hour: 4,
+                scroll_row,
+                events: &events,
+                selected_event_id: None,
+                working_hours: &wh,
+                conflicting_by_date: &conflicts,
+                move_overlay: None,
+                cursor_visible: true,
+            },
+        );
+
+        // 1. Secondary TZ gutter is on the left (cols 0..7) with │ divider at col 7
+        assert_eq!(buf[(7, 0)].symbol(), "│");
+        let sec_gutter_text: String = (2..area.height)
+            .map(|y| (0..7).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let plus_one_count = sec_gutter_text.matches("+1").count();
+        assert!(
+            plus_one_count <= 1,
+            "expected +1 rollover at most once in consecutive hours, got {plus_one_count}:\n{sec_gutter_text}"
+        );
+
+        // 2. Inside the declined card (bg != Color::Reset), blank cells must NOT have CROSSED_OUT
+        //    and must NOT be overwritten with '═' or '─' by the now-line.
+        let mut saw_card_blank = false;
+        for y in 2..area.height {
+            for x in 16..area.width {
+                let cell = &buf[(x, y)];
+                if cell.bg == theme::MOCHA_MANTLE {
+                    assert_ne!(cell.symbol(), "═", "now-line must not overwrite card cells");
+                    assert_ne!(cell.symbol(), "─", "now-line must not overwrite card cells");
+                    if cell.symbol() == " " {
+                        saw_card_blank = true;
+                        assert!(
+                            !cell.modifier.contains(Modifier::CROSSED_OUT),
+                            "declined card blank padding cell should not have CROSSED_OUT"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_card_blank,
+            "expected to inspect declined card padding cells"
+        );
+
+        crate::models::set_secondary_tz(None);
     }
 }

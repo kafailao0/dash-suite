@@ -210,16 +210,20 @@ pub fn tz_short_abbrev(tz: Tz, ref_date: NaiveDate) -> String {
     }
 }
 
-/// Short badge for the active timezone (e.g. `PDT (UTC-7)`).
+/// City-qualified badge for the active timezone (e.g. `Los_Angeles (PST, UTC-8)` or `UTC`).
 pub fn active_tz_badge() -> String {
     let now = now_local();
     let tz = active_tz();
     let abbrev = tz_short_abbrev(tz, now.date_naive());
     let offset = format_utc_offset(now.offset().fix().local_minus_utc());
-    if abbrev == offset || abbrev == "UTC" && offset == "UTC" {
-        offset
+    let city = tz.name().rsplit('/').next().unwrap_or(tz.name());
+    if tz == chrono_tz::Etc::UTC || city == "UTC" {
+        return "UTC".to_string();
+    }
+    if abbrev == offset {
+        format!("{city} ({offset})")
     } else {
-        format!("{abbrev} ({offset})")
+        format!("{city} ({abbrev}, {offset})")
     }
 }
 

@@ -35,6 +35,7 @@ pub struct ScheduleViewProps<'a> {
     pub spinner_tick: usize,
     pub search_query: &'a str,
     pub scroll: &'a Cell<usize>,
+    pub cursor_visible: bool,
 }
 
 struct RenderedRow {
@@ -167,6 +168,7 @@ pub fn render_schedule_view(area: Rect, buf: &mut Buffer, props: &ScheduleViewPr
             let primary_spans = build_primary_event_spans(
                 ev,
                 is_sel,
+                props.cursor_visible,
                 is_conflict,
                 is_declined,
                 props.schedule_cozy,
@@ -282,6 +284,7 @@ pub fn render_schedule_view(area: Rect, buf: &mut Buffer, props: &ScheduleViewPr
 fn build_primary_event_spans(
     ev: &CalendarEvent,
     is_sel: bool,
+    cursor_visible: bool,
     is_conflict: bool,
     is_declined: bool,
     schedule_cozy: bool,
@@ -293,7 +296,11 @@ fn build_primary_event_spans(
         Color::Reset
     };
 
-    let cursor_str = if is_sel { " ▶ " } else { "   " };
+    let cursor_str = if is_sel && cursor_visible {
+        " ▶ "
+    } else {
+        "   "
+    };
     let cursor_style = if is_sel {
         Style::default()
             .fg(theme::MOCHA_CRUST)
@@ -601,6 +608,7 @@ mod tests {
                 spinner_tick: 0,
                 search_query: "",
                 scroll: &scroll,
+                cursor_visible: true,
             },
         );
 

@@ -73,8 +73,31 @@ use crate::ui::week_grid::{visible_dates_for_grid, MoveOverlayProps};
 use crate::ui::{render_app, ModalBundle, RenderContext};
 
 const IDLE_PIN_TODAY_SECS: u64 = 300;
-const FOCUS_SYNC_MIN_GAP_SECS: u64 = 15;
+const FOCUS_SYNC_MIN_GAP_SECS: u64 = 300;
+const IDLE_SYNC_INTERVAL_SECS: u64 = 7200;
+const ACTIVE_INTERACTION_WINDOW_SECS: u64 = 300;
+const CURSOR_BLINK_MS: u64 = 500;
 const PENDING_RSVP_HOLD_SECS: u64 = 12;
+
+/// Compute the effective periodic sync interval based on focus and recent interaction.
+///
+/// - When `poll_interval_secs == 0`, returns `0` (disabled).
+/// - When focused AND interacted within the last 5 minutes, returns `poll_interval_secs`.
+/// - Otherwise backs off to `7200s` (2 hours, or `poll_interval_secs` if larger).
+pub fn effective_periodic_sync_interval_secs(
+    poll_interval_secs: u64,
+    focused: bool,
+    idle_secs: u64,
+) -> u64 {
+    if poll_interval_secs == 0 {
+        return 0;
+    }
+    if focused && idle_secs < ACTIVE_INTERACTION_WINDOW_SECS {
+        poll_interval_secs
+    } else {
+        IDLE_SYNC_INTERVAL_SECS.max(poll_interval_secs)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppExit {
@@ -247,6 +270,7 @@ pub struct App {
     pending_rsvps: Vec<PendingRsvp>,
     move_mode: Option<MoveModeState>,
     needs_terminal_clear: bool,
+    pending_scroll_to_now: bool,
 
     // Sync & runtime
     client: Option<CalendarClient>,
@@ -259,6 +283,8 @@ pub struct App {
     last_sync_started: Option<Instant>,
     last_interaction: Instant,
     focused: bool,
+    cursor_visible: bool,
+    last_cursor_toggle: Instant,
     toast: Option<Toast>,
 
     // Modals & UI helpers
@@ -357,7 +383,7 @@ impl App {
             loaded_window: None,
             synced_window: None,
             year_summary_loading: HashSet::new(),
-            pending_startup_event: startup_event.map(|s| parse_event_cli_arg(&s)),
+            pending_startup_event: startup_event.as_deref().map(parse_event_cli_arg),
             contacts: ContactDirectory::default(),
             search_active: false,
             search_query: String::new(),
@@ -366,6 +392,7 @@ impl App {
             pending_rsvps: Vec::new(),
             move_mode: None,
             needs_terminal_clear: false,
+            pending_scroll_to_now: startup_event.is_none(),
             client: None,
             people_client: None,
             bg_tx,
@@ -376,6 +403,8 @@ impl App {
             last_sync_started: None,
             last_interaction: Instant::now(),
             focused: true,
+            cursor_visible: true,
+            last_cursor_toggle: Instant::now(),
             toast: None,
             details_popup: EventDetailsPopup::default(),
             view_picker: ViewPickerModal::default(),
@@ -466,6 +495,14 @@ impl App {
                 }
                 let now_inst = Instant::now();
                 self.pending_rsvps.retain(|p| p.should_retain(now_inst));
+                if !self.focused {
+                    self.cursor_visible = true;
+                } else if self.last_cursor_toggle.elapsed()
+                    >= StdDuration::from_millis(CURSOR_BLINK_MS)
+                {
+                    self.cursor_visible = !self.cursor_visible;
+                    self.last_cursor_toggle = now_inst;
+                }
                 self.maybe_idle_pin_to_today();
                 self.maybe_periodic_sync();
                 self.check_meeting_notifications();
@@ -482,6 +519,8 @@ impl App {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         self.last_interaction = Instant::now();
+                        self.cursor_visible = true;
+                        self.last_cursor_toggle = Instant::now();
                         self.notifications.clear_active_alert();
                         if let Some(exit) = self.handle_key(key).await {
                             self.save_state();
@@ -491,6 +530,8 @@ impl App {
                     }
                     Event::Paste(text) => {
                         self.last_interaction = Instant::now();
+                        self.cursor_visible = true;
+                        self.last_cursor_toggle = Instant::now();
                         self.notifications.clear_active_alert();
                         if self.login_modal.open {
                             let action = self.login_modal.handle_paste(&text);
@@ -513,12 +554,15 @@ impl App {
                     }
                     Event::FocusGained => {
                         self.focused = true;
+                        self.cursor_visible = true;
+                        self.last_cursor_toggle = Instant::now();
                         self.notifications.clear_active_alert();
                         self.check_meeting_notifications();
                         self.maybe_focus_gain_sync();
                     }
                     Event::FocusLost => {
                         self.focused = false;
+                        self.cursor_visible = true;
                     }
                     Event::Resize(_, _) => {}
                     _ => {}
@@ -1092,11 +1136,17 @@ impl App {
         if self.offline || self.poll_interval_secs == 0 || self.syncing || self.client.is_none() {
             return;
         }
+        let idle_secs = self.last_interaction.elapsed().as_secs();
+        let interval =
+            effective_periodic_sync_interval_secs(self.poll_interval_secs, self.focused, idle_secs);
+        if interval == 0 {
+            return;
+        }
         let elapsed = self
             .last_sync_started
             .map(|t| t.elapsed().as_secs())
             .unwrap_or(u64::MAX);
-        if elapsed >= self.poll_interval_secs {
+        if elapsed >= interval {
             self.trigger_sync(false);
         }
     }
@@ -1135,6 +1185,9 @@ impl App {
                 self.snap_schedule_selection_near(target);
             } else {
                 self.select_default_event_for_day();
+            }
+            if self.selected_event_id.is_none() {
+                self.pending_scroll_to_now = true;
             }
             self.scroll_to_now();
             self.ensure_window_loaded();
@@ -2117,12 +2170,50 @@ impl App {
         let now = now_local();
         let now_mins = now.hour() * 60 + now.minute();
         let rph = self.state.rows_per_hour;
-        let now_row = ((u32::from(rph) * now_mins) / 60) as u16;
-        let lead = rph.saturating_mul(2);
         let max_scroll = 24u16
             .saturating_mul(rph)
             .saturating_sub(self.grid_body_height.max(1));
-        self.scroll_row = now_row.saturating_sub(lead).min(max_scroll);
+
+        // Anchor to default morning 08:00 when `now` fits inside the morning-onward viewport,
+        // otherwise keep `now` comfortably visible with ~2h lead above.
+        let eight_am_row = 8u16.saturating_mul(rph);
+        let now_row = ((u32::from(rph) * now_mins) / 60) as u16;
+        let mut target_row = if now_row >= eight_am_row
+            && now_row < eight_am_row.saturating_add(self.grid_body_height.saturating_sub(rph))
+        {
+            eight_am_row
+        } else {
+            now_row.saturating_sub(rph.saturating_mul(2))
+        };
+
+        // Smooth 08:00 -> 08:30 shift when no visible events occupy 08:00..08:30 and `now` is later.
+        if target_row == eight_am_row && now_mins >= 8 * 60 + 30 && rph >= 2 {
+            let visible_dates = visible_dates_for_grid(
+                self.state.view,
+                self.selected_date,
+                self.state.seven_day_mode,
+            );
+            let has_early_8_event = self.cache.events.iter().any(|ev| {
+                if ev.event_type == "workingLocation" || ev.is_all_day_banner() {
+                    return false;
+                }
+                if !self.state.show_declined && ev.self_rsvp == RsvpStatus::Declined {
+                    return false;
+                }
+                visible_dates.iter().any(|&d| {
+                    ev.occurs_on_date(d) && {
+                        let s = ev.start_minutes(d);
+                        let e = ev.end_minutes(d);
+                        s < 8 * 60 + 30 && e > 8 * 60
+                    }
+                })
+            });
+            if !has_early_8_event {
+                target_row = eight_am_row.saturating_add(rph / 2);
+            }
+        }
+
+        self.scroll_row = target_row.min(max_scroll);
     }
 
     fn scroll_to_selected_event(&mut self) {
@@ -2330,6 +2421,7 @@ impl App {
             search_query: &self.search_query,
             toast: self.toast.as_ref(),
             calendar_api_tz,
+            cursor_visible: self.cursor_visible,
         };
 
         let mut render_out = crate::ui::RenderOutput::default();
@@ -2371,6 +2463,14 @@ impl App {
 
         if render_out.grid_body_height > 0 {
             self.grid_body_height = render_out.grid_body_height;
+            if self.pending_scroll_to_now && self.state.view.is_time_grid() {
+                self.pending_scroll_to_now = false;
+                let prev_scroll = self.scroll_row;
+                self.scroll_to_now();
+                if self.scroll_row != prev_scroll {
+                    return self.draw_frame(terminal);
+                }
+            }
         }
 
         let mut stdout = io::stdout();
@@ -2905,6 +3005,9 @@ impl App {
                     self.snap_schedule_selection_near(self.selected_date);
                 } else {
                     self.select_default_event_for_day();
+                }
+                if self.selected_event_id.is_none() {
+                    self.pending_scroll_to_now = true;
                 }
                 self.scroll_to_now();
                 if self.state.view == CalendarView::Year {
@@ -3937,5 +4040,20 @@ mod tests {
         assert_eq!(secondary_tz(), None);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dynamic_periodic_sync_interval_backs_off_when_idle_or_unfocused() {
+        // Disabled polling stays 0
+        assert_eq!(effective_periodic_sync_interval_secs(0, true, 0), 0);
+        // Focused & recently active (< 300s): uses configured poll interval (600s)
+        assert_eq!(effective_periodic_sync_interval_secs(600, true, 42), 600);
+        assert_eq!(effective_periodic_sync_interval_secs(600, true, 299), 600);
+        // Focused but idle >= 300s: backs off to 7200s (2h)
+        assert_eq!(effective_periodic_sync_interval_secs(600, true, 300), 7200);
+        // Unfocused (even with 0s idle): backs off to 7200s (2h)
+        assert_eq!(effective_periodic_sync_interval_secs(600, false, 0), 7200);
+        // Focus-gain sync guard is 300s (5 min)
+        assert_eq!(FOCUS_SYNC_MIN_GAP_SECS, 300);
     }
 }

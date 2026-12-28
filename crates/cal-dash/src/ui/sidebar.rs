@@ -11,9 +11,11 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::config::icons;
 use crate::models::{
-    format_rrule_human, month_grid_weeks, now_local, CalendarEvent, CalendarView, RsvpStatus,
+    format_rrule_human, month_grid_weeks, now_local, start_of_week, CalendarEvent, CalendarView,
+    RsvpStatus,
 };
 use crate::ui::status_bar::truncate_display;
+use crate::ui::week_grid::visible_dates_for_grid;
 
 /// Render slice 4: Bottom Inspector Strip (`Length(9 if h >= 26 else 7)`).
 #[allow(clippy::too_many_arguments)]
@@ -27,6 +29,7 @@ pub fn render_bottom_inspector(
     selected_event: Option<&CalendarEvent>,
     is_selected_conflict: bool,
     all_events: &[CalendarEvent],
+    cursor_visible: bool,
     hyperlinks: &mut HyperlinkRegistry,
 ) {
     if area.width < 20 || area.height < 3 {
@@ -69,9 +72,23 @@ pub fn render_bottom_inspector(
         }
 
         if view.uses_day_events_bottom_strip() {
-            render_selected_day_events(left_rect, buf, selected_date, day_events, selected_event);
+            render_selected_day_events(
+                left_rect,
+                buf,
+                selected_date,
+                day_events,
+                selected_event,
+                cursor_visible,
+            );
         } else {
-            render_mini_month(left_rect, buf, selected_date, seven_day_mode, all_events);
+            render_mini_month(
+                left_rect,
+                buf,
+                view,
+                selected_date,
+                seven_day_mode,
+                all_events,
+            );
         }
 
         let right_x = div_x + 1;
@@ -97,10 +114,11 @@ pub fn render_bottom_inspector(
     }
 }
 
-/// Compact 31-column Mini Month widget.
+/// Compact 31-column Sunday-first Mini Month widget.
 fn render_mini_month(
     area: Rect,
     buf: &mut Buffer,
+    view: CalendarView,
     selected_date: NaiveDate,
     seven_day_mode: bool,
     all_events: &[CalendarEvent],
@@ -111,7 +129,23 @@ fn render_mini_month(
     let today = now_local().date_naive();
     let year = selected_date.year();
     let month = selected_date.month();
-    let weeks = month_grid_weeks(year, month, seven_day_mode);
+    // Always Sunday-first (matching Year view)
+    let weeks = month_grid_weeks(year, month, true);
+
+    // Active view's highlighted visible day range
+    let active_range: std::collections::HashSet<NaiveDate> = match view {
+        CalendarView::Day | CalendarView::Week | CalendarView::FourDay => {
+            visible_dates_for_grid(view, selected_date, seven_day_mode)
+                .into_iter()
+                .collect()
+        }
+        CalendarView::Schedule => {
+            let start = start_of_week(selected_date, seven_day_mode);
+            let len = if seven_day_mode { 7 } else { 5 };
+            (0..len).map(|i| start + Duration::days(i)).collect()
+        }
+        _ => std::iter::once(selected_date).collect(),
+    };
 
     // Precompute which dates in the visible mini-month have non-declined events.
     let mut busy_dates = std::collections::HashSet::new();
@@ -151,12 +185,8 @@ fn render_mini_month(
         return;
     }
 
-    // Row 1: Weekday headers
-    let header_str = if seven_day_mode {
-        "  Su  Mo  Tu  We  Th  Fr  Sa"
-    } else {
-        "  Mo  Tu  We  Th  Fr  Sa  Su"
-    };
+    // Row 1: Sunday-first weekday headers
+    let header_str = "  Su  Mo  Tu  We  Th  Fr  Sa";
     buf.set_line(
         area.x,
         area.y + 1,
@@ -194,41 +224,65 @@ fn render_mini_month(
             let in_month = d.month() == month;
             let is_sel = d == selected_date;
             let is_today = d == today;
+            let in_range = active_range.contains(&d);
             let has_ev = busy_dates.contains(&d);
 
-            let style = if is_sel {
-                Style::default()
-                    .fg(theme::MOCHA_CRUST)
-                    .bg(theme::MOCHA_BLUE)
-                    .add_modifier(Modifier::BOLD)
+            if is_sel {
+                spans.push(Span::styled(
+                    format!("[{:2}]", d.day()),
+                    Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(theme::MOCHA_BLUE)
+                        .add_modifier(Modifier::BOLD),
+                ));
             } else if is_today {
-                Style::default()
-                    .fg(theme::MOCHA_CRUST)
-                    .bg(theme::MOCHA_PEACH)
-                    .add_modifier(Modifier::BOLD)
+                let bg = if in_range {
+                    theme::TINT_SELECTION_BG
+                } else {
+                    Color::Reset
+                };
+                spans.push(Span::styled(
+                    format!("•{:2} ", d.day()),
+                    Style::default()
+                        .fg(theme::MOCHA_PEACH)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ));
             } else if !in_month {
-                Style::default().fg(theme::MOCHA_SURFACE2)
+                let bg = if in_range {
+                    theme::TINT_SELECTION_BG
+                } else {
+                    Color::Reset
+                };
+                spans.push(Span::styled(
+                    format!(" {:2} ", d.day()),
+                    Style::default().fg(theme::MOCHA_OVERLAY0).bg(bg),
+                ));
+            } else if in_range {
+                spans.push(Span::styled(
+                    format!(" {:2} ", d.day()),
+                    Style::default()
+                        .fg(theme::MOCHA_TEXT)
+                        .bg(theme::TINT_SELECTION_BG)
+                        .add_modifier(Modifier::BOLD),
+                ));
             } else if has_ev {
-                Style::default()
-                    .fg(theme::MOCHA_TEXT)
-                    .add_modifier(Modifier::BOLD)
+                spans.push(Span::styled(
+                    format!(" {:2}", d.day()),
+                    Style::default()
+                        .fg(theme::MOCHA_TEXT)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(
+                    "·",
+                    Style::default().fg(theme::MOCHA_SAPPHIRE),
+                ));
             } else {
-                theme::subtext_style()
-            };
-
-            let dot = if has_ev && !is_sel && !is_today && in_month {
-                "·"
-            } else {
-                " "
-            };
-            let dot_style = if has_ev && !is_sel && !is_today && in_month {
-                Style::default().fg(theme::MOCHA_SAPPHIRE)
-            } else {
-                theme::base_style()
-            };
-
-            spans.push(Span::styled(format!(" {:2}", d.day()), style));
-            spans.push(Span::styled(dot, dot_style));
+                spans.push(Span::styled(
+                    format!(" {:2} ", d.day()),
+                    theme::subtext_style(),
+                ));
+            }
         }
         buf.set_line(area.x, y, &Line::from(spans), area.width);
     }
@@ -241,6 +295,7 @@ fn render_selected_day_events(
     selected_date: NaiveDate,
     day_events: &[&CalendarEvent],
     selected_event: Option<&CalendarEvent>,
+    cursor_visible: bool,
 ) {
     if area.width < 12 || area.height == 0 {
         return;
@@ -298,14 +353,29 @@ fn render_selected_day_events(
                 buf[(x, y)].set_bg(bg);
             }
         }
-        let time_prefix = if ev.all_day {
-            "AllDay".to_string()
+        let (time_prefix, time_fg) = if ev.event_type == "outOfOffice" && ev.is_all_day_banner() {
+            (format!("{} OOO ", icons::OOO), theme::MOCHA_MAROON)
+        } else if ev.is_all_day_banner() {
+            ("AllDay ".to_string(), theme::MOCHA_YELLOW)
         } else if let Some(s) = ev.start_local() {
-            s.format("%H:%M ").to_string()
+            (s.format("%H:%M ").to_string(), theme::MOCHA_SUBTEXT0)
         } else {
-            "      ".to_string()
+            ("      ".to_string(), theme::MOCHA_SUBTEXT0)
         };
-        let avail_title = usize::from(area.width).saturating_sub(9);
+        let (rsvp_sym, rsvp_col) = match ev.self_rsvp {
+            RsvpStatus::Accepted => (icons::CHECK, theme::MOCHA_GREEN),
+            RsvpStatus::Tentative => (icons::QUESTION, theme::MOCHA_PEACH),
+            RsvpStatus::Declined => (icons::CROSS, theme::MOCHA_OVERLAY0),
+            RsvpStatus::NeedsAction => (icons::NEEDS_ACTION, theme::MOCHA_YELLOW),
+        };
+        let rsvp_prefix = format!("{rsvp_sym} ");
+        let cursor_str = if is_sel && cursor_visible {
+            "▶ "
+        } else {
+            "  "
+        };
+        let used_w = cursor_str.width() + time_prefix.width() + rsvp_prefix.width();
+        let avail_title = usize::from(area.width).saturating_sub(used_w);
         let mut title_style = Style::default()
             .fg(if is_sel {
                 theme::MOCHA_BLUE
@@ -323,14 +393,9 @@ fn render_selected_day_events(
                 .add_modifier(Modifier::CROSSED_OUT);
         }
         let line = Line::from(vec![
-            Span::styled(
-                if is_sel { "▸ " } else { "  " },
-                Style::default().fg(theme::MOCHA_BLUE).bg(bg),
-            ),
-            Span::styled(
-                time_prefix,
-                Style::default().fg(theme::MOCHA_SUBTEXT0).bg(bg),
-            ),
+            Span::styled(cursor_str, Style::default().fg(theme::MOCHA_BLUE).bg(bg)),
+            Span::styled(time_prefix, Style::default().fg(time_fg).bg(bg)),
+            Span::styled(rsvp_prefix, Style::default().fg(rsvp_col).bg(bg)),
             Span::styled(truncate_display(&ev.summary, avail_title), title_style),
         ]);
         buf.set_line(area.x, y, &line, area.width);
@@ -589,27 +654,57 @@ fn build_primary_inspector_lines(
             ),
         ]));
     } else if ev.event_type != "workingLocation" {
-        let pill = |status: RsvpStatus, label: &str, active_bg: Color| -> Span<'static> {
-            if ev.self_rsvp == status {
-                Span::styled(
-                    format!(" {label} "),
-                    Style::default()
-                        .fg(theme::MOCHA_CRUST)
-                        .bg(active_bg)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled(format!(" {label} "), theme::dim_style())
-            }
-        };
-        let mut rsvp_spans = vec![
-            Span::styled("RSVP: ", theme::muted_style()),
-            pill(RsvpStatus::Accepted, "Yes", theme::MOCHA_GREEN),
-            Span::raw(" "),
-            pill(RsvpStatus::Tentative, "Maybe", theme::MOCHA_PEACH),
-            Span::raw(" "),
-            pill(RsvpStatus::Declined, "No", theme::MOCHA_RED),
+        let mut rsvp_spans = vec![Span::styled("RSVP: ", theme::muted_style())];
+        let options = [
+            (
+                RsvpStatus::Accepted,
+                icons::CHECK,
+                "Yes",
+                "y",
+                theme::MOCHA_GREEN,
+            ),
+            (
+                RsvpStatus::Tentative,
+                icons::QUESTION,
+                "Maybe",
+                "m",
+                theme::MOCHA_YELLOW,
+            ),
+            (
+                RsvpStatus::Declined,
+                icons::CROSS,
+                "No",
+                "n",
+                theme::MOCHA_RED,
+            ),
         ];
+        for (idx, (status, icon, label, key, active_fg)) in options.iter().enumerate() {
+            if idx > 0 {
+                rsvp_spans.push(Span::raw(" "));
+            }
+            if ev.self_rsvp == *status {
+                rsvp_spans.push(Span::styled(
+                    icons::PILL_LEFT,
+                    Style::default().fg(theme::TINT_SELECTION_BG),
+                ));
+                rsvp_spans.push(Span::styled(
+                    format!("{icon} {label} ({key})"),
+                    Style::default()
+                        .fg(*active_fg)
+                        .bg(theme::TINT_SELECTION_BG)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                rsvp_spans.push(Span::styled(
+                    icons::PILL_RIGHT,
+                    Style::default().fg(theme::TINT_SELECTION_BG),
+                ));
+            } else {
+                rsvp_spans.push(Span::styled(
+                    format!("[{label} ({key})]"),
+                    Style::default().fg(theme::MOCHA_OVERLAY1),
+                ));
+            }
+        }
         if ev.self_rsvp == RsvpStatus::NeedsAction {
             rsvp_spans.push(Span::raw(" "));
             rsvp_spans.push(Span::styled(

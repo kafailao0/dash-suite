@@ -79,6 +79,7 @@ pub struct RenderContext<'a> {
     pub search_query: &'a str,
     pub toast: Option<&'a Toast>,
     pub calendar_api_tz: Option<Tz>,
+    pub cursor_visible: bool,
 }
 
 /// Output metrics returned by [`render_app`] for scroll clamping and cursor positioning.
@@ -147,6 +148,8 @@ where
         ctx.view,
         ctx.selected_date,
         ctx.seven_day_mode,
+        ctx.rows_per_hour,
+        ctx.schedule_cozy,
         ctx.today_work_location,
         ctx.syncing,
         ctx.spinner_tick,
@@ -180,6 +183,7 @@ where
                 working_hours: ctx.working_hours,
                 conflicting_by_date: ctx.conflicting_by_date,
                 move_overlay: ctx.move_overlay.as_ref(),
+                cursor_visible: ctx.cursor_visible,
             };
             output.grid_body_height = render_week_grid(slices[2], buf, &grid_props);
         }
@@ -192,6 +196,7 @@ where
                     seven_day_mode: ctx.seven_day_mode,
                     visible_events: ctx.visible_events,
                     selected_event_id: selected_id,
+                    cursor_visible: ctx.cursor_visible,
                 },
             );
         }
@@ -219,6 +224,7 @@ where
                     spinner_tick: ctx.spinner_tick,
                     search_query: ctx.search_query,
                     scroll: ctx.schedule_scroll,
+                    cursor_visible: ctx.cursor_visible,
                 },
             );
         }
@@ -235,6 +241,7 @@ where
         ctx.selected_event,
         is_selected_conflict,
         ctx.all_events,
+        ctx.cursor_visible,
         hyperlinks,
     );
 

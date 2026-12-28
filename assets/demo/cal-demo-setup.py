@@ -173,12 +173,9 @@ def build_year_summaries(year: int, mon: dt.date) -> dict[str, dict]:
 
 def build_demo_data(anchor_date: dt.date) -> tuple[dict, dict]:
     tz = ZoneInfo(TZ_NAME)
-    # Anchor the workweek (Mon..Fri) around anchor_date.
-    # If anchor_date falls on a weekend, use the upcoming Monday so Mon..Fri is active.
-    if anchor_date.weekday() >= 5:
-        mon = anchor_date + dt.timedelta(days=(7 - anchor_date.weekday()))
-    else:
-        mon = anchor_date - dt.timedelta(days=anchor_date.weekday())
+    # Anchor the workweek (Mon..Fri) to the same week as clamp_weekday_for_5day(anchor_date)
+    # so cal-dash always opens directly on the populated demo week, even on weekends.
+    mon = anchor_date - dt.timedelta(days=anchor_date.weekday())
 
     tue = mon + dt.timedelta(days=1)
     wed = mon + dt.timedelta(days=2)
@@ -207,7 +204,7 @@ def build_demo_data(anchor_date: dt.date) -> tuple[dict, dict]:
 
     events: list[dict] = []
 
-    # --- Working Locations (Mon..Fri) ---
+    # --- Working Locations (Mon..Fri + today if anchor falls on weekend) ---
     work_locs = [
         (mon, "Home", "Home"),
         (tue, "Downtown Office", {"Office": "Downtown Office"}),
@@ -215,6 +212,8 @@ def build_demo_data(anchor_date: dt.date) -> tuple[dict, dict]:
         (thu, "Home", "Home"),
         (fri, "Cafe", {"Custom": "Roastery Cafe"}),
     ]
+    if anchor_date not in {d for d, _, _ in work_locs}:
+        work_locs.insert(0, (anchor_date, "Home", "Home"))
     for idx, (d, label, wl) in enumerate(work_locs):
         events.append(
             make_event(

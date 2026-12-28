@@ -19,6 +19,7 @@ pub struct MonthGridProps<'a> {
     pub seven_day_mode: bool,
     pub visible_events: &'a [&'a CalendarEvent],
     pub selected_event_id: Option<&'a str>,
+    pub cursor_visible: bool,
 }
 
 /// Render the Month view into `area`.
@@ -154,6 +155,7 @@ pub fn render_month_grid(area: Rect, buf: &mut Buffer, props: &MonthGridProps<'_
                 props.selected_date,
                 props.visible_events,
                 props.selected_event_id,
+                props.cursor_visible,
             );
         }
 
@@ -182,6 +184,7 @@ fn render_day_cell(
     selected_date: NaiveDate,
     visible_events: &[&CalendarEvent],
     selected_event_id: Option<&str>,
+    cursor_visible: bool,
 ) {
     if rect.width == 0 || rect.height == 0 {
         return;
@@ -346,7 +349,15 @@ fn render_day_cell(
         let is_ev_selected = is_selected && selected_event_id == Some(ev.id.as_str());
         let style = month_event_style(ev, is_ev_selected, in_month);
 
-        let cursor = if is_ev_selected { "▶ " } else { " " };
+        let cursor = if is_ev_selected {
+            if cursor_visible {
+                "▶ "
+            } else {
+                "  "
+            }
+        } else {
+            " "
+        };
         let raw_text = if ev.event_type == "outOfOffice" {
             format!("{cursor}{} {}", icons::OOO, ev.summary)
         } else if ev.is_all_day_banner() {
@@ -507,6 +518,7 @@ mod tests {
                 seven_day_mode: false,
                 visible_events: &refs,
                 selected_event_id: Some("Standup"),
+                cursor_visible: true,
             },
         );
         let header: String = (0..area.width).map(|x| buf[(x, 0)].symbol()).collect();
@@ -524,6 +536,7 @@ mod tests {
                 seven_day_mode: true,
                 visible_events: &refs,
                 selected_event_id: Some("Standup"),
+                cursor_visible: true,
             },
         );
         let header7: String = (0..area.width).map(|x| buf7[(x, 0)].symbol()).collect();
