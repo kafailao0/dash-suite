@@ -138,7 +138,7 @@ Press `?` anytime for the full searchable Help modal.
 | `Enter` / `o` | Open Event Details popup (or drill Month→Day, Year→Month) |
 | `J` / `M` / `O` | Join Google Meet / Open Google Maps / Prioritized Link Picker (`gdocs-dash` / `drive-dash` / browser) |
 | `s` / `x` / `N` | Snooze upcoming banner 5m / Dismiss banner / Open `MeetingStartAlert` manually |
-| `R` / `L` / `?` / `Esc` (`Q`) | Force refresh / OAuth Login wizard / Help / Exit or Restart (`75`) |
+| `R` / `L` / `?` / `Esc` | Force refresh / OAuth Login wizard / Help / Exit or Restart (`75`) |
 
 ## License
 

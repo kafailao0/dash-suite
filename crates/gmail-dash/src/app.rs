@@ -11,6 +11,10 @@ use anyhow::Result;
 use crossterm::cursor::MoveTo;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
+use dash_ui::cross_dash::{
+    build_target_args, classify_cross_dash_url, resolve_sibling_binary, spawn_in_kmux_tab,
+    CrossDashTarget,
+};
 use dash_ui::focus::{should_sync_on_focus_gain, FocusState};
 use dash_ui::footer::{DynamicFooter, FooterModel, Toast};
 use dash_ui::modals::{
@@ -21,7 +25,7 @@ use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, copy_to_clipboard,
     delete_kitty_images, emit_kitty_placements, emit_osc8_overlay_with_cursor,
     encode_kitty_delete_all_data, encode_kitty_delete_placements, encode_kitty_image,
-    encode_kitty_transmit_png, enter_terminal, is_kitty, is_kmux_managed, query_terminal_cell_size,
+    encode_kitty_transmit_png, enter_terminal, is_kitty, query_terminal_cell_size,
     restore_terminal, set_notify_priority, set_pin_badge, set_pin_icon, set_tab_badge,
     set_window_title, HyperlinkRegistry, KittyPlacement,
 };
@@ -310,7 +314,7 @@ impl App {
             composer: ComposerState::new(),
             parsed_cache: HashMap::new(),
             help_modal: HelpModal::new(build_help_sections()),
-            exit_modal: ExitModal::default(),
+            exit_modal: ExitModal::for_app("gmail-dash"),
             discard_modal: DiscardModal::default(),
             link_picker: LinkPickerModal::default(),
             label_picker: LabelPickerModal::default(),
@@ -446,12 +450,17 @@ impl App {
         &mut self,
         terminal: &mut Terminal<B>,
         should_exit: Arc<AtomicBool>,
+        should_restart: Arc<AtomicBool>,
     ) -> Result<AppExit> {
         let tick_rate = Duration::from_millis(80);
 
         loop {
             if should_exit.load(Ordering::Relaxed) {
                 self.exit_requested = Some(AppExit::Quit);
+                break;
+            }
+            if should_restart.load(Ordering::Relaxed) {
+                self.exit_requested = Some(AppExit::Restart);
                 break;
             }
             if self.exit_requested.is_some() {
@@ -597,7 +606,7 @@ impl App {
                         if !self.offline
                             && self.poll_interval_secs > 0
                             && self.pending_syncs == 0
-                            && should_sync_on_focus_gain(self.last_sync_at, Duration::from_secs(15))
+                            && should_sync_on_focus_gain(self.last_sync_at, Duration::from_secs(60))
                         {
                             self.last_sync_at = Some(Instant::now());
                             self.spawn_incremental_or_full_sync();
@@ -1390,6 +1399,20 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn handle_key(&mut self, key: KeyEvent) {
+        // 0. ExitModal (handles 2nd Ctrl-c -> Quit cleanly) & global 1st Ctrl-c -> ExitModal
+        if self.exit_modal.open {
+            match self.exit_modal.handle_key(key) {
+                ExitAction::Quit => self.exit_requested = Some(AppExit::Quit),
+                ExitAction::Restart => self.exit_requested = Some(AppExit::Restart),
+                ExitAction::Cancel | ExitAction::None => {}
+            }
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.exit_modal.open();
+            return;
+        }
+
         // 1. Modals take top priority
         if self.help_modal.open {
             self.help_modal.handle_key(key);
@@ -1398,14 +1421,6 @@ impl App {
         if self.login_modal.open {
             let action = self.login_modal.handle_key(key);
             self.handle_login_modal_action(action);
-            return;
-        }
-        if self.exit_modal.open {
-            match self.exit_modal.handle_key(key) {
-                ExitAction::Quit => self.exit_requested = Some(AppExit::Quit),
-                ExitAction::Restart => self.exit_requested = Some(AppExit::Restart),
-                ExitAction::Cancel | ExitAction::None => {}
-            }
             return;
         }
         if self.discard_modal.open {
@@ -1442,24 +1457,9 @@ impl App {
         }
         if self.link_picker.open {
             match self.link_picker.handle_key(key) {
-                LinkPickerAction::Open(url) => {
-                    if is_google_calendar_url(&url)
-                        && self.open_in_cal_dash(Some(&url), None, false)
-                    {
-                        return;
-                    }
-                    self.open_link_in_browser(&url);
-                }
-                LinkPickerAction::OpenNewTab(url) => {
-                    if is_google_calendar_url(&url) && self.open_in_cal_dash(Some(&url), None, true)
-                    {
-                        return;
-                    }
-                    self.open_link_in_browser(&url);
-                }
-                LinkPickerAction::OpenInBrowser(url) => {
-                    self.open_link_in_browser(&url);
-                }
+                LinkPickerAction::Open(url) => self.dispatch_cross_dash_url(&url, false),
+                LinkPickerAction::OpenNewTab(url) => self.dispatch_cross_dash_url(&url, true),
+                LinkPickerAction::OpenInBrowser(url) => self.open_link_in_browser(&url),
                 LinkPickerAction::Copy(url) => {
                     self.footer.toast = Some(Toast::success(format!("Copied URL: {url}")));
                 }
@@ -2251,16 +2251,78 @@ impl App {
         }
     }
 
+    fn dispatch_cross_dash_url(&mut self, url: &str, new_tab: bool) {
+        let target = classify_cross_dash_url(url);
+        if let Some((bin_name, tab_title, args)) =
+            build_target_args(&target, self.paths.account.as_deref())
+        {
+            if self.launch_sibling_dash(bin_name, tab_title, &args, new_tab) {
+                return;
+            }
+        }
+        self.open_link_in_browser(url);
+    }
+
+    fn launch_sibling_dash(
+        &mut self,
+        bin_name: &str,
+        tab_title: &str,
+        args: &[String],
+        new_tab: bool,
+    ) -> bool {
+        let Some(bin) = resolve_sibling_binary(bin_name) else {
+            return false;
+        };
+
+        if new_tab && spawn_in_kmux_tab(tab_title, &bin, args) {
+            self.footer.toast = Some(Toast::success(format!(
+                "Opened in new kmux tab ({bin_name})"
+            )));
+            return true;
+        }
+
+        // In-place handoff: cleanly suspend gmail-dash TUI, run sibling dash, then restore.
+        self.clear_kitty_thread_images();
+        {
+            let mut stdout = io::stdout();
+            let _ = delete_kitty_images(&mut stdout);
+            let _ = restore_terminal();
+        }
+
+        let status_res = std::process::Command::new(&bin).args(args).status();
+
+        let _ = enter_terminal();
+        self.init_terminal_pin();
+        self.publish_badges(true);
+        self.needs_full_redraw = true;
+
+        match status_res {
+            Ok(st) if st.success() => {
+                self.footer.toast = Some(Toast::info(format!("Returned from {bin_name}")));
+                true
+            }
+            Ok(st) => {
+                self.footer.toast = Some(Toast::warning(format!(
+                    "{bin_name} exited with status {st}"
+                )));
+                true
+            }
+            Err(err) => {
+                self.footer.toast = Some(Toast::error(format!(
+                    "Failed to launch {} ({err})",
+                    bin.display()
+                )));
+                false
+            }
+        }
+    }
+
     fn open_in_cal_dash(
         &mut self,
         event_arg: Option<&str>,
         date_opt: Option<&str>,
         new_tab: bool,
     ) -> bool {
-        let Some(bin) = resolve_cal_dash_binary() else {
-            return false;
-        };
-
         let mut args: Vec<String> = Vec::new();
         if let Some(ref acct) = self.paths.account {
             args.push("--account".to_string());
@@ -2274,65 +2336,7 @@ impl App {
             args.push("--date".to_string());
             args.push(d.to_string());
         }
-
-        if new_tab && is_kmux_managed() {
-            let kmux_bin = resolve_kmux_binary();
-            let mut cmd = std::process::Command::new(&kmux_bin);
-            cmd.args([
-                "new-tab",
-                "--location",
-                "after",
-                "--title",
-                "cal-dash",
-                "--",
-            ])
-            .arg(&bin)
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-
-            if let Ok(st) = cmd.status() {
-                if st.success() {
-                    self.footer.toast = Some(Toast::success("Opened in new kmux tab (cal-dash)"));
-                    return true;
-                }
-            }
-        }
-
-        // In-place handoff: cleanly suspend gmail-dash TUI, run cal-dash, then restore.
-        self.clear_kitty_thread_images();
-        {
-            let mut stdout = io::stdout();
-            let _ = delete_kitty_images(&mut stdout);
-            let _ = restore_terminal();
-        }
-
-        let status_res = std::process::Command::new(&bin).args(&args).status();
-
-        let _ = enter_terminal();
-        self.init_terminal_pin();
-        self.publish_badges(true);
-        self.needs_full_redraw = true;
-
-        match status_res {
-            Ok(st) if st.success() => {
-                self.footer.toast = Some(Toast::info("Returned from cal-dash"));
-                true
-            }
-            Ok(st) => {
-                self.footer.toast =
-                    Some(Toast::warning(format!("cal-dash exited with status {st}")));
-                true
-            }
-            Err(err) => {
-                self.footer.toast = Some(Toast::error(format!(
-                    "Failed to launch {} ({err})",
-                    bin.display()
-                )));
-                false
-            }
-        }
+        self.launch_sibling_dash("cal-dash", "cal-dash", &args, new_tab)
     }
 
     fn handle_open_invite_in_cal_dash(&mut self, focused_parsed: &Option<ParsedMsgCache>) {
@@ -3940,62 +3944,15 @@ impl App {
 
 /// Return `true` if `raw` is a Google Calendar URL that can be opened in `cal-dash`.
 pub fn is_google_calendar_url(raw: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw.trim()) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host = host.to_ascii_lowercase();
-    if host == "calendar.google.com" {
-        return true;
-    }
-    if (host == "www.google.com" || host == "google.com")
-        && (parsed.path() == "/calendar" || parsed.path().starts_with("/calendar/"))
-    {
-        return true;
-    }
-    false
+    matches!(
+        classify_cross_dash_url(raw),
+        CrossDashTarget::CalDash { .. }
+    )
 }
 
 /// Locate the sibling `cal-dash` binary (same dir as current exe, `~/.local/bin`, or `$PATH`).
 pub fn resolve_cal_dash_binary() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("cal-dash");
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-        }
-    }
-    if let Some(home) = dirs::home_dir() {
-        let local_bin = home.join(".local").join("bin").join("cal-dash");
-        if local_bin.is_file() {
-            return Some(local_bin);
-        }
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("cal-dash");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn resolve_kmux_binary() -> PathBuf {
-    if let Some(home) = dirs::home_dir() {
-        let local_bin = home.join(".local").join("bin").join("kmux");
-        if local_bin.is_file() {
-            return local_bin;
-        }
-    }
-    PathBuf::from("kmux")
+    resolve_sibling_binary("cal-dash")
 }
 
 /// Cleanly restore terminal and clear OSC 1337 / `kmux` badges based on exit kind.

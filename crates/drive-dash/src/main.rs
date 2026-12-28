@@ -9,7 +9,9 @@ use clap::Parser;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use dash_auth::run_login_flow;
-use dash_ui::terminal::{enter_terminal, exec_self_restart, install_signal_handlers_with_restart};
+use dash_ui::terminal::{
+    enable_focus_change, enter_terminal, exec_self_restart, install_signal_handlers_with_restart,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -99,6 +101,7 @@ async fn real_main() -> Result<i32> {
 
     let signals = install_signal_handlers_with_restart()?;
     enter_terminal()?;
+    let _ = enable_focus_change(&mut io::stdout());
     let _ = execute!(io::stdout(), EnableMouseCapture);
 
     let backend = CrosstermBackend::new(io::stdout());

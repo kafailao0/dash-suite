@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::Utc;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use dash_ui::cross_dash::{
+    build_target_args, classify_cross_dash_url, resolve_sibling_binary, spawn_in_kmux_tab,
+};
 use dash_ui::focus::{should_sync_on_focus_gain, FocusState};
 use dash_ui::footer::{DynamicFooter, FooterModel, Toast};
 use dash_ui::modals::{
@@ -22,8 +25,9 @@ use dash_ui::modals::{
 };
 use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, copy_to_clipboard,
-    emit_osc8_overlay_with_cursor, run_external_editor, set_notify_priority, set_pin_badge,
-    set_pin_icon, set_tab_badge, set_window_title, HyperlinkRegistry,
+    emit_osc8_overlay_with_cursor, enter_terminal, restore_terminal, run_external_editor,
+    set_notify_priority, set_pin_badge, set_pin_icon, set_tab_badge, set_window_title,
+    HyperlinkRegistry,
 };
 use dash_ui::theme::{self, remap_buffer_to_latte, ThemeMode, ThemeWatcher};
 use dash_ui::vi_input::{ViAction, ViInput, ViMode};
@@ -64,7 +68,7 @@ pub const PIN_ICON_LIGHTBULB: &str = "\u{f0335}";
 /// Debounce interval before triggering a background sync after mutations finish.
 const SYNC_DEBOUNCE: Duration = Duration::from_millis(400);
 /// Minimum staleness before triggering an immediate sync on terminal FocusGained.
-const FOCUS_GAIN_MIN_STALE: Duration = Duration::from_secs(15);
+const FOCUS_GAIN_MIN_STALE: Duration = Duration::from_secs(120);
 /// Bounded wait timeout for flushing in-flight edits before exiting.
 const FLUSH_ON_EXIT_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -236,7 +240,7 @@ impl App {
             notes: Vec::new(),
             stream: StreamViewState::default(),
             help_modal: HelpModal::new(build_help_sections()),
-            exit_modal: ExitModal::default(),
+            exit_modal: ExitModal::for_app("keep-dash"),
             discard_modal: DiscardModal::default(),
             link_picker: LinkPickerModal::default(),
             color_picker: ColorPickerModal::default(),
@@ -328,12 +332,17 @@ impl App {
         &mut self,
         terminal: &mut Terminal<B>,
         should_exit: Arc<AtomicBool>,
+        should_restart: Arc<AtomicBool>,
     ) -> Result<AppExit> {
         let tick_rate = Duration::from_millis(80);
 
         loop {
             if should_exit.load(Ordering::Relaxed) {
                 self.exit_requested = Some(AppExit::Quit);
+                break;
+            }
+            if should_restart.load(Ordering::Relaxed) {
+                self.exit_requested = Some(AppExit::Restart);
                 break;
             }
             if self.exit_requested.is_some() {
@@ -356,8 +365,7 @@ impl App {
             // Focus-aware adaptive periodic background refresh (disabled when poll_interval_secs == 0)
             if self.poll_interval_secs > 0 {
                 let focused_active = Duration::from_secs(self.poll_interval_secs);
-                let unfocused_idle =
-                    Duration::from_secs(self.poll_interval_secs.saturating_mul(5).max(300));
+                let unfocused_idle = Duration::from_secs(7200u64.max(self.poll_interval_secs));
                 let interval = self.focus.sync_interval(focused_active, unfocused_idle);
                 if self.last_auto_sync.elapsed() >= interval
                     && self.authenticated
@@ -1276,19 +1284,33 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn handle_key(&mut self, key: KeyEvent) {
-        // Ctrl-c always prompts/exits cleanly
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.exit_modal.open();
-            return;
-        }
-
-        // 1. Floating modals (highest priority)
+        // 1. ExitModal first so a 2nd Ctrl-c confirms Quit via ExitModal::handle_key
         if self.exit_modal.open {
             match self.exit_modal.handle_key(key) {
                 ExitAction::Quit => self.exit_requested = Some(AppExit::Quit),
                 ExitAction::Restart => self.exit_requested = Some(AppExit::Restart),
                 ExitAction::Cancel | ExitAction::None => {}
             }
+            return;
+        }
+
+        // Ctrl-c cancels active inline edit if editing, otherwise opens ExitModal
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if self.stream.inline_edit.is_some() && !self.discard_modal.open {
+                let dirty = self
+                    .stream
+                    .inline_edit
+                    .as_ref()
+                    .is_some_and(InlineEdit::is_dirty);
+                if dirty {
+                    self.discard_modal
+                        .open_with_message("Discard unsaved changes?");
+                } else {
+                    self.stream.inline_edit = None;
+                }
+                return;
+            }
+            self.exit_modal.open();
             return;
         }
 
@@ -1351,21 +1373,9 @@ impl App {
 
         if self.link_picker.open {
             match self.link_picker.handle_key(key) {
-                LinkPickerAction::Open(url)
-                | LinkPickerAction::OpenInBrowser(url)
-                | LinkPickerAction::OpenNewTab(url) => {
-                    match open_url(&url, self.config.open_command.as_deref()) {
-                        OpenUrlStatus::Opened { command } => {
-                            self.footer.toast =
-                                Some(Toast::info(format!("Opened link via {command}")));
-                        }
-                        OpenUrlStatus::Fallback { url, .. } => {
-                            let _ = copy_to_clipboard(&url);
-                            self.footer.toast =
-                                Some(Toast::warning("No browser opener; copied URL to clipboard"));
-                        }
-                    }
-                }
+                LinkPickerAction::Open(url) => self.dispatch_cross_dash_url(&url, false),
+                LinkPickerAction::OpenNewTab(url) => self.dispatch_cross_dash_url(&url, true),
+                LinkPickerAction::OpenInBrowser(url) => self.open_link_in_browser(&url),
                 LinkPickerAction::Copy(_) => {
                     self.footer.toast = Some(Toast::success("Copied link to clipboard"));
                 }
@@ -1925,9 +1935,6 @@ impl App {
                 } else {
                     self.exit_modal.open();
                 }
-            }
-            KeyCode::Char('q') => {
-                self.exit_modal.open();
             }
             _ => {}
         }
@@ -2713,6 +2720,59 @@ impl App {
                             .map(Some)
                     },
                 );
+            }
+        }
+    }
+
+    fn open_link_in_browser(&mut self, url: &str) {
+        match open_url(url, self.config.open_command.as_deref()) {
+            OpenUrlStatus::Opened { command } => {
+                self.footer.toast = Some(Toast::info(format!("Opened link via {command}")));
+            }
+            OpenUrlStatus::Fallback { url, .. } => {
+                let _ = copy_to_clipboard(&url);
+                self.footer.toast =
+                    Some(Toast::warning("No browser opener; copied URL to clipboard"));
+            }
+        }
+    }
+
+    fn dispatch_cross_dash_url(&mut self, url: &str, new_tab: bool) {
+        let target = classify_cross_dash_url(url);
+        let Some((bin_name, tab_title, args)) = build_target_args(&target, None) else {
+            self.open_link_in_browser(url);
+            return;
+        };
+        let Some(bin) = resolve_sibling_binary(bin_name) else {
+            self.open_link_in_browser(url);
+            return;
+        };
+
+        if new_tab && spawn_in_kmux_tab(tab_title, &bin, &args) {
+            self.footer.toast = Some(Toast::success(format!(
+                "Opened in new kmux tab ({bin_name})"
+            )));
+            return;
+        }
+
+        let _ = restore_terminal();
+        let status_res = std::process::Command::new(&bin).args(&args).status();
+        let _ = enter_terminal();
+        self.init_terminal_pin();
+        self.publish_badges(true);
+        self.needs_full_redraw = true;
+
+        match status_res {
+            Ok(st) if st.success() => {
+                self.footer.toast = Some(Toast::info(format!("Returned from {bin_name}")));
+            }
+            Ok(st) => {
+                self.footer.toast = Some(Toast::warning(format!(
+                    "{bin_name} exited with status {st}"
+                )));
+            }
+            Err(_) => {
+                self.open_link_in_browser(url);
             }
         }
     }

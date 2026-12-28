@@ -1,64 +1,18 @@
-//! Cross-dash URL routing (`gdocs-dash`, `drive-dash`, browser), priority event link extraction
+//! Cross-dash URL routing (delegated to `dash_ui::cross_dash`), priority event link extraction
 //! for `O` `LinkPickerModal`, and Google Calendar `--event` URL/`eid` base64 decoding.
 
 use std::collections::HashSet;
-use std::env;
-use std::path::PathBuf;
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
+pub use dash_ui::cross_dash::{
+    build_target_args, classify_cross_dash_url, resolve_sibling_binary, spawn_in_kmux_tab,
+    CrossDashTarget,
+};
 use dash_ui::modals::{LinkItem, LinkPickerModal};
 use url::Url;
 
 use crate::models::CalendarEvent;
-
-/// Routing target for opening a URL from `cal-dash`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CrossDashTarget {
-    GdocsDash(String),
-    DriveDash(String),
-    Browser(String),
-}
-
-/// Classify a URL for sibling `dash-suite` handoff (`gdocs-dash` for Docs/Sheets,
-/// `drive-dash` for Drive, browser for everything else).
-pub fn classify_cross_dash_url(url: &str) -> CrossDashTarget {
-    let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://docs.google.com/document/d/")
-        || lower.starts_with("https://docs.google.com/spreadsheets/d/")
-        || lower.starts_with("https://docs.google.com/document/u/")
-        || lower.starts_with("https://docs.google.com/spreadsheets/u/")
-    {
-        return CrossDashTarget::GdocsDash(trimmed.to_string());
-    }
-    if lower.starts_with("https://drive.google.com/") {
-        return CrossDashTarget::DriveDash(trimmed.to_string());
-    }
-    CrossDashTarget::Browser(trimmed.to_string())
-}
-
-/// Resolve a sibling `dash-suite` binary (`gdocs-dash`, `drive-dash`, etc.) by checking
-/// the directory containing the current executable first, then `$PATH`.
-pub fn resolve_sibling_binary(bin_name: &str) -> Option<PathBuf> {
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(bin_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            let candidate = dir.join(bin_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
 
 /// Decode a CLI `--event` argument accepting:
 /// - Raw Google Calendar event ID
@@ -197,19 +151,19 @@ mod tests {
     fn classify_cross_dash_url_routes_docs_sheets_drive_and_browser() {
         assert!(matches!(
             classify_cross_dash_url("https://docs.google.com/document/d/abc123/edit"),
-            CrossDashTarget::GdocsDash(_)
+            CrossDashTarget::GdocsDash { .. }
         ));
         assert!(matches!(
             classify_cross_dash_url("https://docs.google.com/spreadsheets/d/xyz/edit#gid=0"),
-            CrossDashTarget::GdocsDash(_)
+            CrossDashTarget::GdocsDash { .. }
         ));
         assert!(matches!(
             classify_cross_dash_url("https://drive.google.com/file/d/123/view"),
-            CrossDashTarget::DriveDash(_)
+            CrossDashTarget::DriveDash { .. }
         ));
         assert!(matches!(
             classify_cross_dash_url("https://meet.google.com/abc-defg-hij"),
-            CrossDashTarget::Browser(_)
+            CrossDashTarget::Browser { .. }
         ));
     }
 

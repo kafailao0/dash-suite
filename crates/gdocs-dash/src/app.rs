@@ -22,6 +22,10 @@ use dash_auth::{
     expand_tilde, save_client_credentials_from_json, save_client_credentials_from_pair,
     start_login_session, ClientCredentials, TokenManager,
 };
+use dash_ui::cross_dash::{
+    build_target_args, classify_cross_dash_url, resolve_sibling_binary, spawn_in_kmux_tab,
+    CrossDashTarget,
+};
 use dash_ui::focus::FocusState;
 use dash_ui::footer::{DynamicFooter, FooterModel, KeyHint, Toast};
 use dash_ui::modals::{
@@ -372,6 +376,7 @@ pub struct App {
     pending_external_editor: Option<PendingExternalEditor>,
     pending_external_sheet_editor: Option<PendingExternalSheetEditor>,
     pending_external_after_load: Option<String>,
+    pending_cross_dash: Option<(String, PathBuf, Vec<String>, String)>,
     conflict_modal: ConflictModal,
     api_error_modal: ApiErrorModal,
     discard_modal: DiscardModal,
@@ -524,6 +529,7 @@ impl App {
             pending_external_editor: None,
             pending_external_sheet_editor: None,
             pending_external_after_load: None,
+            pending_cross_dash: None,
             conflict_modal: ConflictModal::default(),
             api_error_modal: ApiErrorModal::default(),
             discard_modal: DiscardModal::default(),
@@ -538,7 +544,7 @@ impl App {
             link_picker: LinkPickerModal::default(),
             login_modal: LoginModal::default(),
             help_modal: HelpModal::new(dashboard_help_sections()),
-            exit_modal: ExitModal::with_title(" Exit gdocs-dash "),
+            exit_modal: ExitModal::for_app("gdocs-dash"),
             footer: FooterModel::default(),
             hyperlinks: HyperlinkRegistry::new(),
             theme_watcher: ThemeWatcher::new(),
@@ -625,6 +631,9 @@ impl App {
             if let Some(sheet_ext) = self.pending_external_sheet_editor.take() {
                 self.run_external_sheet_editor_roundtrip(terminal, sheet_ext)
                     .await;
+            }
+            if let Some((bin_name, bin_path, args, fallback_url)) = self.pending_cross_dash.take() {
+                self.run_cross_dash_handoff(terminal, &bin_name, &bin_path, &args, &fallback_url);
             }
 
             self.draw(terminal)?;
@@ -2869,6 +2878,21 @@ impl App {
                 return;
             }
         }
+        let cross = classify_cross_dash_url(url);
+        if matches!(
+            cross,
+            CrossDashTarget::CalDash { .. } | CrossDashTarget::DriveDash { .. }
+        ) {
+            if let Some((bin_name, _tab_title, args)) =
+                build_target_args(&cross, self.paths.account.as_deref())
+            {
+                if let Some(bin_path) = resolve_sibling_binary(bin_name) {
+                    self.pending_cross_dash =
+                        Some((bin_name.to_string(), bin_path, args, url.to_string()));
+                    return;
+                }
+            }
+        }
         self.open_in_browser(url);
     }
 
@@ -2890,7 +2914,102 @@ impl App {
                 return;
             }
         }
+        let cross = classify_cross_dash_url(url);
+        if matches!(
+            cross,
+            CrossDashTarget::CalDash { .. } | CrossDashTarget::DriveDash { .. }
+        ) {
+            if let Some((bin_name, tab_title, args)) =
+                build_target_args(&cross, self.paths.account.as_deref())
+            {
+                if let Some(bin_path) = resolve_sibling_binary(bin_name) {
+                    if spawn_in_kmux_tab(tab_title, &bin_path, &args) {
+                        self.toast_success(format!("Opened in new kmux tab ({bin_name})"));
+                        return;
+                    }
+                    self.pending_cross_dash =
+                        Some((bin_name.to_string(), bin_path, args, url.to_string()));
+                    return;
+                }
+            }
+        }
         self.open_in_browser(url);
+    }
+
+    fn run_cross_dash_handoff(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        bin_name: &str,
+        bin_path: &std::path::Path,
+        args: &[String],
+        fallback_url: &str,
+    ) {
+        let kitty_kbd = is_kitty();
+        {
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(b"\x1b[0 q\x1b]112\x07");
+            let _ = delete_kitty_images(&mut stdout);
+            if kitty_kbd {
+                let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
+            }
+            let _ = crossterm::execute!(
+                stdout,
+                DisableBracketedPaste,
+                DisableFocusChange,
+                DisableMouseCapture,
+                LeaveAlternateScreen
+            );
+            let _ = disable_raw_mode();
+            let _ = stdout.flush();
+        }
+        self.last_cursor_appearance = CursorAppearance::Default;
+
+        let status_res = std::process::Command::new(bin_path)
+            .args(args)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status();
+
+        {
+            let mut stdout = io::stdout();
+            let _ = enable_raw_mode();
+            let _ = crossterm::execute!(
+                stdout,
+                EnterAlternateScreen,
+                EnableMouseCapture,
+                EnableBracketedPaste,
+                EnableFocusChange
+            );
+            if kitty_kbd {
+                let _ = crossterm::execute!(
+                    stdout,
+                    PushKeyboardEnhancementFlags(
+                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    )
+                );
+            }
+            let _ = set_window_title(&mut stdout, "gdocs-dash");
+            let _ = set_pin_icon(&mut stdout, PIN_ICON_GDOCS);
+            let _ = stdout.flush();
+        }
+        for img in self.loaded_images.values_mut() {
+            img.transmitted = false;
+            img.virtual_placement = None;
+        }
+        let _ = terminal.clear();
+
+        match status_res {
+            Ok(st) if st.success() => {
+                self.toast_info(format!("Returned from {bin_name}"));
+            }
+            Ok(st) => {
+                self.toast_warning(format!("{bin_name} exited with status {st}"));
+            }
+            Err(_) => {
+                self.open_in_browser(fallback_url);
+            }
+        }
     }
 
     fn submit_comment_mutation(&mut self, kind: CommentModalKind, content: String) {

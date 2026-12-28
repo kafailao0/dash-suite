@@ -6,7 +6,9 @@ use std::process;
 
 use anyhow::Result;
 use clap::Parser;
-use dash_ui::terminal::{enter_terminal, install_signal_handlers};
+use dash_ui::terminal::{
+    enable_focus_change, enter_terminal, exec_self_restart, install_signal_handlers_with_restart,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -112,8 +114,9 @@ async fn real_main() -> Result<i32> {
         return Ok(0);
     }
 
-    let should_exit = install_signal_handlers()?;
+    let signals = install_signal_handlers_with_restart()?;
     enter_terminal()?;
+    let _ = enable_focus_change(&mut io::stdout());
 
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -127,10 +130,16 @@ async fn real_main() -> Result<i32> {
             cli.offline,
             cli.poll_interval,
         )?;
-        app.run(&mut terminal, should_exit).await
+        app.run(&mut terminal, signals.should_exit, signals.should_restart)
+            .await
     };
 
     match run_result {
+        Ok(AppExit::Restart) => {
+            cleanup_terminal_on_exit(AppExit::Restart);
+            let _ = exec_self_restart();
+            Ok(exit_code_for(AppExit::Restart))
+        }
         Ok(exit) => {
             cleanup_terminal_on_exit(exit);
             Ok(exit_code_for(exit))

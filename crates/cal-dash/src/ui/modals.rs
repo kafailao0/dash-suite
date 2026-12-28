@@ -1626,7 +1626,7 @@ pub fn build_help_modal() -> HelpModal {
                 HelpEntry::new("R", "Force refresh calendar & year overview from Google"),
                 HelpEntry::new("L", "Open Google OAuth Sign-In wizard"),
                 HelpEntry::new("?", "Toggle this Help modal"),
-                HelpEntry::new("Esc / Q", "Open Exit / Restart modal"),
+                HelpEntry::new("Esc", "Open Exit / Restart modal"),
             ],
         ),
     ])

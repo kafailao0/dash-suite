@@ -19,11 +19,14 @@ use dash_auth::{
     expand_tilde, save_client_credentials_from_json, save_client_credentials_from_pair,
     start_login_session, ClientCredentials, TokenManager, SCOPE_DRIVE,
 };
-use dash_ui::focus::FocusState;
+use dash_ui::cross_dash::{
+    build_target_args, classify_cross_dash_url, resolve_sibling_binary, spawn_in_kmux_tab,
+};
+use dash_ui::focus::{should_sync_on_focus_gain, FocusState};
 use dash_ui::footer::{DynamicFooter, FooterModel, KeyHint, Toast};
 use dash_ui::modals::{
-    open_url, ExitAction, ExitModal, HelpEntry, HelpModal, HelpSection, OpenUrlStatus,
-    EXIT_CODE_RESTART,
+    open_url, ExitAction, ExitModal, HelpEntry, HelpModal, HelpSection, LinkItem, LinkPickerAction,
+    LinkPickerModal, OpenUrlStatus, EXIT_CODE_RESTART,
 };
 use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, compute_image_cell_size,
@@ -284,6 +287,7 @@ pub struct App {
     inspector_modal: InspectorModal,
     sharing_modal: SharingModal,
     viewer_modal: ViewerModal,
+    link_picker: LinkPickerModal,
     tasks_modal: TasksModal,
     confirm_modal: ConfirmModal,
     login_modal: LoginModal,
@@ -388,11 +392,12 @@ impl App {
             inspector_modal: InspectorModal::default(),
             sharing_modal: SharingModal::default(),
             viewer_modal: ViewerModal::default(),
+            link_picker: LinkPickerModal::default(),
             tasks_modal: TasksModal::default(),
             confirm_modal: ConfirmModal::default(),
             login_modal: LoginModal::default(),
             help_modal: HelpModal::new(build_help_sections()),
-            exit_modal: ExitModal::default(),
+            exit_modal: ExitModal::for_app("drive-dash"),
             tx,
             rx,
             login_task: None,
@@ -490,18 +495,17 @@ impl App {
     }
 
     fn on_tick(&mut self) {
+        self.focus.tick();
         self.footer.tick_spinner();
         self.footer.prune_expired_toast();
         self.login_modal.tick();
         let _ = self.theme_watcher.poll();
 
-        // Periodic background refresh of active folder when focused and online
-        if !self.offline
-            && self.api.is_some()
-            && self.poll_interval_secs > 0
-            && self.focus.is_focused
-        {
-            let interval = Duration::from_secs(self.poll_interval_secs);
+        // Focus-aware adaptive periodic background refresh of active folder
+        if !self.offline && self.api.is_some() && self.poll_interval_secs > 0 {
+            let focused_active = Duration::from_secs(self.poll_interval_secs);
+            let unfocused_idle = Duration::from_secs(self.poll_interval_secs.saturating_mul(5));
+            let interval = self.focus.sync_interval(focused_active, unfocused_idle);
             if self.last_sync_at.is_some_and(|t| t.elapsed() >= interval) && !self.any_modal_open()
             {
                 self.fetch_current_folder(false);
@@ -546,6 +550,7 @@ impl App {
             || self.inspector_modal.open
             || self.sharing_modal.open
             || self.viewer_modal.open
+            || self.link_picker.open
             || self.tasks_modal.open
             || self.confirm_modal.open
             || self.login_modal.open
@@ -908,6 +913,9 @@ impl App {
             if self.login_modal.open {
                 cursor_pos = self.login_modal.render(area, buf, &mut self.hyperlinks);
             }
+            if self.link_picker.open {
+                self.link_picker.render(area, buf);
+            }
             if self.help_modal.open {
                 self.help_modal.render(area, buf);
             }
@@ -1032,9 +1040,9 @@ impl App {
         match ev {
             Event::FocusGained => {
                 self.focus.on_focus_gained();
-                if self
-                    .last_sync_at
-                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
+                if !self.offline
+                    && self.api.is_some()
+                    && should_sync_on_focus_gain(self.last_sync_at, Duration::from_secs(60))
                 {
                     self.fetch_current_folder(false);
                 }
@@ -1045,10 +1053,12 @@ impl App {
                 Ok(None)
             }
             Event::Paste(text) => {
+                self.focus.on_key_interaction();
                 self.handle_paste(&text);
                 Ok(None)
             }
             Event::Mouse(mouse) => {
+                self.focus.on_key_interaction();
                 self.handle_mouse(mouse);
                 Ok(None)
             }
@@ -1056,6 +1066,7 @@ impl App {
                 if key.kind == KeyEventKind::Release {
                     return Ok(None);
                 }
+                self.focus.on_key_interaction();
                 self.handle_key(key, terminal).await
             }
             _ => Ok(None),
@@ -1129,16 +1140,7 @@ impl App {
         key: KeyEvent,
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     ) -> Result<Option<AppExit>> {
-        // Global Ctrl-c -> Exit modal (or quit if already in Exit modal)
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            if self.exit_modal.open {
-                return Ok(Some(AppExit::Quit));
-            }
-            self.exit_modal.open();
-            return Ok(None);
-        }
-
-        // Route to active floating modal first
+        // Route ExitModal first so a 2nd Ctrl-c confirms Quit via ExitModal::handle_key
         if self.exit_modal.open {
             return match self.exit_modal.handle_key(key) {
                 ExitAction::Quit => Ok(Some(AppExit::Quit)),
@@ -1146,8 +1148,31 @@ impl App {
                 _ => Ok(None),
             };
         }
+        // Global 1st Ctrl-c -> ExitModal
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.exit_modal.open();
+            return Ok(None);
+        }
         if self.help_modal.open {
             self.help_modal.handle_key(key);
+            return Ok(None);
+        }
+        if self.link_picker.open {
+            match self.link_picker.handle_key(key) {
+                LinkPickerAction::Open(url) => {
+                    self.dispatch_cross_dash_url(&url, false, terminal)?;
+                }
+                LinkPickerAction::OpenNewTab(url) => {
+                    self.dispatch_cross_dash_url(&url, true, terminal)?;
+                }
+                LinkPickerAction::OpenInBrowser(url) => {
+                    self.open_url_in_browser(&url);
+                }
+                LinkPickerAction::Copy(_) => {
+                    self.footer.toast = Some(Toast::success("Copied URL to clipboard"));
+                }
+                LinkPickerAction::Close | LinkPickerAction::None => {}
+            }
             return Ok(None);
         }
         if self.login_modal.open {
@@ -1244,6 +1269,7 @@ impl App {
                     }
                 }
                 ViewerAction::Download => self.start_download_flow(),
+                ViewerAction::OpenLinks => self.open_viewer_link_picker(),
                 ViewerAction::OpenBrowser => {
                     if let Some(item) = self.current_item() {
                         self.open_in_browser(&item);
@@ -1793,6 +1819,97 @@ impl App {
     fn can_create_in_current_folder(&self) -> bool {
         let fid = self.active_tab().current_folder_id();
         fid == ROOT_MY_DRIVE_ID || !fid.starts_with("__")
+    }
+
+    fn open_viewer_link_picker(&mut self) {
+        let mut osc8_links: Vec<LinkItem> = Vec::new();
+        if let Some(item) = self.current_item() {
+            osc8_links.push(LinkItem::new(item.name.clone(), item.browser_url()));
+        }
+        let body = self.viewer_modal.lines.join("\n");
+        let links = LinkPickerModal::extract_links(&body, &osc8_links);
+        if links.is_empty() {
+            self.footer.toast = Some(Toast::info("No links found in viewer"));
+        } else {
+            self.link_picker.open_with_links(links);
+        }
+    }
+
+    fn open_url_in_browser(&mut self, url: &str) {
+        match open_url(url, self.config.open_command.as_deref()) {
+            OpenUrlStatus::Opened { command } => {
+                self.footer.toast = Some(Toast::info(format!("Opened link via {command}")));
+            }
+            OpenUrlStatus::Fallback { url, .. } => {
+                let _ = copy_to_clipboard(&url);
+                self.footer.toast = Some(Toast::warning(format!(
+                    "No browser opener; copied URL: {url}"
+                )));
+            }
+        }
+    }
+
+    fn dispatch_cross_dash_url(
+        &mut self,
+        url: &str,
+        new_tab: bool,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    ) -> Result<()> {
+        let target = classify_cross_dash_url(url);
+        let Some((bin_name, tab_title, args)) =
+            build_target_args(&target, self.paths.account.as_deref())
+        else {
+            self.open_url_in_browser(url);
+            return Ok(());
+        };
+        let Some(bin) = resolve_sibling_binary(bin_name) else {
+            self.open_url_in_browser(url);
+            return Ok(());
+        };
+
+        if new_tab && spawn_in_kmux_tab(tab_title, &bin, &args) {
+            self.footer.toast = Some(Toast::success(format!(
+                "Opened in new kmux tab ({bin_name})"
+            )));
+            return Ok(());
+        }
+
+        // Suspend drive-dash TUI cleanly before handing terminal over to sibling dash
+        {
+            let mut stdout = io::stdout();
+            let _ = delete_kitty_images(&mut stdout);
+            let _ = execute!(stdout, DisableMouseCapture);
+            let _ = restore_terminal();
+            self.kitty_transmitted.clear();
+            self.kitty_has_placement = false;
+        }
+
+        let status_res = std::process::Command::new(&bin).args(&args).status();
+
+        // Restore drive-dash TUI cleanly after sibling dash exits
+        enter_terminal()?;
+        {
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, EnableMouseCapture);
+            let _ = set_window_title(&mut stdout, "drive-dash");
+            let _ = set_pin_icon(&mut stdout, PIN_ICON_DRIVE);
+        }
+        terminal.clear()?;
+
+        match status_res {
+            Ok(st) if st.success() => {
+                self.footer.toast = Some(Toast::info(format!("Returned from {bin_name}")));
+            }
+            Ok(st) => {
+                self.footer.toast = Some(Toast::warning(format!(
+                    "{bin_name} exited with status {st}"
+                )));
+            }
+            Err(_) => {
+                self.open_url_in_browser(url);
+            }
+        }
+        Ok(())
     }
 
     fn open_in_browser(&mut self, item: &DriveItem) {
@@ -3665,7 +3782,7 @@ fn build_help_sections() -> Vec<HelpSection> {
                 ),
                 HelpEntry::new(
                     "O",
-                    "Open Doc/Sheet in new kmux tab (fallback: in-place), or open other files in browser",
+                    "Open Doc/Sheet in new kmux tab (or Link Picker inside File Viewer)",
                 ),
                 HelpEntry::new("B", "Open highlighted item in browser"),
                 HelpEntry::new("gg / G", "Jump to top / bottom of current list"),
@@ -3720,7 +3837,10 @@ fn build_help_sections() -> Vec<HelpSection> {
                     "Toggle select / Visual range / Select all",
                 ),
                 HelpEntry::new("f / /", "Live local filter / Global Google Drive search"),
-                HelpEntry::new("S / ,", "Open sort menu (Name, Modified, Size, Type, Reverse)"),
+                HelpEntry::new(
+                    "S / ,",
+                    "Open sort menu (Name, Modified, Size, Type, Reverse)",
+                ),
                 HelpEntry::new(
                     "i / P",
                     "File Inspector modal / Sharing & Permissions modal",

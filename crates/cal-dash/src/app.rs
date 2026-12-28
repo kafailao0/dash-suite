@@ -53,8 +53,8 @@ use crate::nl_command::{
 };
 use crate::notifications::{NotificationState, TerminalBadgeController};
 use crate::routing::{
-    classify_cross_dash_url, collect_event_links, parse_event_cli_arg, resolve_sibling_binary,
-    CrossDashTarget,
+    build_target_args, classify_cross_dash_url, collect_event_links, parse_event_cli_arg,
+    resolve_sibling_binary, spawn_in_kmux_tab, CrossDashTarget,
 };
 use crate::ui::forms::{
     DeleteConfirmAction, DeleteConfirmModal, EventFormAction, EventFormModal, MoveConfirmAction,
@@ -423,7 +423,7 @@ impl App {
             login_manual_tx: None,
             login_task: None,
             help_modal: build_help_modal(),
-            exit_modal: ExitModal::with_title(" Exit cal-dash "),
+            exit_modal: ExitModal::for_app("cal-dash"),
             hyperlinks: HyperlinkRegistry::new(),
             theme_watcher: ThemeWatcher::new(),
         };
@@ -2509,17 +2509,20 @@ impl App {
 
     async fn handle_key(&mut self, key: KeyEvent) -> Option<AppExit> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
-            return Some(AppExit::Quit);
-        }
 
-        // 1. ExitModal
+        // 1. ExitModal first (handles 2nd Ctrl-c -> Quit via ExitModal::handle_key)
         if self.exit_modal.open {
             match self.exit_modal.handle_key(key) {
                 ExitAction::Quit => return Some(AppExit::Quit),
                 ExitAction::Restart => return Some(AppExit::Restart),
                 ExitAction::Cancel | ExitAction::None => return None,
             }
+        }
+
+        // Global 1st Ctrl-c -> open ExitModal
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.exit_modal.open();
+            return None;
         }
 
         // 2. HelpModal
@@ -2847,7 +2850,6 @@ impl App {
                 }
             }
             KeyCode::Char('q') => self.quick_command.open(),
-            KeyCode::Char('Q') => self.exit_modal.open(),
             KeyCode::Char('/') => self.search_active = true,
             KeyCode::Char('v') => self.view_picker.open_with_current(self.state.view),
             KeyCode::Char('z') => {
@@ -3561,50 +3563,41 @@ impl App {
             self.open_external_url(url);
             return;
         }
-        match classify_cross_dash_url(url) {
-            CrossDashTarget::GdocsDash(target_url) => {
-                self.launch_sibling_dash("gdocs-dash", &target_url, new_tab);
-            }
-            CrossDashTarget::DriveDash(target_url) => {
-                self.launch_sibling_dash("drive-dash", &target_url, new_tab);
-            }
-            CrossDashTarget::Browser(target_url) => {
-                self.open_external_url(&target_url);
-            }
-        }
-    }
-
-    fn launch_sibling_dash(&mut self, bin_name: &str, url: &str, new_tab: bool) {
-        let Some(bin_path) = resolve_sibling_binary(bin_name) else {
-            self.open_external_url(url);
-            return;
-        };
-
-        let mut args: Vec<String> = Vec::new();
-        if let Some(ref acct) = self.paths.account {
-            args.push("--account".to_string());
-            args.push(acct.clone());
-        }
-        args.push("--open".to_string());
-        args.push(url.to_string());
-
-        if new_tab && is_kmux_managed() {
-            let status = std::process::Command::new("kmux")
-                .args(["new-tab", "--location", "after", "--title", bin_name, "--"])
-                .arg(&bin_path)
-                .args(&args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-            if status.is_ok_and(|s| s.success()) {
-                self.toast = Some(Toast::success(format!("Opened in new {bin_name} tab")));
+        let target = classify_cross_dash_url(url);
+        if matches!(
+            target,
+            CrossDashTarget::GdocsDash { .. } | CrossDashTarget::DriveDash { .. }
+        ) {
+            if let Some((bin_name, tab_title, args)) =
+                build_target_args(&target, self.paths.account.as_deref())
+            {
+                self.launch_sibling_dash(bin_name, tab_title, &args, url, new_tab);
                 return;
             }
         }
+        self.open_external_url(url);
+    }
+
+    fn launch_sibling_dash(
+        &mut self,
+        bin_name: &str,
+        tab_title: &str,
+        args: &[String],
+        fallback_url: &str,
+        new_tab: bool,
+    ) {
+        let Some(bin_path) = resolve_sibling_binary(bin_name) else {
+            self.open_external_url(fallback_url);
+            return;
+        };
+
+        if new_tab && spawn_in_kmux_tab(tab_title, &bin_path, args) {
+            self.toast = Some(Toast::success(format!("Opened in new {bin_name} tab")));
+            return;
+        }
 
         let _ = restore_terminal();
-        let status_res = std::process::Command::new(&bin_path).args(&args).status();
+        let status_res = std::process::Command::new(&bin_path).args(args).status();
         let _ = enter_terminal();
         {
             let mut stdout = io::stdout();
@@ -3623,7 +3616,7 @@ impl App {
                 self.toast = Some(Toast::warning(format!("{bin_name} exited with {st}")));
             }
             Err(_) => {
-                self.open_external_url(url);
+                self.open_external_url(fallback_url);
             }
         }
     }

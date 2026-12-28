@@ -1541,6 +1541,7 @@ pub enum ViewerAction {
     Close,
     EditExternal,
     Download,
+    OpenLinks,
     OpenBrowser,
 }
 
@@ -1618,7 +1619,8 @@ impl ViewerModal {
                 self.open = false;
                 ViewerAction::Download
             }
-            KeyCode::Char('O') => ViewerAction::OpenBrowser,
+            KeyCode::Char('O') => ViewerAction::OpenLinks,
+            KeyCode::Char('B') => ViewerAction::OpenBrowser,
             _ => ViewerAction::None,
         }
     }
@@ -1673,7 +1675,7 @@ impl ViewerModal {
             inner.x + 1,
             hy,
             &Line::from(Span::styled(
-                "j/k Scroll  Ctrl-d/u Page  e Edit in $EDITOR  s Download  O Browser  Esc Close",
+                "j/k Scroll  Ctrl-d/u Page  e Edit in $EDITOR  s Download  O Links  B Browser  Esc Close",
                 theme::dim_style().bg(Color::Reset),
             )),
             inner.width.saturating_sub(2),
