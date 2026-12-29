@@ -27,8 +27,8 @@ use crate::model::{
     CommentBaseFilter, CommentFilterConfig, CommentSort, DriveComment, DriveFile, DriveUser,
 };
 use crate::ui::comments::{
-    filter_and_sort_doc_comments, render_doc_comments_sidebar, CommentFilterCounts,
-    CommentsSidebarState, DisplayComment,
+    filter_and_sort_doc_comments, render_doc_comments_sidebar, CommentComposerModal,
+    CommentFilterCounts, CommentsSidebarState, DisplayComment,
 };
 use crate::ui::dashboard::{truncate_str, PILL_LEFT, PILL_RIGHT};
 use crate::ui::images::{kitty_images_enabled, write_kitty_placeholder_row, LoadedDocImage};
@@ -533,7 +533,7 @@ impl OutlineModal {
                 ),
                 Span::styled(self.search.clone(), theme::text_style()),
                 Span::styled("▏", Style::default().fg(theme::MOCHA_BLUE)),
-                Span::styled("  Enter: apply · Esc: clear", theme::dim_style()),
+                Span::styled("  ↵: apply · Esc: clear", theme::dim_style()),
             ])
         } else if !self.search.is_empty() {
             Line::from(vec![
@@ -543,11 +543,11 @@ impl OutlineModal {
                         .fg(theme::MOCHA_YELLOW)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("Enter: jump · Esc: clear · j/k/u/d/g/G", theme::dim_style()),
+                Span::styled("↵: jump · Esc: clear · j/k/u/d/g/G", theme::dim_style()),
             ])
         } else {
             Line::from(Span::styled(
-                "Enter Jump · / Search · Tab Section · j/k/u/d/g/G · Esc Close",
+                "↵ Jump · / Search · Tab Section · j/k/u/d/g/G · Esc Close",
                 theme::dim_style(),
             ))
         };
@@ -2317,6 +2317,7 @@ pub fn render_doc_page(
     spinner_tick: usize,
     now: DateTime<Utc>,
     hyperlinks: &mut HyperlinkRegistry,
+    inline_composer: Option<&mut CommentComposerModal>,
 ) -> (Vec<VisibleInlineImage>, Option<(u16, u16)>) {
     if area.height < 5 || area.width < 24 {
         return (Vec::new(), None);
@@ -2347,7 +2348,7 @@ pub fn render_doc_page(
         let unsaved = state
             .flush_state
             .unsaved_op_count(state.editor.as_ref().map(|e| e.dirty_op_count).unwrap_or(0));
-        let right_actions = "  [Ctrl+S] Retry  [Ctrl+X] Discard ";
+        let right_actions = "  [C-↵] Retry  [C-x] Discard ";
         let max_err_w = usize::from(banner_rect.width)
             .saturating_sub(right_actions.len() + 30)
             .max(12);
@@ -2479,12 +2480,13 @@ pub fn render_doc_page(
         }
     }
 
+    let mut inline_comment_cursor = None;
     if let Some(sb_rect) = sidebar_area {
         let cfg = state.comment_cfg;
         let selected_idx = state.comment_cursor;
         let focused = state.pane_mode == DocPaneMode::CommentsSplit && state.editor.is_none();
         let items = state.displayed_comments.clone();
-        render_doc_comments_sidebar(
+        inline_comment_cursor = render_doc_comments_sidebar(
             sb_rect,
             buf,
             focused,
@@ -2493,6 +2495,7 @@ pub fn render_doc_page(
             cfg,
             &mut state.comments_sidebar,
             now,
+            inline_composer,
         );
     }
 
@@ -2559,7 +2562,7 @@ pub fn render_doc_page(
         }
     }
 
-    (visible_images, editor_cursor)
+    (visible_images, inline_comment_cursor.or(editor_cursor))
 }
 
 /// 2-Line Frameless Header:
@@ -2670,7 +2673,7 @@ fn render_doc_header(
         } else if unsaved > 0 && !state.flush_state.has_failed() {
             l1.push(Span::raw("  "));
             l1.push(Span::styled(
-                format!("[● {unsaved} unsaved · Ctrl+S]"),
+                format!("[● {unsaved} unsaved · C-↵]"),
                 Style::default()
                     .fg(theme::MOCHA_YELLOW)
                     .add_modifier(Modifier::BOLD),

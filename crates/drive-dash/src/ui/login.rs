@@ -294,7 +294,7 @@ impl LoginModal {
         }
         if secret.is_empty() {
             self.cred_field = CredentialField::ClientSecret;
-            self.error = Some("Enter Client Secret and press Enter".to_string());
+            self.error = Some("Enter Client Secret and press ↵".to_string());
             return LoginModalAction::None;
         }
         LoginModalAction::SavePairAndStart {
@@ -403,17 +403,17 @@ impl LoginModal {
                 };
 
                 let hints = vec![
-                    ("Enter", "Continue"),
+                    ("↵", "Continue"),
                     ("Tab", "Next"),
                     (
-                        "Ctrl-f",
+                        "C-f",
                         if self.use_file_path {
                             "ID/Secret"
                         } else {
                             "JSON Path"
                         },
                     ),
-                    ("Ctrl-r", "Reveal"),
+                    ("C-r", "Reveal"),
                     ("Esc", "Close"),
                 ];
                 let spec = LoginModalSpec {
@@ -447,7 +447,7 @@ impl LoginModal {
                             "1. Click ",
                             "Sign in with Google ↗",
                             auth_url.clone(),
-                            " (or press Ctrl-o / Ctrl-y to open/copy).",
+                            " (or press C-o / C-y to open/copy).",
                         ));
                         guides.push(LoginGuideLine::text(format!(
                             "2. Listening on 127.0.0.1:{port} — or paste the redirect URL below."
@@ -475,10 +475,10 @@ impl LoginModal {
 
                 let fields = vec![self.redirect_input.clone()];
                 let hints = vec![
-                    ("Ctrl-o", "Open URL"),
-                    ("Ctrl-y", "Copy URL"),
-                    ("Enter", "Submit Code"),
-                    ("Ctrl-b", "Credentials"),
+                    ("C-o", "Open URL"),
+                    ("C-y", "Copy URL"),
+                    ("↵", "Submit Code"),
+                    ("C-b", "Credentials"),
                     ("Esc", "Close"),
                 ];
                 let spec = LoginModalSpec {

@@ -25,8 +25,8 @@ show_parent = false
 # Disk cache cap in megabytes (~/.cache/drive-dash/blobs)
 cache_max_mb = 200
 
-# Optional external editor override for `e` edit-and-sync-back (defaults to $VISUAL -> $EDITOR -> nvim)
-# editor = "nvim"
+# Optional external editor override for `e` edit-and-sync-back (defaults to $EDITOR -> $VISUAL -> vi)
+# editor = "vi"
 
 # Optional browser opener override for `O` (defaults to xdg-open / open)
 # open_command = "xdg-open"

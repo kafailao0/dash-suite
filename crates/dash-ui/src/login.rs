@@ -594,7 +594,7 @@ mod tests {
         let f2 = LoginField::new("Client Secret", "GOCSPX-...").masked(true);
         let fields = vec![f1, f2];
 
-        let hints = vec![("Enter", "Continue"), ("Tab", "Next"), ("Esc", "Close")];
+        let hints = vec![("↵", "Continue"), ("Tab", "Next"), ("Esc", "Close")];
         let spec = LoginModalSpec {
             title: " Gmail Sign-In — Step 1 of 2: Credentials ",
             subtitle: Some("Configure your Google OAuth 2.0 credentials."),

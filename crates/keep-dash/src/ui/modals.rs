@@ -170,10 +170,8 @@ impl ColorPickerModal {
         Clear.render(popup, buf);
 
         let title = match &self.mode {
-            ColorPickerMode::SetNoteColor { .. } => {
-                " Note Color (Enter set · f filter · 0 default) "
-            }
-            ColorPickerMode::FilterStream { .. } => " Filter by Color (Enter filter · 0 clear) ",
+            ColorPickerMode::SetNoteColor { .. } => " Note Color (↵ set · f filter · 0 default) ",
+            ColorPickerMode::FilterStream { .. } => " Filter by Color (↵ filter · 0 clear) ",
         };
 
         let block = Block::default()
@@ -296,7 +294,7 @@ impl BackendSearchModal {
         if !self.open {
             return BackendSearchAction::None;
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+        if dash_ui::terminal::is_submit_key(key) {
             let q = self.input.text().trim().to_string();
             self.open = false;
             return if q.is_empty() {
@@ -331,7 +329,7 @@ impl BackendSearchModal {
         Clear.render(popup, buf);
 
         let block = Block::default()
-            .title(" Backend Search (Enter search · Esc cancel) ")
+            .title(" Backend Search (↵ search · Esc cancel) ")
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(theme::focused_border_style())
@@ -600,7 +598,7 @@ impl FilterMenuModal {
         Clear.render(popup, buf);
 
         let block = Block::default()
-            .title(" Filter Menu (j/k · Enter · Esc) ")
+            .title(" Filter Menu (j/k · ↵ · Esc) ")
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(theme::focused_border_style())
@@ -668,7 +666,7 @@ pub fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("j / k", "Move across notes and checklist items"),
                 HelpEntry::new("J / K", "Jump directly to next / previous note"),
                 HelpEntry::new("g / G", "Jump to top / bottom of stream"),
-                HelpEntry::new("Ctrl-d / Ctrl-u", "Page down / page up"),
+                HelpEntry::new("C-d / C-u", "Page down / page up"),
                 HelpEntry::new("z / Z", "Fold/unfold focused note or all visible notes"),
             ],
         ),
@@ -682,8 +680,8 @@ pub fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("H", "Toggle hiding completed checklist items"),
                 HelpEntry::new("o / I", "Insert new item below / above current item"),
                 HelpEntry::new("d", "Remove focused checklist item (undoable with u)"),
-                HelpEntry::new("Ctrl-j / Ctrl-k", "Move checklist item down / up"),
-                HelpEntry::new("Alt-j / Alt-k", "Move checklist item down / up"),
+                HelpEntry::new("C-j / C-k", "Move checklist item down / up"),
+                HelpEntry::new("A-j / A-k", "Move checklist item down / up"),
                 HelpEntry::new("] / [", "Move checklist item down / up"),
             ],
         ),
@@ -691,16 +689,13 @@ pub fn build_help_sections() -> Vec<HelpSection> {
             "In-Place & External Editing",
             vec![
                 HelpEntry::new("n / N", "Create new text note / checklist at top of stream"),
-                HelpEntry::new(
-                    "Enter / e",
-                    "Edit focused checklist item or note body in place",
-                ),
+                HelpEntry::new("↵ / e", "Edit focused checklist item or note body in place"),
                 HelpEntry::new("t", "Edit focused note title in place"),
-                HelpEntry::new("Ctrl-s", "Save active in-place edit immediately"),
+                HelpEntry::new("C-↵", "Save active in-place edit immediately"),
                 HelpEntry::new("Esc", "Vi Insert -> Normal -> Cancel (prompts if modified)"),
                 HelpEntry::new(
-                    "v / Ctrl-v",
-                    "Edit focused note in external $EDITOR (diffs checklists)",
+                    "v / C-v",
+                    "Edit focused note in external editor (diffs checklists)",
                 ),
             ],
         ),
@@ -708,7 +703,7 @@ pub fn build_help_sections() -> Vec<HelpSection> {
             "Organize",
             vec![
                 HelpEntry::new("p", "Toggle pin on focused note"),
-                HelpEntry::new("c", "Open Color Picker modal (Enter sets, f filters)"),
+                HelpEntry::new("c", "Open Color Picker modal (↵ sets, f filters)"),
                 HelpEntry::new("f", "Open Filter Menu (tabs, color filter, clear)"),
                 HelpEntry::new("a", "Toggle archive on focused note"),
                 HelpEntry::new("D", "Move note to Trash (or permanently delete in Trash)"),

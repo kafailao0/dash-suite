@@ -588,6 +588,7 @@ impl HelpModal {
                 Span::styled("▏", Style::default().fg(theme::MOCHA_BLUE)),
                 Span::styled(after.to_string(), theme::text_style()),
                 match_badge,
+                Span::styled("  [↵: confirm, Esc: clear]", theme::muted_style()),
             ]
         } else if !self.filter.is_empty() {
             vec![
@@ -788,7 +789,7 @@ impl ExitModal {
             Line::from(Span::styled(prompt, theme::text_style())),
             Line::default(),
             Line::from(vec![
-                btn("[y/Enter] Quit", 0, theme::MOCHA_GREEN),
+                btn("[y/↵] Quit", 0, theme::MOCHA_GREEN),
                 Span::styled(" · ", theme::dim_style()),
                 btn("[r] Restart", 1, theme::MOCHA_PEACH),
                 Span::styled(" · ", theme::dim_style()),
@@ -932,7 +933,7 @@ impl DiscardModal {
             Line::from(Span::styled(self.message.clone(), theme::text_style())),
             Line::default(),
             Line::from(vec![
-                btn("[y/Enter] Discard", 0, true),
+                btn("[y/↵] Discard", 0, true),
                 Span::styled(" · ", theme::dim_style()),
                 btn("[n/Esc] Keep", 1, false),
             ]),
@@ -1585,7 +1586,7 @@ impl LinkPickerModal {
                 ),
                 Span::styled(
                     format!(
-                        " ({}/{}) · hint/Enter open · Shift+hint tab · y copy · w browser · Esc clear",
+                        " ({}/{}) · hint/↵ open · S-hint tab · y copy · w browser · Esc clear",
                         visible.len(),
                         self.links.len()
                     ),
@@ -1594,7 +1595,7 @@ impl LinkPickerModal {
             ])
         } else {
             Line::from(Span::styled(
-                " hint/Enter open · Shift+hint tab · / search · y copy · w browser · Esc close",
+                " hint/↵ open · S-hint tab · / search · y copy · w browser · Esc close",
                 theme::muted_style(),
             ))
         };
@@ -2022,7 +2023,7 @@ mod tests {
             "Navigation",
             vec![
                 HelpEntry::new("1-8 / Tab / h,l", "Switch inbox tabs"),
-                HelpEntry::new("x / Ctrl-x / X", "Toggle select / select all"),
+                HelpEntry::new("x / C-x / X", "Toggle select / select all"),
                 HelpEntry::new("j/k", "Move"),
             ],
         )]);

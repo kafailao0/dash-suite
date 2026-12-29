@@ -1066,6 +1066,7 @@ impl App {
                 if key.kind == KeyEventKind::Release {
                     return Ok(None);
                 }
+                let key = dash_ui::terminal::normalize_kitty_key_event(key);
                 self.focus.on_key_interaction();
                 self.handle_key(key, terminal).await
             }
@@ -1539,7 +1540,7 @@ impl App {
                     self.prompt_modal.open_prompt(
                         PromptKind::UploadPath,
                         "Upload Local File or Folder",
-                        "Enter local path (Tab completes, Ctrl-f opens visual browser):",
+                        "Enter local path (Tab completes, C-f opens visual browser):",
                         "~/",
                         "~/path/to/file.pdf",
                     );
@@ -2754,7 +2755,7 @@ impl App {
     ) -> Result<()> {
         if item.is_folder() || item.is_google_workspace() {
             self.footer.toast = Some(Toast::warning(
-                "Only regular files can be edited in $EDITOR (press O for Google Docs/Sheets/Slides)",
+                "Only regular files can be edited in editor (press O for Google Docs/Sheets/Slides)",
             ));
             return Ok(());
         }
@@ -3304,7 +3305,7 @@ impl App {
                     let _ = tx.send(raw);
                 } else {
                     self.login_modal.error =
-                        Some("OAuth session expired — press Ctrl-r to restart".to_string());
+                        Some("OAuth session expired — press C-r to restart".to_string());
                 }
             }
             LoginModalAction::CopyAuthUrl(_) => {}
@@ -3777,7 +3778,7 @@ fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("j / k, ↓ / ↑", "Move cursor down / up"),
                 HelpEntry::new("h / l, ← / →", "Parent folder / Enter folder or open file"),
                 HelpEntry::new(
-                    "Enter / o",
+                    "↵ / o",
                     "Enter folder, open Doc/Sheet in gdocs-dash in-place, or view file",
                 ),
                 HelpEntry::new(
@@ -3786,7 +3787,7 @@ fn build_help_sections() -> Vec<HelpSection> {
                 ),
                 HelpEntry::new("B", "Open highlighted item in browser"),
                 HelpEntry::new("gg / G", "Jump to top / bottom of current list"),
-                HelpEntry::new("Ctrl-d / Ctrl-u", "Half-page down / up"),
+                HelpEntry::new("C-d / C-u", "Half-page down / up"),
                 HelpEntry::new("J / K, PgDn/PgUp", "Scroll right-hand preview pane"),
                 HelpEntry::new("1-6, Tab / S-Tab", "Switch persistent root tabs"),
                 HelpEntry::new(
@@ -3806,11 +3807,11 @@ fn build_help_sections() -> Vec<HelpSection> {
                 ),
                 HelpEntry::new(
                     "U",
-                    "Upload local file/folder (Tab complete, Ctrl-f visual picker)",
+                    "Upload local file/folder (Tab complete, C-f visual picker)",
                 ),
                 HelpEntry::new(
                     "e",
-                    "Edit non-Workspace file in $EDITOR with conflict-checked sync-back",
+                    "Edit non-Workspace file in editor with conflict-checked sync-back",
                 ),
                 HelpEntry::new(
                     "a",
@@ -3833,7 +3834,7 @@ fn build_help_sections() -> Vec<HelpSection> {
             "Selection, Search, Sharing & Utilities",
             vec![
                 HelpEntry::new(
-                    "Space / v / Ctrl-a",
+                    "Space / v / C-a",
                     "Toggle select / Visual range / Select all",
                 ),
                 HelpEntry::new("f / /", "Live local filter / Global Google Drive search"),

@@ -18,8 +18,8 @@ enable_contacts = true
 # Optional browser opener override for `J` / `M` / `O` (defaults to xdg-open / open)
 # open_command = "xdg-open"
 
-# Optional external editor override for `E` event Markdown editing (defaults to $VISUAL -> $EDITOR -> nvim)
-# editor = "nvim"
+# Optional external editor override for `E` event Markdown editing (defaults to $EDITOR -> $VISUAL -> vi)
+# editor = "vi"
 
 # Startup calendar view: "day" | "week" | "month" | "year" | "schedule" | "four_day"
 default_view = "week"

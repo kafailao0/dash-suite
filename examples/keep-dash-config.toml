@@ -4,9 +4,9 @@
 # keep-dash connects to Google Keep (or any custom notes backend) through an
 # external JSON-over-stdio protocol v1 CLI adapter.
 
-# External editor used when editing a note/checklist in $EDITOR (optional).
-# Resolution order: `editor` -> $VISUAL -> $EDITOR -> "nvim".
-# editor = "nvim"
+# External editor used when editing a note/checklist in an external editor (optional).
+# Resolution order: `editor` -> $EDITOR -> $VISUAL -> "vi".
+# editor = "vi"
 
 # Command used to open URLs from the Link Picker (optional).
 # When unset, falls back to `xdg-open` (Linux) or `open` (macOS).

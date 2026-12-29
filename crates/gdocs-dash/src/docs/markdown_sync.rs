@@ -25,19 +25,11 @@ pub struct ExportedTabMarkdown {
     pub atomic_registry: Vec<AtomicInlineKind>,
 }
 
-/// Resolve the user's external editor command: `$VISUAL` -> `$EDITOR` -> `nvim`.
+/// Resolve the user's external editor command: `$EDITOR` -> `$VISUAL` -> `"vi"`.
 pub fn resolve_external_editor() -> (String, Vec<String>) {
-    let raw = std::env::var("VISUAL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("EDITOR")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| "nvim".to_string());
+    let raw = dash_ui::terminal::resolve_editor_cmd(None);
     let mut parts = raw.split_whitespace();
-    let bin = parts.next().unwrap_or("nvim").to_string();
+    let bin = parts.next().unwrap_or("vi").to_string();
     let args: Vec<String> = parts.map(str::to_string).collect();
     (bin, args)
 }

@@ -331,7 +331,7 @@ fn render_year_legend(
             .add_modifier(Modifier::BOLD),
     ));
     spans.push(Span::styled(
-        "    {/} Month · </> Year · [/] Events · Enter Month",
+        "    {/} Month · </> Year · [/] Events · ↵ Month",
         theme::dim_style(),
     ));
 

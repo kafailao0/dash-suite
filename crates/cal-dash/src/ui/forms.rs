@@ -428,7 +428,7 @@ impl RecurringRsvpModal {
             pad_x,
             fy,
             &Line::from(vec![
-                Span::styled("Enter", theme::key_hint_style().bg(Color::Reset)),
+                Span::styled("↵", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Send  ", theme::key_label_style().bg(Color::Reset)),
                 Span::styled("Tab", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Note  ", theme::key_label_style().bg(Color::Reset)),
@@ -661,7 +661,7 @@ impl EventFormModal {
         self.error = None;
 
         // Global shortcuts inside EventForm
-        if ctrl && key.code == KeyCode::Char('s') {
+        if dash_ui::terminal::is_submit_key(key) {
             return self.try_submit();
         }
         if ctrl && key.code == KeyCode::Char('o') {
@@ -1078,7 +1078,7 @@ impl EventFormModal {
                 ev_pill,
                 Span::raw("  "),
                 ooo_pill,
-                Span::styled("  (Ctrl-o)", theme::dim_style()),
+                Span::styled("  (C-o)", theme::dim_style()),
             ]),
             field_w,
         );
@@ -1460,9 +1460,9 @@ impl EventFormModal {
                 border_color,
             );
             let meet_badge = if self.draft.attach_gvc {
-                format!(" {} Meet: ON (Ctrl-g)", icons::MEET)
+                format!(" {} Meet: ON (C-g)", icons::MEET)
             } else {
-                format!(" {} Meet: OFF (Ctrl-g)", icons::MEET)
+                format!(" {} Meet: OFF (C-g)", icons::MEET)
             };
             let meet_w = 22u16.min(field_w / 2);
             let loc_w = field_w.saturating_sub(meet_w);
@@ -1544,13 +1544,13 @@ impl EventFormModal {
             pad_x,
             footer_y,
             &Line::from(vec![
-                Span::styled("Enter/Ctrl-s", theme::key_hint_style().bg(Color::Reset)),
+                Span::styled("↵/C-↵", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Save  ", theme::key_label_style().bg(Color::Reset)),
                 Span::styled("Tab", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Next  ", theme::key_label_style().bg(Color::Reset)),
-                Span::styled("Ctrl-v", theme::key_hint_style().bg(Color::Reset)),
-                Span::styled(" $EDITOR  ", theme::key_label_style().bg(Color::Reset)),
-                Span::styled("Ctrl-o", theme::key_hint_style().bg(Color::Reset)),
+                Span::styled("C-v", theme::key_hint_style().bg(Color::Reset)),
+                Span::styled(" Editor  ", theme::key_label_style().bg(Color::Reset)),
+                Span::styled("C-o", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" OOO  ", theme::key_label_style().bg(Color::Reset)),
                 Span::styled("Esc×2", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Close", theme::key_label_style().bg(Color::Reset)),
@@ -1760,7 +1760,7 @@ impl RecurringScopeModal {
             &Line::from(vec![
                 Span::styled("t/a", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Pick  ", theme::key_label_style().bg(Color::Reset)),
-                Span::styled("Enter", theme::key_hint_style().bg(Color::Reset)),
+                Span::styled("↵", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Confirm  ", theme::key_label_style().bg(Color::Reset)),
                 Span::styled("Esc", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Cancel", theme::key_label_style().bg(Color::Reset)),
@@ -1877,7 +1877,7 @@ impl DeleteConfirmModal {
             pad_x,
             fy,
             &Line::from(vec![
-                Span::styled("[y / Enter]", theme::key_hint_style().bg(Color::Reset)),
+                Span::styled("[y / ↵]", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Delete  ", theme::key_label_style().bg(Color::Reset)),
                 Span::styled("Any other key", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Cancel", theme::key_label_style().bg(Color::Reset)),
@@ -2061,7 +2061,7 @@ impl MoveConfirmModal {
             pad_x,
             fy,
             &Line::from(vec![
-                Span::styled("[y/Enter]", theme::key_hint_style().bg(Color::Reset)),
+                Span::styled("[y/↵]", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(
                     " Move & Notify  ",
                     theme::key_label_style().bg(Color::Reset),
@@ -2367,7 +2367,7 @@ impl WorkLocationModal {
                     " Office/Custom  ",
                     theme::key_label_style().bg(Color::Reset),
                 ),
-                Span::styled("Enter", theme::key_hint_style().bg(Color::Reset)),
+                Span::styled("↵", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Save  ", theme::key_label_style().bg(Color::Reset)),
                 Span::styled("Esc", theme::key_hint_style().bg(Color::Reset)),
                 Span::styled(" Close", theme::key_label_style().bg(Color::Reset)),

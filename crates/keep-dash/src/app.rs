@@ -438,6 +438,7 @@ impl App {
             if event::poll(tick_rate)? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        let key = dash_ui::terminal::normalize_kitty_key_event(key);
                         self.focus.on_key_interaction();
                         self.handle_key(key);
                     }
@@ -1472,8 +1473,8 @@ impl App {
     }
 
     fn handle_inline_edit_key(&mut self, key: KeyEvent) {
-        // Ctrl-s always commits immediately
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+        // C-↵ always commits immediately
+        if dash_ui::terminal::is_submit_key(key) {
             self.commit_inline_edit();
             return;
         }
@@ -2410,7 +2411,7 @@ impl App {
                 self.enqueue_note_mutation(
                     note_id,
                     rollback,
-                    Some("Saved from $EDITOR".to_string()),
+                    Some("Saved from editor".to_string()),
                     move |b| async move {
                         b.update(
                             &nid,

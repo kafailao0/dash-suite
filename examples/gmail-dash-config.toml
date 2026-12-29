@@ -17,8 +17,8 @@ oauth_port = 8765
 # open_command = "xdg-open"
 
 # External editor used for composing/editing drafts with Ctrl-v / v (optional).
-# Resolution order: `editor` -> $VISUAL -> $EDITOR -> "nvim".
-# editor = "nvim"
+# Resolution order: `editor` -> $EDITOR -> $VISUAL -> "vi".
+# editor = "vi"
 
 # Tab name whose unread count is published to terminal badges (OSC 1337 / title).
 badge_tab = "Primary"

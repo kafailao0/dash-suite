@@ -473,7 +473,7 @@ impl LabelPickerModal {
         let title = if self.filtering {
             format!(" Labels / Categories — Filter: {}▏ ", self.filter)
         } else {
-            " Labels / Categories (Space toggle · Enter apply · / filter · Esc cancel) ".to_string()
+            " Labels / Categories (Space toggle · ↵ apply · / filter · Esc cancel) ".to_string()
         };
 
         let block = Block::default()
@@ -722,7 +722,7 @@ impl SearchModal {
         Clear.render(popup, buf);
 
         let block = Block::default()
-            .title(" Gmail Server Search (Enter search · ↑/↓ history · Tab contact · Esc cancel) ")
+            .title(" Gmail Server Search (↵ search · ↑/↓ history · Tab contact · Esc cancel) ")
             .borders(Borders::ALL)
             .border_style(theme::focused_border_style())
             .style(theme::modal_bg_style());
@@ -740,7 +740,7 @@ impl SearchModal {
                 let ac_rect = Rect::new(popup.x, ac_y, popup.width, ac_h);
                 Clear.render(ac_rect, buf);
                 let ac_block = Block::default()
-                    .title(" Contacts (Ctrl-n/Ctrl-p cycle · Tab accept) ")
+                    .title(" Contacts (C-n/C-p cycle · Tab accept) ")
                     .borders(Borders::ALL)
                     .border_style(theme::focused_border_style())
                     .style(theme::modal_bg_style());
@@ -880,7 +880,7 @@ impl DocsReplyModal {
         block.render(popup, buf);
 
         let hint = Line::from(Span::styled(
-            "Enter to post reply · Esc to cancel",
+            "↵ to post reply · Esc to cancel",
             theme::muted_style(),
         ));
         buf.set_line(inner.x + 1, inner.y, &hint, inner.width.saturating_sub(2));
@@ -1002,12 +1002,12 @@ pub fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("u / d", "Half-page scroll up / down"),
                 HelpEntry::new("g / G", "Jump to top / bottom"),
                 HelpEntry::new(".", "Jump to next unread thread"),
-                HelpEntry::new("o / Enter", "Open thread (or teaser tab)"),
+                HelpEntry::new("↵", "Open thread (or teaser tab)"),
                 HelpEntry::new("1-8 / Tab / h,l", "Switch inbox tabs"),
                 HelpEntry::new("D", "Dismiss focused teaser card"),
                 HelpEntry::new("v", "Cycle layout (1-Row / 2-Row / Card)"),
                 HelpEntry::new("f", "Toggle unread-only filter"),
-                HelpEntry::new("/", "Live local body filter (Alt-q / Ctrl-t toggle quotes)"),
+                HelpEntry::new("/", "Live local body filter (A-q / C-t toggle quotes)"),
                 HelpEntry::new("S", "Gmail server search (↑/↓ history, Tab contact)"),
                 HelpEntry::new("n", "Compose new email"),
                 HelpEntry::new("r", "Quick reply to selected thread"),
@@ -1019,7 +1019,7 @@ pub fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("m", "Toggle read / unread"),
                 HelpEntry::new("U", "Undo last Archive / Trash / Read action"),
                 HelpEntry::new(
-                    "x / Ctrl-x / X",
+                    "x / C-x / X",
                     "Toggle select / select all / clear selection",
                 ),
                 HelpEntry::new("O", "Open link picker modal"),
@@ -1036,16 +1036,16 @@ pub fn build_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("j / k", "Scroll down / up"),
                 HelpEntry::new("u / d", "Half-page scroll up / down"),
                 HelpEntry::new("g / G", "Top / bottom of thread"),
-                HelpEntry::new("Ctrl-j / Ctrl-k", "Next / previous thread"),
+                HelpEntry::new("C-j / C-k", "Next / previous thread"),
                 HelpEntry::new("n / p", "Next / previous message (or find match)"),
                 HelpEntry::new("N", "Previous find match (or Calendar RSVP Decline)"),
                 HelpEntry::new("/", "Find text in thread (auto-expands matches)"),
-                HelpEntry::new("o / Enter / E", "Fold/unfold focused / all messages"),
+                HelpEntry::new("↵ / E", "Fold/unfold focused / all messages"),
                 HelpEntry::new("Z", "Toggle folded quoted history"),
                 HelpEntry::new("h / l", "Pan wide data tables horizontally"),
                 HelpEntry::new("[ / ]", "Narrow / widen body reading width"),
                 HelpEntry::new("r / a / f", "Reply / Reply All / Forward"),
-                HelpEntry::new("e / v / S / D", "Draft: edit / $EDITOR / send / discard"),
+                HelpEntry::new("e / v / S / D", "Draft: edit / Editor / send / discard"),
                 HelpEntry::new("Y / M / N", "Calendar invite RSVP (Yes / Maybe / No)"),
                 HelpEntry::new("K", "Open calendar invite in cal-dash"),
                 HelpEntry::new("r / D (Docs)", "Reply to / Resolve Google Docs comment"),
@@ -1062,15 +1062,12 @@ pub fn build_help_sections() -> Vec<HelpSection> {
         HelpSection::new(
             "Docked Composer",
             vec![
-                HelpEntry::new(
-                    "Tab / Shift-Tab",
-                    "Switch fields (To / Cc / Subject / Body)",
-                ),
-                HelpEntry::new("Ctrl-s", "Send email"),
-                HelpEntry::new("Ctrl-o", "Save Gmail draft"),
-                HelpEntry::new("Ctrl-v", "Edit in external $EDITOR"),
-                HelpEntry::new("Ctrl-z", "Toggle quoted reply text"),
-                HelpEntry::new("Ctrl-b", "Toggle Bcc field"),
+                HelpEntry::new("Tab / S-Tab", "Switch fields (To / Cc / Subject / Body)"),
+                HelpEntry::new("C-↵", "Send email"),
+                HelpEntry::new("C-o", "Save Gmail draft"),
+                HelpEntry::new("C-v", "Edit in external editor"),
+                HelpEntry::new("C-z", "Toggle quoted reply text"),
+                HelpEntry::new("C-b", "Toggle Bcc field"),
                 HelpEntry::new("Esc", "Close composer (prompts if modified)"),
             ],
         ),
@@ -1183,7 +1180,7 @@ impl MoveCategoryModal {
         }
 
         let block = Block::default()
-            .title(" Move to Category (1-5 / j,k · f filter · Enter apply · Esc cancel) ")
+            .title(" Move to Category (1-5 / j,k · f filter · ↵ apply · Esc cancel) ")
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(theme::focused_border_style())
@@ -1352,9 +1349,11 @@ impl CreateFilterModal {
         if !self.open {
             return CreateFilterAction::None;
         }
+        if dash_ui::terminal::is_submit_key(key) {
+            return self.submit();
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Char('s') => return self.submit(),
                 KeyCode::Char('a') => {
                     self.apply_existing = !self.apply_existing;
                     return CreateFilterAction::None;
@@ -1462,7 +1461,7 @@ impl CreateFilterModal {
                 x,
                 y,
                 &Line::from(Span::styled(
-                    "Presets (↑/↓ or Alt-1..4):",
+                    "Presets (↑/↓ or A-1..4):",
                     theme::muted_style().bg(Color::Reset),
                 )),
                 w,
@@ -1552,7 +1551,7 @@ impl CreateFilterModal {
             let cb_line = Line::from(vec![
                 Span::styled(mark, mstyle),
                 Span::styled(
-                    " Also apply to existing matching inbox threads (Ctrl-a)",
+                    " Also apply to existing matching inbox threads (C-a)",
                     theme::text_style().bg(Color::Reset),
                 ),
             ]);
@@ -1562,7 +1561,7 @@ impl CreateFilterModal {
 
         // Scope warning if gmail.settings.basic is not granted
         if !self.has_filter_scope && y < max_y {
-            let warn = "⚠ gmail.settings.basic scope not granted — category move will still apply; press L and enable Alt-4 Filters to save persistent filters";
+            let warn = "⚠ gmail.settings.basic scope not granted — category move will still apply; press L and enable A-4 Filters to save persistent filters";
             let warn_area = Rect::new(x, y, w, max_y.saturating_sub(y + 1).max(1));
             Paragraph::new(warn)
                 .style(theme::warning_style().bg(Color::Reset))
@@ -1574,11 +1573,11 @@ impl CreateFilterModal {
         if inner.height >= 2 {
             let hy = inner.y + inner.height - 1;
             let hints = Line::from(vec![
-                Span::styled("Enter", theme::key_hint_style()),
+                Span::styled("↵", theme::key_hint_style()),
                 Span::styled(" Apply  ", theme::key_label_style()),
                 Span::styled("↑/↓", theme::key_hint_style()),
                 Span::styled(" Preset  ", theme::key_label_style()),
-                Span::styled("Ctrl-a", theme::key_hint_style()),
+                Span::styled("C-a", theme::key_hint_style()),
                 Span::styled(" Existing  ", theme::key_label_style()),
                 Span::styled("Esc", theme::key_hint_style()),
                 Span::styled(" Cancel", theme::key_label_style()),

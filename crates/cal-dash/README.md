@@ -25,14 +25,14 @@ A fast, keyboard-first terminal client for **Google Calendar**, built in Rust (`
 
 - **Six Views (`v`)**:
   - **Day (`d`)**, **Week 5-day / 7-day (`w`, toggle with `W`)**, and **4-Day (`f`)** hourly time grids with zoomable density (`+`/`-` for 2/4/6 rows per hour), cascading & side-by-side peer overlap layout, conflict `⚠` markers, Working Location & All-Day/OOO header strips, and a live pink current-time hairline.
-  - **Month (`m`)** overview with Selected Day Events bottom strip and `Enter` drill-down into Day view.
-  - **Year (`y`)** 12-month density heatmap (`1–2` teal, `3–4` blue, `5+` mauve, `OOO` maroon) with Selected Day Events strip and `Enter` drill-down into Month view.
+  - **Month (`m`)** overview with Selected Day Events bottom strip and `↵` drill-down into Day view.
+  - **Year (`y`)** 12-month density heatmap (`1–2` teal, `3–4` blue, `5+` mauve, `OOO` maroon) with Selected Day Events strip and `↵` drill-down into Month view.
   - **Schedule (`s`)** chronological agenda with Cozy / Compact density toggle (`+`/`-`).
 - **Dual Timezone Gutter & Picker (`z` / `Z`)**: Display a primary IANA timezone alongside an optional secondary reference timezone (with `+1`/`-1` day-rollover badges in the time gutter and dual-TZ ranges in the Event Inspector).
 - **Single & Recurring RSVP (`y` / `m` / `n` / `r`)**: Optimistic instant RSVP updates for single events, or scoped recurring RSVP (`This event`, `This and following`, `All events`) with optional attendee notes.
-- **Full Event Authoring (`a` / `A` / `X` / `e` / `E` / `d`)**: Structured `EventForm` modal for timed, all-day, recurring (`RRULE`), and Out-of-Office (auto-decline) events with `@`/attendee autocomplete via Google People API, plus direct Markdown-with-frontmatter `$EDITOR` editing (`E`) and recurring-scope Edit/Delete prompts.
+- **Full Event Authoring (`a` / `A` / `X` / `e` / `E` / `d`)**: Structured `EventForm` modal for timed, all-day, recurring (`RRULE`), and Out-of-Office (auto-decline) events with `@`/attendee autocomplete via Google People API, plus direct Markdown-with-frontmatter external editor editing (`E`) and recurring-scope Edit/Delete prompts.
 - **Interactive Move / Find-Time Mode (`f`)**: Queries Google Calendar `/freeBusy` for all required guests, scores candidate open slots against working hours, highlights options `1`–`9` directly on the time grid, and moves events in one keystroke.
-- **Natural-Language Quick Command (`q`)**: Powered by `agy -p --output-format json --json-schema` with loaded 28-day calendar context, `[SELECTED]` deictic resolution, `@` contact autocomplete, preview diffing with checkable batch actions, `Ctrl-e` handoff to `EventForm`, and `y` (notify) / `s` (silent) apply.
+- **Natural-Language Quick Command (`q`)**: Powered by `agy -p --output-format json --json-schema` with loaded 28-day calendar context, `[SELECTED]` deictic resolution, `@` contact autocomplete, preview diffing with checkable batch actions, `C-e` handoff to `EventForm`, and `y` (notify) / `s` (silent) apply.
 - **3-Tier Meeting Notifications & Terminal Badges**:
   - Persistent OSC 1337 / `kitty-mux` tab badge (`cal·<M>m` / `cal·now`, pin icon `󰃭`).
   - T−5m in-app countdown banner (`s` snooze 5m, `x` dismiss, `J` join Meet).
@@ -93,7 +93,7 @@ See [`examples/cal-dash-config.toml`](../../examples/cal-dash-config.toml) for a
 | `client_secret_path` | `~/.config/dash-suite/google/client_secret.json` | Shared Google OAuth Desktop credentials JSON |
 | `enable_contacts` | `true` | Enable Google People API contact autocomplete scopes |
 | `open_command` | *(unset)* | Browser opener override (falls back to `xdg-open` / `open`) |
-| `editor` | *(unset)* | External editor override for `E` (falls back to `$VISUAL` → `$EDITOR` → `nvim`) |
+| `editor` | *(unset)* | External editor override for `E` (falls back to `$EDITOR` → `$VISUAL` → `vi`) |
 | `default_view` | `"week"` | Startup view (`day`, `week`, `month`, `year`, `schedule`, `four_day`) |
 | `seven_day_mode` | `false` | Show 7-day full week (Sun–Sat) instead of 5-day workweek (Mon–Fri) |
 | `show_declined` | `true` | Show declined events (`D` toggles live) |
@@ -115,14 +115,14 @@ Press `?` anytime for the full searchable Help modal.
 | `<` / `>` | Jump previous / next period (day / week / month / year) |
 | `t` | Jump to Today and scroll to current time |
 | `g` / `G` | Jump to start / end of day, month, year, or schedule |
-| `Ctrl-d` / `Ctrl-u` | Scroll grid half-page or ±10 events in Schedule |
+| `C-d` / `C-u` | Scroll grid half-page or ±10 events in Schedule |
 | `+` / `-` | Zoom grid density (`2`/`4`/`6` rows/hr) or Cozy/Compact in Schedule |
 | `v` | Open View Picker (`d` Day, `w` Week, `m` Month, `y` Year, `s` Schedule, `f` 4 Days) |
 | `W` | Toggle 5-day workweek / 7-day full week (Week & Month) |
 | `D` | Toggle visibility of declined events |
 | `z` / `Z` | Pick Primary / Secondary timezone (dual gutter) |
 | `Tab` / `u` | Jump to next event needing RSVP |
-| `/` | Live search filter (`Enter` keep, `Esc` clear) |
+| `/` | Live search filter (`↵` keep, `Esc` clear) |
 
 ### Events, Authoring, Move Mode & Quick Command
 
@@ -130,12 +130,12 @@ Press `?` anytime for the full searchable Help modal.
 | --- | --- |
 | `q` | Natural-Language Quick Command modal (`agy -p`) |
 | `a` / `A` / `X` | Create timed/all-day event / recurring event / Out of Office |
-| `e` / `E` | Edit selected event in `EventForm` / directly in `$EDITOR` |
+| `e` / `E` | Edit selected event in `EventForm` / directly in external editor |
 | `d` | Delete selected event (or recurring series) |
 | `y` / `m` / `n` / `r` | RSVP Yes / Maybe / No / Recurring RSVP modal with note & scope |
-| `f` | Interactive Move / Find-Time mode (`/freeBusy`; `1`–`9` pick slot, `g` toggle guests, `h`/`l` shift) |
+| `f` | Interactive Move / Find-Time mode (`/freeBusy`; `1`–`9` pick slot, `i` toggle guests, `h`/`l` shift) |
 | `w` | Set Working Location (`Home` / `Office` / `Custom`) |
-| `Enter` / `o` | Open Event Details popup (or drill Month→Day, Year→Month) |
+| `↵` / `i` | Open Event Details popup (or drill Month→Day, Year→Month) |
 | `J` / `M` / `O` | Join Google Meet / Open Google Maps / Prioritized Link Picker (`gdocs-dash` / `drive-dash` / browser) |
 | `s` / `x` / `N` | Snooze upcoming banner 5m / Dismiss banner / Open `MeetingStartAlert` manually |
 | `R` / `L` / `?` / `Esc` | Force refresh / OAuth Login wizard / Help / Exit or Restart (`75`) |

@@ -67,7 +67,7 @@ impl Default for InboxViewState {
             selected_threads: HashSet::new(),
             local_filter_active: false,
             local_filter_input: ViInput::single_line()
-                .with_placeholder("Filter sender, subject, body... (Alt-q toggle quotes)"),
+                .with_placeholder("Filter sender, subject, body... (A-q toggle quotes)"),
             local_filter_query: String::new(),
             local_filter_include_quotes: false,
             server_search_query: None,
@@ -134,7 +134,7 @@ pub fn inbox_footer_hints(
         KeyHint::new("L", "Login", !is_authenticated),
         KeyHint::enabled("j/k", "Move"),
         KeyHint::new(
-            "Enter",
+            "↵",
             if is_teaser { "Switch Tab" } else { "Open" },
             is_teaser || is_thread,
         ),

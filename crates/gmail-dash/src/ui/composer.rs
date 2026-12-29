@@ -107,7 +107,7 @@ impl ComposerState {
             bcc: ViInput::single_line().with_placeholder("bcc@example.com"),
             subject: ViInput::single_line().with_placeholder("Subject"),
             body: ViInput::new(true, ViMode::Insert)
-                .with_placeholder("Write in Markdown... (Ctrl-s send, Ctrl-v $EDITOR)"),
+                .with_placeholder("Write in Markdown... (C-↵ send, C-v Editor)"),
             quoted_text: None,
             preserved_quote_html: None,
             include_quote: false,
@@ -367,10 +367,12 @@ impl ComposerState {
 
     /// Handle a key event inside the composer.
     pub fn handle_key(&mut self, key: KeyEvent, contacts: &ContactDirectory) -> ComposerAction {
+        if dash_ui::terminal::is_submit_key(key) {
+            return ComposerAction::Send;
+        }
         // Global composer shortcuts
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Char('s') => return ComposerAction::Send,
                 KeyCode::Char('o') => return ComposerAction::SaveDraft,
                 KeyCode::Char('v') => return ComposerAction::OpenExternalEditor,
                 KeyCode::Char('z') => {
@@ -607,12 +609,12 @@ impl ComposerState {
     /// Context-sensitive footer key hints for the docked composer.
     pub fn footer_hints(&self) -> Vec<KeyHint> {
         vec![
-            KeyHint::enabled("Ctrl-s", "Send"),
-            KeyHint::enabled("Ctrl-o", "Save Draft"),
-            KeyHint::enabled("Ctrl-v", "$EDITOR"),
+            KeyHint::enabled("C-↵", "Send"),
+            KeyHint::enabled("C-o", "Save Draft"),
+            KeyHint::enabled("C-v", "Editor"),
             KeyHint::enabled("Tab", "Next Field"),
             KeyHint::new(
-                "Ctrl-z",
+                "C-z",
                 if self.include_quote {
                     "Hide Quote"
                 } else {
@@ -620,7 +622,7 @@ impl ComposerState {
                 },
                 self.quoted_text.is_some() || self.preserved_quote_html.is_some(),
             ),
-            KeyHint::enabled("Ctrl-b", "Bcc"),
+            KeyHint::enabled("C-b", "Bcc"),
             KeyHint::enabled("Esc", "Close"),
         ]
     }
@@ -641,7 +643,7 @@ impl ComposerState {
             if self.include_quote {
                 " · Quote: ON"
             } else {
-                " · Quote: hidden (Ctrl-z)"
+                " · Quote: hidden (C-z)"
             }
         } else {
             ""
@@ -753,7 +755,7 @@ impl ComposerState {
             Clear.render(popup_area, buf);
 
             let ac_block = Block::default()
-                .title(" Contacts (Tab/Enter accept) ")
+                .title(" Contacts (Tab/↵ accept) ")
                 .borders(Borders::ALL)
                 .border_style(theme::focused_border_style())
                 .style(theme::modal_bg_style());

@@ -44,8 +44,8 @@ use crate::sheets::editor::{
 };
 use crate::sheets::grid::{WorkbookState, WorksheetGrid};
 use crate::ui::comments::{
-    filter_and_sort_doc_comments, render_doc_comments_sidebar, CommentFilterCounts,
-    CommentsSidebarState, DisplayComment,
+    filter_and_sort_doc_comments, render_doc_comments_sidebar, CommentComposerModal,
+    CommentFilterCounts, CommentsSidebarState, DisplayComment,
 };
 use crate::ui::dashboard::{truncate_str, PILL_LEFT, PILL_RIGHT};
 
@@ -1261,9 +1261,10 @@ pub fn render_sheet_page(
     is_light: bool,
     now: DateTime<Utc>,
     hyperlinks: &mut HyperlinkRegistry,
-) {
+    inline_composer: Option<&mut CommentComposerModal>,
+) -> Option<(u16, u16)> {
     if area.height < 6 || area.width < 24 {
-        return;
+        return None;
     }
 
     let has_failed = state.failed_batch.is_some();
@@ -1290,7 +1291,7 @@ pub fn render_sheet_page(
         for x in br.x..br.x + br.width {
             buf[(x, br.y)].set_symbol(" ").set_style(bst);
         }
-        let suffix = "  [Ctrl+S: Retry · Ctrl+Q: Discard] ";
+        let suffix = "  [C-↵: Retry · C-q: Discard] ";
         let max_err = usize::from(br.width)
             .saturating_sub(suffix.len() + 18)
             .max(10);
@@ -1365,12 +1366,13 @@ pub fn render_sheet_page(
         }
     }
 
+    let mut inline_comment_cursor = None;
     if let Some(sb_rect) = sidebar_area {
         let cfg = state.comment_cfg;
         let selected_idx = state.comment_cursor;
         let focused = state.pane_mode == SheetPaneMode::CommentsSplit;
         let items = state.displayed_comments.clone();
-        render_doc_comments_sidebar(
+        inline_comment_cursor = render_doc_comments_sidebar(
             sb_rect,
             buf,
             focused,
@@ -1379,6 +1381,7 @@ pub fn render_sheet_page(
             cfg,
             &mut state.comments_sidebar,
             now,
+            inline_composer,
         );
     }
 
@@ -1418,6 +1421,8 @@ pub fn render_sheet_page(
         }
         buf.set_line(mr.x, mr.y, &bar, mr.width);
     }
+
+    inline_comment_cursor
 }
 
 /// 2-Line Frameless Header:
@@ -1514,7 +1519,7 @@ fn render_sheet_header(
     } else if unsaved > 0 && state.failed_batch.is_none() {
         l1.push(Span::raw("  "));
         l1.push(Span::styled(
-            format!("[● {unsaved} unsaved · Ctrl+S]"),
+            format!("[● {unsaved} unsaved · C-↵]"),
             Style::default()
                 .fg(theme::MOCHA_YELLOW)
                 .add_modifier(Modifier::BOLD),
@@ -1692,7 +1697,7 @@ fn render_formula_bar(area: Rect, buf: &mut Buffer, state: &SheetPageState) {
         }
         if has_dropdown {
             spans.push(Span::styled(
-                "[▾ Enter] ",
+                "[▾ ↵] ",
                 Style::default()
                     .fg(theme::MOCHA_MAUVE)
                     .bg(theme::MOCHA_MANTLE),
@@ -3029,6 +3034,7 @@ mod tests {
             false,
             Utc::now(),
             &mut links,
+            None,
         );
         assert!(!state.last_col_widths.is_empty());
         assert_eq!(dropdown_semantic_color("Done"), theme::MOCHA_GREEN);
@@ -3065,6 +3071,7 @@ mod tests {
             false,
             Utc::now(),
             &mut links,
+            None,
         );
     }
 

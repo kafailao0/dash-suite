@@ -518,6 +518,7 @@ impl App {
             if event::poll(StdDuration::from_millis(80))? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        let key = dash_ui::terminal::normalize_kitty_key_event(key);
                         self.last_interaction = Instant::now();
                         self.cursor_visible = true;
                         self.last_cursor_toggle = Instant::now();
@@ -723,7 +724,7 @@ impl App {
                     let _ = tx.send(raw);
                 } else {
                     self.login_modal.error =
-                        Some("OAuth session is not active — press Ctrl-r to restart.".to_string());
+                        Some("OAuth session is not active — press C-r to restart.".to_string());
                 }
             }
             LoginModalAction::CopyAuthUrl(_) => {}
@@ -2662,7 +2663,7 @@ impl App {
                             self.event_form.draft = *draft;
                             self.event_form.sync_inputs_from_draft();
                             if changed {
-                                self.toast = Some(Toast::info("Updated draft from $EDITOR"));
+                                self.toast = Some(Toast::info("Updated draft from editor"));
                             }
                         }
                         Err(err) => {
@@ -3077,7 +3078,7 @@ impl App {
                     }
                 }
             },
-            KeyCode::Char('o') => {
+            KeyCode::Char('i') => {
                 if self.selected_event().is_some() {
                     self.details_popup.open();
                 } else {
@@ -3143,7 +3144,7 @@ impl App {
                 }
             }
             Ok(false) => {
-                self.toast = Some(Toast::info("No changes made in $EDITOR"));
+                self.toast = Some(Toast::info("No changes made in editor"));
             }
             Err(err) => {
                 self.toast = Some(Toast::error(format!("Editor failed: {err:#}")));

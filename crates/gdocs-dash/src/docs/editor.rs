@@ -1162,9 +1162,11 @@ impl DocEditorState {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         // Global editor keys across all sub-modes
+        if dash_ui::terminal::is_submit_key(key) {
+            return DocEditorAction::RequestSaveNow;
+        }
         if ctrl {
             match key.code {
-                KeyCode::Char('s') => return DocEditorAction::RequestSaveNow,
                 KeyCode::Char('q') => return DocEditorAction::RequestDiscardAndExit,
                 KeyCode::Char('x') => return DocEditorAction::RequestDiscardFailed,
                 _ => {}

@@ -594,6 +594,7 @@ impl App {
             if event::poll(tick_rate)? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        let key = dash_ui::terminal::normalize_kitty_key_event(key);
                         self.focus.on_key_interaction();
                         self.handle_key(key);
                     }
@@ -1439,7 +1440,7 @@ impl App {
                     self.image_preview.close();
                     self.needs_full_redraw = true;
                 }
-                KeyCode::Char('o') | KeyCode::Enter => {
+                KeyCode::Enter => {
                     let path_str = self.image_preview.path.to_string_lossy().to_string();
                     match open_url(&path_str, self.config.open_command.as_deref()) {
                         OpenUrlStatus::Opened { command } => {
@@ -1570,7 +1571,7 @@ impl App {
                     match self.composer.edit_in_external_editor(Some(&editor)) {
                         Ok(()) => {
                             self.needs_full_redraw = true;
-                            self.footer.toast = Some(Toast::info("Reloaded draft from $EDITOR"));
+                            self.footer.toast = Some(Toast::info("Reloaded draft from editor"));
                         }
                         Err(err) => {
                             self.needs_full_redraw = true;
@@ -1701,7 +1702,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('o') | KeyCode::Enter => {
+            KeyCode::Enter => {
                 if let Some(item) = items.get(self.inbox.cursor) {
                     match item {
                         InboxItem::Teaser { target_tab, .. } => {
@@ -2032,7 +2033,7 @@ impl App {
                         .jump_to_message(self.thread_view.focused_msg - 1);
                 }
             }
-            KeyCode::Char('o') | KeyCode::Enter => {
+            KeyCode::Enter => {
                 self.thread_view.toggle_focused_message();
                 self.spawn_inline_images_for_current_thread();
             }
@@ -2119,8 +2120,7 @@ impl App {
                         match self.composer.edit_in_external_editor(Some(&editor)) {
                             Ok(()) => {
                                 self.needs_full_redraw = true;
-                                self.footer.toast =
-                                    Some(Toast::info("Reloaded draft from $EDITOR"));
+                                self.footer.toast = Some(Toast::info("Reloaded draft from editor"));
                             }
                             Err(err) => {
                                 self.needs_full_redraw = true;
@@ -3237,7 +3237,7 @@ impl App {
                 Ok(false) => {
                     let _ = tx.send(AppEvent::ActionSucceeded {
                         toast: format!(
-                            "Moved {} thread(s) to {target_name} (press L + Alt-4 Filters to save persistent filter)",
+                            "Moved {} thread(s) to {target_name} (press L + A-4 Filters to save persistent filter)",
                             all_ids.len()
                         ),
                         updated_threads: updated,

@@ -14,7 +14,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use crossterm::cursor::{Hide, MoveTo, RestorePosition, SavePosition, SetCursorStyle, Show};
 use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, KeyCode,
+    KeyEvent, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::style::{
@@ -723,7 +725,45 @@ pub fn disable_focus_change<W: Write>(writer: &mut W) -> io::Result<()> {
     writer.flush()
 }
 
-/// Enter raw mode, the alternate screen, bracketed-paste mode, and focus-change reporting.
+/// Return `true` when `key` is the suite-wide submit shortcut (`Ctrl+Enter` / `C-↵`, without `Alt`).
+pub fn is_submit_key(key: KeyEvent) -> bool {
+    key.code == KeyCode::Enter
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+}
+
+/// Enable Kitty keyboard protocol escape-code disambiguation (`CSI u`), so terminals that
+/// support it report distinct key events for `Ctrl+Enter`, `Shift+Enter`, `Ctrl+I`, etc.
+pub fn push_kitty_keyboard_flags<W: Write>(w: &mut W) -> io::Result<()> {
+    execute!(
+        w,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+}
+
+/// Pop Kitty keyboard protocol flags pushed by [`push_kitty_keyboard_flags`].
+pub fn pop_kitty_keyboard_flags<W: Write>(w: &mut W) -> io::Result<()> {
+    execute!(w, PopKeyboardEnhancementFlags)
+}
+
+/// Normalize Kitty CSI-u key events where shifted ASCII letters arrive as lowercase
+/// `KeyCode::Char('a'..='z')` with `KeyModifiers::SHIFT` (and no `CONTROL`/`ALT`).
+pub fn normalize_kitty_key_event(mut key: KeyEvent) -> KeyEvent {
+    if key.modifiers.contains(KeyModifiers::SHIFT)
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+    {
+        if let KeyCode::Char(c) = key.code {
+            if c.is_ascii_lowercase() {
+                key.code = KeyCode::Char(c.to_ascii_uppercase());
+            }
+        }
+    }
+    key
+}
+
+/// Enter raw mode, the alternate screen, bracketed-paste mode, focus-change reporting,
+/// and Kitty CSI-u keyboard disambiguation.
 pub fn enter_terminal() -> io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -733,14 +773,16 @@ pub fn enter_terminal() -> io::Result<()> {
         EnableBracketedPaste,
         EnableFocusChange
     )?;
+    let _ = push_kitty_keyboard_flags(&mut stdout);
     Ok(())
 }
 
-/// Leave alternate screen, disable focus-change reporting, bracketed paste & raw mode,
-/// restore default cursor style, and show cursor.
+/// Pop Kitty CSI-u keyboard flags, leave alternate screen, disable focus-change reporting,
+/// bracketed paste & raw mode, restore default cursor style, and show cursor.
 pub fn restore_terminal() -> io::Result<()> {
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
+    let _ = pop_kitty_keyboard_flags(&mut stdout);
     let _ = execute!(
         stdout,
         DisableFocusChange,
@@ -753,47 +795,239 @@ pub fn restore_terminal() -> io::Result<()> {
     Ok(())
 }
 
-/// Suspend the TUI, launch an external editor on `file_path`, wait for it to finish,
-/// and unconditionally restore the TUI.
+/// Resolve the external editor command string.
 ///
-/// Editor resolution order: `editor_override` -> `$VISUAL` -> `$EDITOR` -> `"nvim"`.
-pub fn run_external_editor(file_path: &Path, editor_override: Option<&str>) -> Result<()> {
-    let editor_cmd = editor_override
+/// Resolution order: `editor_override` -> `$EDITOR` -> `$VISUAL` -> `"vi"`.
+pub fn resolve_editor_cmd(editor_override: Option<&str>) -> String {
+    editor_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| {
-            std::env::var("VISUAL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| {
             std::env::var("EDITOR")
                 .ok()
-                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
         })
-        .unwrap_or_else(|| "nvim".to_string());
+        .or_else(|| {
+            std::env::var("VISUAL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "vi".to_string())
+}
 
-    let parts: Vec<String> = editor_cmd
-        .split_whitespace()
-        .map(ToOwned::to_owned)
-        .collect();
-    let (program, args) = parts
-        .split_first()
-        .context("external editor command is empty")?;
+fn split_simple_shell_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                in_token = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    current.push(c);
+                }
+            }
+            '"' => {
+                in_token = true;
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        break;
+                    }
+                    if c == '\\' {
+                        if let Some(next) = chars.next() {
+                            current.push(next);
+                        }
+                    } else {
+                        current.push(c);
+                    }
+                }
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            c => {
+                in_token = true;
+                current.push(c);
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Extract the lowercased executable basename from a shell-style editor command string,
+/// handling simple quotes and skipping leading `KEY=VAL` assignments and `env` prefixes.
+pub fn editor_program_name(editor_cmd: &str) -> Option<String> {
+    let tokens = split_simple_shell_tokens(editor_cmd);
+    let mut i = 0;
+
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if is_env_assignment(tok) {
+            i += 1;
+            continue;
+        }
+        let base = Path::new(tok)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(tok.as_str())
+            .to_ascii_lowercase();
+        if base == "env" {
+            i += 1;
+            while i < tokens.len() {
+                let flag = &tokens[i];
+                if flag == "--" {
+                    i += 1;
+                    break;
+                }
+                if flag == "-u" || flag == "--unset" || flag == "-C" || flag == "--chdir" {
+                    i += 2;
+                    continue;
+                }
+                if flag.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if is_env_assignment(flag) {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if base.is_empty() {
+            return None;
+        }
+        return Some(base);
+    }
+    None
+}
+
+/// Return `true` when `editor_cmd` invokes Neovim (`nvim` or `nvim-qt`).
+pub fn is_nvim_editor(editor_cmd: &str) -> bool {
+    matches!(
+        editor_program_name(editor_cmd).as_deref(),
+        Some("nvim" | "nvim-qt")
+    )
+}
+
+/// Return `true` when `editor_cmd` invokes a Vim-compatible editor supporting `-p` / `+tabnext`.
+pub fn is_vim_like_editor(editor_cmd: &str) -> bool {
+    matches!(
+        editor_program_name(editor_cmd).as_deref(),
+        Some("nvim" | "nvim-qt" | "vim" | "gvim" | "vi" | "view" | "vimdiff")
+    )
+}
+
+/// Return `true` when `editor_cmd` supports `+<line>` jump arguments.
+pub fn editor_supports_plus_line(editor_cmd: &str) -> bool {
+    is_vim_like_editor(editor_cmd)
+        || matches!(
+            editor_program_name(editor_cmd).as_deref(),
+            Some("nano" | "emacs" | "emacsclient" | "joe" | "jed" | "less")
+        )
+}
+
+/// POSIX single-quote a string safely for shell execution.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Build a shell command string invoking `editor_cmd` with POSIX-quoted `args`.
+pub fn build_editor_shell_command(editor_cmd: &str, args: &[String]) -> String {
+    let mut cmd = editor_cmd.trim().to_string();
+    for arg in args {
+        cmd.push(' ');
+        cmd.push_str(&shell_quote(arg));
+    }
+    cmd
+}
+
+/// Run `editor_cmd` in the foreground via `sh -c "{editor_cmd} \"$@\"" sh <args...>` with
+/// inherited stdio so `$EDITOR` values containing flags or quotes work cleanly.
+pub fn run_editor_foreground(
+    editor_cmd: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+) -> io::Result<std::process::ExitStatus> {
+    let trimmed = editor_cmd.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "external editor command is empty",
+        ));
+    }
+    let script = format!("{trimmed} \"$@\"");
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(script)
+        .arg("sh")
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.status()
+}
+
+/// Suspend the TUI, launch an external editor on `file_path`, wait for it to finish,
+/// and unconditionally restore the TUI.
+///
+/// Editor resolution order: `editor_override` -> `$EDITOR` -> `$VISUAL` -> `"vi"`.
+pub fn run_external_editor(file_path: &Path, editor_override: Option<&str>) -> Result<()> {
+    let editor_cmd = resolve_editor_cmd(editor_override);
+    let args = vec![file_path.to_string_lossy().into_owned()];
 
     restore_terminal().context("failed to suspend terminal before launching editor")?;
 
-    let status_res = Command::new(program).args(args).arg(file_path).status();
+    let status_res = run_editor_foreground(&editor_cmd, &args, None, &[]);
 
     // Always restore TUI before returning any error from the editor
     let restore_res = enter_terminal();
 
-    let status = status_res.with_context(|| format!("failed to launch editor `{program}`"))?;
+    let status = status_res.with_context(|| format!("failed to launch editor `{editor_cmd}`"))?;
     restore_res.context("failed to restore terminal after editor exited")?;
 
     if !status.success() {
-        anyhow::bail!("editor `{program}` exited with status {status}");
+        anyhow::bail!("editor `{editor_cmd}` exited with status {status}");
     }
     Ok(())
 }
@@ -1138,5 +1372,90 @@ mod tests {
         let s_hidden = String::from_utf8(out_hidden).unwrap();
         assert!(!s_hidden.contains("\x1b[?25h"));
         assert!(s_hidden.ends_with("\x1b[?25l"));
+    }
+
+    #[test]
+    fn is_submit_key_and_normalize_kitty_key_event_work() {
+        assert!(is_submit_key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::CONTROL
+        )));
+        assert!(is_submit_key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )));
+        assert!(!is_submit_key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE
+        )));
+        assert!(!is_submit_key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        )));
+        assert!(!is_submit_key(KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::CONTROL
+        )));
+
+        // Shift + lowercase ascii -> uppercase
+        let shifted =
+            normalize_kitty_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::SHIFT));
+        assert_eq!(shifted.code, KeyCode::Char('O'));
+        assert_eq!(shifted.modifiers, KeyModifiers::SHIFT);
+
+        // Ctrl+Shift+o stays untouched
+        let ctrl_shifted = normalize_kitty_key_event(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(ctrl_shifted.code, KeyCode::Char('o'));
+
+        // Plain lowercase stays untouched
+        let plain =
+            normalize_kitty_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert_eq!(plain.code, KeyCode::Char('o'));
+    }
+
+    #[test]
+    fn editor_helpers_parse_program_capabilities_and_shell_quoting() {
+        assert_eq!(editor_program_name("nvim -u NONE").as_deref(), Some("nvim"));
+        assert_eq!(
+            editor_program_name("FOO=bar env -u VIMINIT /usr/bin/VIM --clean").as_deref(),
+            Some("vim")
+        );
+        assert_eq!(
+            editor_program_name(
+                "\"/Applications/Visual Studio Code.app/Contents/bin/code\" --wait"
+            )
+            .as_deref(),
+            Some("code")
+        );
+        assert_eq!(editor_program_name("   "), None);
+        assert_eq!(editor_program_name("ONLY=assignment"), None);
+
+        assert!(is_nvim_editor("nvim"));
+        assert!(is_nvim_editor("/usr/local/bin/nvim-qt"));
+        assert!(!is_nvim_editor("vim"));
+
+        assert!(is_vim_like_editor("nvim"));
+        assert!(is_vim_like_editor("vim"));
+        assert!(is_vim_like_editor("vi"));
+        assert!(is_vim_like_editor("gvim"));
+        assert!(is_vim_like_editor("vimdiff"));
+        assert!(!is_vim_like_editor("nano"));
+        assert!(!is_vim_like_editor("code --wait"));
+
+        assert!(editor_supports_plus_line("nvim"));
+        assert!(editor_supports_plus_line("nano"));
+        assert!(editor_supports_plus_line("emacsclient -t"));
+        assert!(editor_supports_plus_line("less"));
+        assert!(!editor_supports_plus_line("code --wait"));
+
+        assert_eq!(shell_quote("simple.md"), "'simple.md'");
+        assert_eq!(shell_quote("it's a file.md"), "'it'\\''s a file.md'");
+        assert_eq!(
+            build_editor_shell_command("nvim -u NONE", &["+12".into(), "my file.md".into()]),
+            "nvim -u NONE '+12' 'my file.md'"
+        );
     }
 }

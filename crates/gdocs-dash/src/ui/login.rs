@@ -370,7 +370,7 @@ impl LoginModal {
                         "",
                     ),
                     LoginGuideLine::text(
-                        "3. Paste Client ID & Secret below, paste full JSON, or Ctrl+F for file path",
+                        "3. Paste Client ID & Secret below, paste full JSON, or C-f for file path",
                     ),
                 ];
 
@@ -387,10 +387,10 @@ impl LoginModal {
                     0
                 };
                 let hints = [
-                    ("Enter", "Continue"),
+                    ("↵", "Continue"),
                     ("Tab", "Switch field"),
-                    ("Ctrl+F", "JSON path"),
-                    ("Ctrl+R", "Reveal"),
+                    ("C-f", "JSON path"),
+                    ("C-r", "Reveal"),
                     ("Esc", "Close"),
                 ];
 
@@ -427,7 +427,7 @@ impl LoginModal {
                         extra_lines.push(Line::from(vec![
                             Span::styled("  OAuth URL: ", theme::subtext_style()),
                             Span::styled(
-                                "Open Google Sign-In in Browser (click or Ctrl+O)",
+                                "Open Google Sign-In in Browser (click or C-o)",
                                 theme::accent_style()
                                     .add_modifier(Modifier::UNDERLINED)
                                     .underline_color(url_tag),
@@ -460,16 +460,16 @@ impl LoginModal {
                         "Authorize gdocs-dash to access Drive, Google Docs, and Google Sheets.",
                     ),
                     LoginGuideLine::text(
-                        "On a remote/SSH session, copy the URL (Ctrl+Y) or paste the redirected localhost URL below.",
+                        "On a remote/SSH session, copy the URL (C-y) or paste the redirected localhost URL below.",
                     ),
                 ];
                 let fields = [self.redirect_input.clone()];
                 let hints = [
-                    ("Ctrl+O", "Open URL"),
-                    ("Ctrl+Y", "Copy URL"),
-                    ("Enter", "Submit"),
-                    ("Ctrl+B", "Back"),
-                    ("Ctrl+R", "Retry"),
+                    ("C-o", "Open URL"),
+                    ("C-y", "Copy URL"),
+                    ("↵", "Submit"),
+                    ("C-b", "Back"),
+                    ("C-r", "Retry"),
                     ("Esc", "Close"),
                 ];
 

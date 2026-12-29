@@ -793,7 +793,7 @@ fn build_secondary_inspector_lines(ev: &CalendarEvent) -> Vec<Line<'static>> {
         }
     } else if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Press Enter or o for full details.",
+            "Press ↵ or i for full details.",
             theme::dim_style(),
         )));
     }

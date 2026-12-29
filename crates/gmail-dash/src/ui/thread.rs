@@ -234,7 +234,7 @@ pub fn thread_footer_hints(
         KeyHint::new("a", "Reply All", !focused_is_draft),
         KeyHint::new("f", "Forward", !focused_is_draft),
         KeyHint::new("e", "Edit Draft", focused_is_draft),
-        KeyHint::new("v", "$EDITOR", focused_is_draft),
+        KeyHint::new("v", "Editor", focused_is_draft),
         KeyHint::new("S", "Send Draft", focused_is_draft),
         KeyHint::new("D", "Discard", focused_is_draft),
         KeyHint::new("Y/M/N", "RSVP", focused_has_ics),
@@ -242,7 +242,7 @@ pub fn thread_footer_hints(
         KeyHint::new("D", "Resolve", focused_has_docs && !focused_is_draft),
         KeyHint::new("i", "Preview", focused_has_attachments),
         KeyHint::new("h/l", "Pan Table", has_wide_table),
-        KeyHint::enabled("o/E", "Fold"),
+        KeyHint::enabled("↵/E", "Fold Msg"),
         KeyHint::enabled("Z", "Quotes"),
         KeyHint::enabled("A", "Archive"),
         KeyHint::enabled("c", "Category"),
@@ -534,7 +534,7 @@ pub fn render_thread(
             lines.push(Line::from(vec![
                 Span::styled(rail, rail_style),
                 Span::styled(
-                    "  [e] Edit inline  [v] $EDITOR  [S] Send draft  [D] Discard draft",
+                    "  [e] Edit inline  [v] Editor  [S] Send draft  [D] Discard draft",
                     Style::default()
                         .fg(theme::MOCHA_YELLOW)
                         .bg(header_bg)

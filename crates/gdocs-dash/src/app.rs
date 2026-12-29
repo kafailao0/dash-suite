@@ -12,8 +12,7 @@ use chrono::{DateTime, Utc};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    KeyboardEnhancementFlags, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    MouseEvent, MouseEventKind,
 };
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -30,12 +29,14 @@ use dash_ui::focus::FocusState;
 use dash_ui::footer::{DynamicFooter, FooterModel, KeyHint, Toast};
 use dash_ui::modals::{
     open_url, DiscardAction, DiscardModal, ExitAction, ExitModal, HelpEntry, HelpModal,
-    HelpSection, LinkPickerAction, LinkPickerModal, OpenUrlStatus, EXIT_CODE_RESTART,
+    HelpSection, LinkItem, LinkPickerAction, LinkPickerModal, OpenUrlStatus, EXIT_CODE_RESTART,
 };
 use dash_ui::terminal::{
     clear_terminal_badges_on_quit, clear_terminal_badges_on_restart, copy_to_clipboard,
-    delete_kitty_images, emit_osc8_overlay_with_cursor, is_kitty, is_kmux_managed,
-    query_terminal_cell_size, restore_terminal, set_pin_icon, set_window_title, HyperlinkRegistry,
+    delete_kitty_images, editor_supports_plus_line, emit_osc8_overlay_with_cursor, is_kmux_managed,
+    is_submit_key, is_vim_like_editor, normalize_kitty_key_event, pop_kitty_keyboard_flags,
+    push_kitty_keyboard_flags, query_terminal_cell_size, resolve_editor_cmd, restore_terminal,
+    run_editor_foreground, set_pin_icon, set_window_title, HyperlinkRegistry,
 };
 use dash_ui::theme::{self, ThemeMode, ThemeWatcher};
 use dash_ui::vi_input::{ViAction, ViInput, ViMode};
@@ -61,8 +62,7 @@ use crate::docs::diff_ot::{
 use crate::docs::editor::{DocEditorAction, DocEditorMode, DocEditorState, DocFlushBatch};
 use crate::docs::markdown_sync::{
     align_markdown_to_editable_paragraphs, diff_markdown_to_batch_requests, export_tab_to_markdown,
-    markdown_to_initial_doc_requests, resolve_external_editor, sanitize_tab_filename,
-    ExportedTabMarkdown,
+    markdown_to_initial_doc_requests, sanitize_tab_filename, ExportedTabMarkdown,
 };
 use crate::model::doc::GoogleDocument;
 use crate::model::sheet::{GoogleSpreadsheet, GridData};
@@ -642,6 +642,7 @@ impl App {
             if event::poll(timeout)? {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        let key = normalize_kitty_key_event(key);
                         if let Some(exit) = self.handle_key(key) {
                             self.persist_on_exit(exit).await;
                             return Ok(exit);
@@ -2107,7 +2108,7 @@ impl App {
                     }
                 }
                 self.toast_error(format!(
-                    "Sheet save failed (Ctrl+S retry · Ctrl+Q discard): {error}"
+                    "Sheet save failed (C-↵ retry · C-q discard): {error}"
                 ));
             }
             BgEvent::ImageLoaded {
@@ -2944,14 +2945,11 @@ impl App {
         args: &[String],
         fallback_url: &str,
     ) {
-        let kitty_kbd = is_kitty();
         {
             let mut stdout = io::stdout();
             let _ = stdout.write_all(b"\x1b[0 q\x1b]112\x07");
             let _ = delete_kitty_images(&mut stdout);
-            if kitty_kbd {
-                let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
-            }
+            let _ = pop_kitty_keyboard_flags(&mut stdout);
             let _ = crossterm::execute!(
                 stdout,
                 DisableBracketedPaste,
@@ -2981,14 +2979,7 @@ impl App {
                 EnableBracketedPaste,
                 EnableFocusChange
             );
-            if kitty_kbd {
-                let _ = crossterm::execute!(
-                    stdout,
-                    PushKeyboardEnhancementFlags(
-                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    )
-                );
-            }
+            let _ = push_kitty_keyboard_flags(&mut stdout);
             let _ = set_window_title(&mut stdout, "gdocs-dash");
             let _ = set_pin_icon(&mut stdout, PIN_ICON_GDOCS);
             let _ = stdout.flush();
@@ -3255,12 +3246,12 @@ impl App {
         // Sticky error banner shortcuts work in BOTH Edit & Viewing modes!
         let has_failed_batch =
             matches!(&self.active_view, ActiveView::Doc(d) if d.flush_state.has_failed());
-        if has_failed_batch && key.modifiers.contains(KeyModifiers::CONTROL) {
-            if key.code == KeyCode::Char('s') {
+        if has_failed_batch {
+            if is_submit_key(key) {
                 self.retry_failed_doc_flush(false);
                 return;
             }
-            if key.code == KeyCode::Char('x') {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
                 self.confirm_modal.open_for(
                     "Discard Failed Save Batch",
                     "Discard the failed save batch and revert unsaved edits?",
@@ -3609,7 +3600,7 @@ impl App {
             KeyCode::Esc => {
                 if has_failed_batch {
                     self.toast_warning(
-                        "Save failed — press Ctrl+S to retry or Ctrl+X to discard before leaving",
+                        "Save failed — press C-↵ to retry or C-x to discard before leaving",
                     );
                     return;
                 }
@@ -3634,7 +3625,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('o') if ctrl => {
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 if let ActiveView::Doc(doc) = &self.active_view {
                     let file = doc.file.clone();
                     let opened = self.open_file_in_new_tab(file);
@@ -3643,7 +3634,7 @@ impl App {
                     }
                 }
             }
-            // Ctrl+S in Reader mode toggles Drive Star
+            // C-s in Reader mode toggles Drive Star
             KeyCode::Char('s') if ctrl => {
                 self.toggle_star_active_doc();
             }
@@ -4147,6 +4138,7 @@ impl App {
             }
             // `c`: Create comment (Visual = selection quote, Doc Normal = paragraph quote, Comments = doc-level)
             KeyCode::Char('c') => {
+                let mut opened = false;
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if in_comments {
                         self.comment_modal.open_new(None);
@@ -4160,17 +4152,25 @@ impl App {
                         let q = if quote.is_empty() { None } else { Some(quote) };
                         self.comment_modal.open_new(q);
                     }
+                    opened = true;
+                }
+                if opened {
+                    self.ensure_comments_sidebar_visible_for_inline(None);
                 }
             }
             // `r`: Reply to selected comment thread from EITHER column!
             KeyCode::Char('r') => {
-                if let ActiveView::Doc(doc) = &self.active_view {
-                    if let Some(c) = doc.selected_comment() {
-                        self.comment_modal
-                            .open_reply(c.id.clone(), c.author.display().to_string());
-                    } else {
-                        self.toast_info("No comment thread selected (`J`/`K` to select)");
-                    }
+                let reply_target = if let ActiveView::Doc(doc) = &self.active_view {
+                    doc.selected_comment()
+                        .map(|c| (c.id.clone(), c.author.display().to_string()))
+                } else {
+                    None
+                };
+                if let Some((cid, author)) = reply_target {
+                    self.comment_modal.open_reply(cid.clone(), author);
+                    self.ensure_comments_sidebar_visible_for_inline(Some(&cid));
+                } else {
+                    self.toast_info("No comment thread selected (`J`/`K` to select)");
                 }
             }
             // `D`: Resolve / Reopen selected comment thread with confirmation modal (from EITHER column!)
@@ -4251,19 +4251,19 @@ impl App {
                     self.toast_info(if self.offline {
                         "Edit Mode (offline preview — changes stay local)"
                     } else if had_visual {
-                        "Edit Mode (VISUAL) · Ctrl+B/I/`/K format · M viewing"
+                        "Edit Mode (VISUAL) · C-b/i/`/k format · M viewing"
                     } else if start_insert {
-                        "Edit Mode (INSERT) · Ctrl+S save · M viewing · Ctrl+Q discard"
+                        "Edit Mode (INSERT) · C-↵ save · M viewing · C-q discard"
                     } else {
-                        "Edit Mode (NORMAL) · i insert · t table · Ctrl+S save · M viewing"
+                        "Edit Mode (NORMAL) · i insert · t table · C-↵ save · M viewing"
                     });
                 }
             }
             KeyCode::Char('I') => {
                 if self.offline {
-                    self.toast_warning("Offline mode — external $EDITOR sync disabled");
+                    self.toast_warning("Offline mode — external editor sync disabled");
                 } else if has_failed_batch {
-                    self.toast_warning("Resolve failed save batch (Ctrl+S / Ctrl+X) first");
+                    self.toast_warning("Resolve failed save batch (C-↵ / C-x) first");
                 } else if let ActiveView::Doc(doc) = &self.active_view {
                     let cursor_block_idx = doc
                         .rendered
@@ -4916,8 +4916,8 @@ impl App {
             return;
         }
 
-        // 4. Global Sheet Ctrl+S (retry failed / flush pending / star in Viewing) & Ctrl+Q (discard)
-        if ctrl && key.code == KeyCode::Char('s') {
+        // 4. Global Sheet C-↵ (retry failed / flush pending), C-s (Star toggle in Viewing) & C-q (discard)
+        if is_submit_key(key) {
             let (has_failed, has_pending, editing) = match &self.active_view {
                 ActiveView::Sheet(s) => (
                     s.failed_batch.is_some(),
@@ -4930,11 +4930,15 @@ impl App {
                 self.retry_failed_sheet_flush();
             } else if has_pending {
                 self.spawn_flush_active_sheet();
-            } else if !editing {
-                // Toggle Drive Star in Viewing mode!
-                self.toggle_star_active_doc();
-            } else {
+            } else if editing {
                 self.toast_info("All edits already saved");
+            }
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('s') {
+            let editing = matches!(&self.active_view, ActiveView::Sheet(s) if s.editing);
+            if !editing {
+                self.toggle_star_active_doc();
             }
             return;
         }
@@ -5064,7 +5068,7 @@ impl App {
             KeyCode::Esc => {
                 if has_failed {
                     self.toast_warning(
-                        "Save failed — press Ctrl+S to retry or Ctrl+Q to discard before leaving",
+                        "Save failed — press C-↵ to retry or C-q to discard before leaving",
                     );
                     return;
                 }
@@ -5096,7 +5100,7 @@ impl App {
                 }
                 return;
             }
-            KeyCode::Char('o') if ctrl => {
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 if matches!(&self.active_view, ActiveView::Sheet(s) if !s.pending_batch.is_empty() && s.failed_batch.is_none())
                 {
                     self.spawn_flush_active_sheet();
@@ -5183,17 +5187,23 @@ impl App {
                         }
                     };
                     self.comment_modal.open_new(q);
+                    self.ensure_comments_sidebar_visible_for_inline(None);
                 }
                 return;
             }
             KeyCode::Char('r') if !ctrl => {
-                if let ActiveView::Sheet(sheet) = &self.active_view {
-                    if let Some(c) = sheet.selected_comment() {
-                        self.comment_modal
-                            .open_reply(c.id.clone(), c.author.display().to_string());
-                    } else {
-                        self.toast_info("No comment selected to reply to");
-                    }
+                let reply_target = if let ActiveView::Sheet(sheet) = &self.active_view {
+                    sheet
+                        .selected_comment()
+                        .map(|c| (c.id.clone(), c.author.display().to_string()))
+                } else {
+                    None
+                };
+                if let Some((cid, author)) = reply_target {
+                    self.comment_modal.open_reply(cid.clone(), author);
+                    self.ensure_comments_sidebar_visible_for_inline(Some(&cid));
+                } else {
+                    self.toast_info("No comment selected to reply to");
                 }
                 return;
             }
@@ -5421,7 +5431,7 @@ impl App {
                     } else {
                         sheet.editing = true;
                         self.toast_info(
-                            "Entered Editing mode (Ctrl+S save · M Viewing · Ctrl+Q discard)",
+                            "Entered Editing mode (C-↵ save · M Viewing · C-q discard)",
                         );
                     }
                 }
@@ -5733,7 +5743,7 @@ impl App {
                     let refresh_state = if let ActiveView::Sheet(sheet) = &mut self.active_view {
                         if sheet.failed_batch.is_some() {
                             Some(Err(
-                                "Unsaved failed edits — press Ctrl+S to retry or Ctrl+Q to discard before refreshing",
+                                "Unsaved failed edits — press C-↵ to retry or C-q to discard before refreshing",
                             ))
                         } else if !sheet.pending_batch.is_empty() {
                             sheet.pending_batch.structural_reload = true;
@@ -5843,7 +5853,7 @@ impl App {
             KeyCode::Char('I') if !editing => {
                 if let ActiveView::Sheet(sheet) = &self.active_view {
                     if !sheet.can_edit() && !self.offline {
-                        self.toast_warning("Read-only spreadsheet — cannot edit in $EDITOR");
+                        self.toast_warning("Read-only spreadsheet — cannot edit in editor");
                     } else {
                         self.pending_external_sheet_editor = Some(PendingExternalSheetEditor {
                             file_id: sheet.file.id.clone(),
@@ -6148,13 +6158,30 @@ impl App {
                     self.open_sharing_modal(file);
                 }
             }
-            KeyCode::Char('o') if ctrl => {
+            KeyCode::Enter if is_submit_key(key) => {
                 if let Some(file) = self.selected_file().cloned() {
                     self.single_file_mode = true;
                     self.open_file(file, None);
                 }
             }
-            KeyCode::Char('o') | KeyCode::Enter => {
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                if let Some(file) = self.selected_file().cloned() {
+                    // Mark file viewed/read when popping out to a new kmux tab
+                    let me = self.current_user().cloned();
+                    let comments_copy = self.cache.get_comments(&file.id).map(|c| c.to_vec());
+                    self.state.record_opened(&file.id);
+                    self.state.mark_read(
+                        &file.id,
+                        comments_copy.as_deref(),
+                        me.as_ref(),
+                        Utc::now(),
+                    );
+                    let _ = self.state.save(&self.paths.state_file);
+                    self.rebuild_dashboard_rows();
+                    self.open_file_in_new_tab(file);
+                }
+            }
+            KeyCode::Enter => {
                 if let Some(group) = self
                     .rows
                     .get(self.cursor)
@@ -6177,30 +6204,23 @@ impl App {
             }
             KeyCode::Char('O') => {
                 if let Some(file) = self.selected_file().cloned() {
-                    // Mark file viewed/read when popping out to a new kmux tab
-                    let me = self.current_user().cloned();
-                    let comments_copy = self.cache.get_comments(&file.id).map(|c| c.to_vec());
-                    self.state.record_opened(&file.id);
-                    self.state.mark_read(
-                        &file.id,
-                        comments_copy.as_deref(),
-                        me.as_ref(),
-                        Utc::now(),
-                    );
-                    let _ = self.state.save(&self.paths.state_file);
-                    self.rebuild_dashboard_rows();
-                    self.open_file_in_new_tab(file);
+                    let links = self.dashboard_links_for_file(&file);
+                    if links.is_empty() {
+                        self.toast_info("No links found for selected file");
+                    } else {
+                        self.link_picker.open_with_links(links);
+                    }
                 }
             }
             KeyCode::Char('I') => {
                 if self.offline {
-                    self.toast_warning("Offline mode — external $EDITOR sync disabled");
+                    self.toast_warning("Offline mode — external editor sync disabled");
                 } else if let Some(file) = self.selected_file().cloned() {
                     if file.kind == FileKind::Doc {
                         self.pending_external_after_load = Some(file.id.clone());
                         self.open_file(file, None);
                     } else {
-                        self.toast_info("External Markdown $EDITOR is for Google Docs");
+                        self.toast_info("External Markdown editor is for Google Docs");
                     }
                 }
             }
@@ -6682,6 +6702,15 @@ impl App {
                     }
                 }
                 ActiveView::Doc(doc) => {
+                    let inline_comp = if self.comment_modal.open
+                        && self.comment_modal.supports_inline()
+                        && full.width >= 60
+                        && doc.pane_mode != DocPaneMode::DocFullWidth
+                    {
+                        Some(&mut self.comment_modal)
+                    } else {
+                        None
+                    };
                     let (imgs, ed_cur) = render_doc_page(
                         layout[0],
                         buf,
@@ -6693,12 +6722,22 @@ impl App {
                         spinner_tick,
                         now,
                         &mut self.hyperlinks,
+                        inline_comp,
                     );
                     visible_doc_images = imgs;
                     desired_cursor = ed_cur;
                 }
                 ActiveView::Sheet(sheet) => {
-                    render_sheet_page(
+                    let inline_comp = if self.comment_modal.open
+                        && self.comment_modal.supports_inline()
+                        && full.width >= 76
+                        && sheet.pane_mode != SheetPaneMode::GridFull
+                    {
+                        Some(&mut self.comment_modal)
+                    } else {
+                        None
+                    };
+                    let inline_cur = render_sheet_page(
                         layout[0],
                         buf,
                         sheet,
@@ -6706,6 +6745,7 @@ impl App {
                         theme_mode == ThemeMode::Light,
                         now,
                         &mut self.hyperlinks,
+                        inline_comp,
                     );
                     if sheet.cell_editor.open {
                         desired_cursor = sheet.cell_editor.render_anchored(
@@ -6713,13 +6753,15 @@ impl App {
                             sheet.active_cell_screen_rect,
                             buf,
                         );
+                    } else {
+                        desired_cursor = inline_cur;
                     }
                 }
             }
 
             if self.sheet_goto_active && layout[1].height >= 3 {
                 let block = Block::default()
-                    .title(" : Go To Cell / Range / Tab (Enter: jump · Esc: cancel) ")
+                    .title(" : Go To Cell / Range / Tab (↵: jump · Esc: cancel) ")
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(theme::focused_border_style())
@@ -6729,7 +6771,7 @@ impl App {
                 desired_cursor = self.sheet_goto_input.render(inner, buf, true);
             } else if self.page_search_active && layout[1].height >= 3 {
                 let block = Block::default()
-                    .title(" Search (live filter · Enter: jump · Esc: cancel) ")
+                    .title(" Search (live filter · ↵: jump · Esc: cancel) ")
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(theme::focused_border_style())
@@ -6742,25 +6784,37 @@ impl App {
             // Footer
             DynamicFooter::new(&self.footer).render(layout[2], buf);
 
+            let comment_rendered_inline = self.comment_modal.open
+                && self.comment_modal.supports_inline()
+                && match &self.active_view {
+                    ActiveView::Doc(d) => {
+                        full.width >= 60 && d.pane_mode != DocPaneMode::DocFullWidth
+                    }
+                    ActiveView::Sheet(s) => {
+                        full.width >= 76 && s.pane_mode != SheetPaneMode::GridFull
+                    }
+                    ActiveView::Dashboard => false,
+                };
+
             // Modals layered cleanly on top
             if self.create_modal.open {
                 desired_cursor = self.create_modal.render(full, buf);
             }
             if self.snooze_modal.open {
                 self.snooze_modal.render(full, buf);
+                desired_cursor = None;
             }
             if self.comment_filter_modal.open {
                 if let Some((cfg, counts)) = filter_counts_and_cfg {
                     self.comment_filter_modal.render(full, buf, cfg, counts);
                 }
+                desired_cursor = None;
             }
             if self.post_picker_modal.open {
                 self.post_picker_modal.render(full, buf);
+                desired_cursor = None;
             }
-            if self.confirm_modal.open {
-                self.confirm_modal.render(full, buf);
-            }
-            if self.comment_modal.open {
+            if self.comment_modal.open && !comment_rendered_inline {
                 desired_cursor = self.comment_modal.render(full, buf);
             }
             if self.text_prompt.open {
@@ -6771,30 +6825,38 @@ impl App {
             }
             if self.table_menu_modal.open {
                 self.table_menu_modal.render(full, buf);
+                desired_cursor = None;
             }
             if self.insert_table_modal.open {
                 self.insert_table_modal.render(full, buf);
+                desired_cursor = None;
             }
             if self.sheet_tabs_modal.open {
                 self.sheet_tabs_modal.render(full, buf);
+                desired_cursor = None;
             }
             if self.dropdown_picker_modal.open {
                 self.dropdown_picker_modal.render(full, buf);
+                desired_cursor = None;
             }
             if self.sheet_format_modal.open {
                 self.sheet_format_modal.render(full, buf);
+                desired_cursor = None;
             }
             if self.sheet_table_modal.open {
                 self.sheet_table_modal.render(full, buf);
+                desired_cursor = None;
             }
             if self.cell_note_modal.open {
                 desired_cursor = self.cell_note_modal.render(full, buf);
             }
             if self.conflict_modal.open {
                 self.conflict_modal.render(full, buf);
+                desired_cursor = None;
             }
             if self.api_error_modal.open {
                 self.api_error_modal.render(full, buf, &mut self.hyperlinks);
+                desired_cursor = None;
             }
             if self.sharing_modal.open {
                 desired_cursor = self.sharing_modal.render(full, buf);
@@ -6805,22 +6867,31 @@ impl App {
                     .current_image()
                     .and_then(|img| self.loaded_images.get(&img.object_id));
                 zoom_payload = self.image_zoom_modal.render(full, buf, loaded, cell_px);
+                desired_cursor = None;
             }
             if self.link_picker.open {
                 self.link_picker
                     .render_with_hyperlinks(full, buf, Some(&mut self.hyperlinks));
+                desired_cursor = None;
             }
             if self.login_modal.open {
                 desired_cursor = self.login_modal.render(full, buf, &mut self.hyperlinks);
             }
             if self.help_modal.open {
                 self.help_modal.render(full, buf);
+                desired_cursor = None;
+            }
+            if self.confirm_modal.open {
+                self.confirm_modal.render(full, buf);
+                desired_cursor = None;
             }
             if self.discard_modal.open {
                 self.discard_modal.render(full, buf);
+                desired_cursor = None;
             }
             if self.exit_modal.open {
                 self.exit_modal.render(full, buf);
+                desired_cursor = None;
             }
 
             if theme_mode == ThemeMode::Light {
@@ -6948,8 +7019,8 @@ impl App {
                     self.state.type_filter.label()
                 );
                 self.footer.hints = vec![
-                    KeyHint::enabled("o/Enter", "Open"),
-                    KeyHint::enabled("O", "New Tab"),
+                    KeyHint::enabled("↵/C-↵/S-↵", "Open"),
+                    KeyHint::enabled("O", "Links"),
                     KeyHint::enabled("1-4/Tab", "Tabs"),
                     KeyHint::enabled("T", "Type"),
                     KeyHint::enabled("/", "Search"),
@@ -6981,15 +7052,15 @@ impl App {
                     );
                     self.footer.hints = if ed.is_insert_mode() {
                         vec![
-                            KeyHint::enabled("Ctrl+B/I/`/K", "Format/Link"),
-                            KeyHint::enabled("Ctrl+S", "Save"),
+                            KeyHint::enabled("C-b/i/`/k", "Format/Link"),
+                            KeyHint::enabled("C-↵", "Save"),
                             KeyHint::enabled("Tab/S-Tab", "Indent/Cell"),
                             KeyHint::enabled("Esc", "Normal"),
-                            KeyHint::enabled("Ctrl+Q", "Discard"),
+                            KeyHint::enabled("C-q", "Discard"),
                         ]
                     } else if ed.is_visual_mode() {
                         vec![
-                            KeyHint::enabled("Ctrl+B/I/`/K", "Format/Link"),
+                            KeyHint::enabled("C-b/i/`/k", "Format/Link"),
                             KeyHint::enabled("d/c/y/p", "Edit"),
                             KeyHint::enabled("t", "Merge Cells"),
                             KeyHint::enabled("u/U/~", "Case"),
@@ -7000,10 +7071,10 @@ impl App {
                             KeyHint::enabled("i/a/o", "Insert"),
                             KeyHint::enabled("v/V", "Visual"),
                             KeyHint::enabled("t", "Table"),
-                            KeyHint::enabled("u/Ctrl+R", "Undo/Redo"),
-                            KeyHint::enabled("Ctrl+S", "Save"),
+                            KeyHint::enabled("u/C-r", "Undo/Redo"),
+                            KeyHint::enabled("C-↵", "Save"),
                             KeyHint::enabled("M", "Viewing"),
-                            KeyHint::enabled("Ctrl+Q", "Discard"),
+                            KeyHint::enabled("C-q", "Discard"),
                         ]
                     };
                 } else {
@@ -7027,7 +7098,7 @@ impl App {
                             KeyHint::enabled("D/X", "Resolve/Del"),
                             KeyHint::enabled("C", "Filter"),
                             KeyHint::enabled("t/T", "Fold"),
-                            KeyHint::enabled("Enter", "Jump"),
+                            KeyHint::enabled("↵", "Jump"),
                             KeyHint::enabled("Esc", esc_label),
                         ]
                     } else {
@@ -7072,26 +7143,26 @@ impl App {
                         KeyHint::enabled("D/X", "Resolve/Del"),
                         KeyHint::enabled("C", "Filter"),
                         KeyHint::enabled("t/T", "Fold"),
-                        KeyHint::enabled("Enter", "Jump"),
+                        KeyHint::enabled("↵", "Jump"),
                         KeyHint::enabled("Esc", esc_label),
                     ]
                 } else if sheet.editing {
                     vec![
-                        KeyHint::enabled("Enter/i", "Edit Cell"),
+                        KeyHint::enabled("↵/i", "Edit Cell"),
                         KeyHint::enabled("b", "Format"),
                         KeyHint::enabled("t", "Table/Sort"),
-                        KeyHint::enabled("Ctrl+K", "Link"),
+                        KeyHint::enabled("C-k", "Link"),
                         KeyHint::enabled("N", "Note"),
                         KeyHint::enabled("y/p/d", "Yank/Paste/Cut"),
-                        KeyHint::enabled("u/Ctrl+R", "Undo/Redo"),
-                        KeyHint::enabled("Ctrl+S", "Save"),
+                        KeyHint::enabled("u/C-r", "Undo/Redo"),
+                        KeyHint::enabled("C-↵", "Save"),
                         KeyHint::enabled("M", "Viewing"),
-                        KeyHint::enabled("Ctrl+Q", "Discard"),
+                        KeyHint::enabled("C-q", "Discard"),
                     ]
                 } else {
                     vec![
-                        KeyHint::enabled("M/Enter", "Edit"),
-                        KeyHint::enabled("I", "$EDITOR"),
+                        KeyHint::enabled("M/↵", "Edit"),
+                        KeyHint::enabled("I", "Editor"),
                         KeyHint::enabled(":", "GoTo"),
                         KeyHint::enabled("o/</>", "Tabs"),
                         KeyHint::enabled("W/|/=", "Wrap/Div/Fx"),
@@ -7573,14 +7644,11 @@ impl App {
             .unwrap_or(1);
 
         // 2. Suspend TUI cleanly (reset cursor/OSC 12, pop Kitty kbd, disable bracketed paste/focus/mouse/raw, leave alt screen)
-        let kitty_kbd = is_kitty();
         {
             let mut stdout = io::stdout();
             let _ = stdout.write_all(b"\x1b[0 q\x1b]112\x07");
             let _ = delete_kitty_images(&mut stdout);
-            if kitty_kbd {
-                let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
-            }
+            let _ = pop_kitty_keyboard_flags(&mut stdout);
             let _ = crossterm::execute!(
                 stdout,
                 DisableBracketedPaste,
@@ -7593,40 +7661,35 @@ impl App {
         }
         self.last_cursor_appearance = CursorAppearance::Default;
 
-        // 3. Launch external `$VISUAL` -> `$EDITOR` -> `nvim` with inherited stdio
-        let (bin, extra_args) = resolve_external_editor();
-        let bin_lower = std::path::Path::new(&bin)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&bin)
-            .to_ascii_lowercase();
-        let is_vim_like = matches!(bin_lower.as_str(), "nvim" | "vim" | "vi" | "view");
-
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.args(&extra_args);
-        if is_vim_like {
+        // 3. Launch external `$EDITOR` -> `$VISUAL` -> `vi` with inherited stdio
+        let editor = resolve_editor_cmd(None);
+        let mut editor_args: Vec<String> = Vec::new();
+        if is_vim_like_editor(&editor) {
             if paths.len() > 1 {
-                cmd.arg("-p");
+                editor_args.push("-p".to_string());
             }
             if active_tab_idx > 0 {
-                cmd.arg(format!("+tabnext {}", active_tab_idx + 1));
+                editor_args.push(format!("+tabnext {}", active_tab_idx + 1));
             }
-            cmd.arg(format!("+{cursor_md_line}"));
+            editor_args.push(format!("+{cursor_md_line}"));
             for p in &paths {
-                cmd.arg(p);
+                editor_args.push(p.to_string_lossy().into_owned());
             }
         } else {
-            cmd.arg(format!("+{cursor_md_line}"));
+            if editor_supports_plus_line(&editor) {
+                editor_args.push(format!("+{cursor_md_line}"));
+            }
             if let Some(p) = paths.get(active_tab_idx) {
-                cmd.arg(p);
+                editor_args.push(p.to_string_lossy().into_owned());
+            }
+            for (i, p) in paths.iter().enumerate() {
+                if i != active_tab_idx {
+                    editor_args.push(p.to_string_lossy().into_owned());
+                }
             }
         }
 
-        let status_res = cmd
-            .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
-            .status();
+        let status_res = run_editor_foreground(&editor, &editor_args, None, &[]);
 
         // 4. Restore TUI cleanly + invalidate Kitty image transmission state
         {
@@ -7639,14 +7702,7 @@ impl App {
                 EnableBracketedPaste,
                 EnableFocusChange
             );
-            if kitty_kbd {
-                let _ = crossterm::execute!(
-                    stdout,
-                    PushKeyboardEnhancementFlags(
-                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    )
-                );
-            }
+            let _ = push_kitty_keyboard_flags(&mut stdout);
             let _ = stdout.flush();
         }
         for img in self.loaded_images.values_mut() {
@@ -7660,13 +7716,13 @@ impl App {
             Ok(s) => s,
             Err(err) => {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
-                self.toast_error(format!("Failed to launch {bin}: {err}"));
+                self.toast_error(format!("Failed to launch {editor}: {err}"));
                 return;
             }
         };
         if !status.success() {
             let _ = std::fs::remove_dir_all(&tmp_dir);
-            self.toast_warning(format!("{bin} exited with {status} — edits not synced"));
+            self.toast_warning(format!("{editor} exited with {status} — edits not synced"));
             return;
         }
 
@@ -7724,7 +7780,7 @@ impl App {
                     }
                     Err(err) => {
                         let _ = tx.send(BgEvent::ApiError(format!(
-                            "Post-$EDITOR fetch failed: {err:#}"
+                            "Post-editor fetch failed: {err:#}"
                         )));
                     }
                 },
@@ -7765,7 +7821,7 @@ impl App {
                             }
                             if !conflict_snippets.is_empty() {
                                 let _ = tx.send(BgEvent::ApiError(format!(
-                                    "$EDITOR conflict with concurrent remote edits on: {}",
+                                    "Editor conflict with concurrent remote edits on: {}",
                                     conflict_snippets.join("; ")
                                 )));
                                 return;
@@ -7791,26 +7847,26 @@ impl App {
                                     }
                                     Err(err) => {
                                         let _ = tx.send(BgEvent::ApiError(format!(
-                                            "Post-$EDITOR fetch failed: {err:#}"
+                                            "Post-editor fetch failed: {err:#}"
                                         )));
                                     }
                                 },
                                 Err(err) => {
                                     let _ = tx.send(BgEvent::ApiError(format!(
-                                        "$EDITOR rebased save failed: {err}"
+                                        "Editor rebased save failed: {err}"
                                     )));
                                 }
                             }
                         }
                         Err(err) => {
                             let _ = tx.send(BgEvent::ApiError(format!(
-                                "$EDITOR conflict reload failed: {err:#}"
+                                "Editor conflict reload failed: {err:#}"
                             )));
                         }
                     }
                 }
                 Err(DocsWriteError::Other(err)) => {
-                    let _ = tx.send(BgEvent::ApiError(format!("$EDITOR save failed: {err:#}")));
+                    let _ = tx.send(BgEvent::ApiError(format!("Editor save failed: {err:#}")));
                 }
             }
         });
@@ -7865,14 +7921,11 @@ impl App {
         }
 
         // Suspend TUI cleanly
-        let kitty_kbd = is_kitty();
         {
             let mut stdout = io::stdout();
             let _ = stdout.write_all(b"\x1b[0 q\x1b]112\x07");
             let _ = delete_kitty_images(&mut stdout);
-            if kitty_kbd {
-                let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
-            }
+            let _ = pop_kitty_keyboard_flags(&mut stdout);
             let _ = crossterm::execute!(
                 stdout,
                 DisableBracketedPaste,
@@ -7885,18 +7938,15 @@ impl App {
         }
         self.last_cursor_appearance = CursorAppearance::Default;
 
-        // Launch `$VISUAL` -> `$EDITOR` -> `nvim +{row+1}`
-        let (bin, extra_args) = resolve_external_editor();
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.args(&extra_args);
-        cmd.arg(format!("+{}", req.cursor_row + 1));
-        cmd.arg(&tsv_path);
+        // Launch `$EDITOR` -> `$VISUAL` -> `vi`
+        let editor = resolve_editor_cmd(None);
+        let mut editor_args: Vec<String> = Vec::new();
+        if editor_supports_plus_line(&editor) {
+            editor_args.push(format!("+{}", req.cursor_row + 1));
+        }
+        editor_args.push(tsv_path.to_string_lossy().into_owned());
 
-        let status_res = cmd
-            .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
-            .status();
+        let status_res = run_editor_foreground(&editor, &editor_args, None, &[]);
 
         // Restore TUI cleanly + invalidate Kitty image transmission state
         {
@@ -7909,14 +7959,7 @@ impl App {
                 EnableBracketedPaste,
                 EnableFocusChange
             );
-            if kitty_kbd {
-                let _ = crossterm::execute!(
-                    stdout,
-                    PushKeyboardEnhancementFlags(
-                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    )
-                );
-            }
+            let _ = push_kitty_keyboard_flags(&mut stdout);
             let _ = stdout.flush();
         }
         for img in self.loaded_images.values_mut() {
@@ -7936,7 +7979,7 @@ impl App {
                 return;
             }
             Err(err) => {
-                self.toast_error(format!("Failed to launch `{bin}`: {err}"));
+                self.toast_error(format!("Failed to launch `{editor}`: {err}"));
                 return;
             }
         }
@@ -7970,8 +8013,90 @@ impl App {
                 sheet.apply_cell_edits(diffs);
             }
         }
-        self.toast_info(format!("Syncing {n} changed cell(s) from $EDITOR..."));
+        self.toast_info(format!("Syncing {n} changed cell(s) from editor..."));
         self.spawn_flush_active_sheet();
+    }
+
+    /// Auto-reveal the Comments sidebar on wide terminals when opening an inline New Comment or
+    /// Reply composer (`>= 60` cols for Docs, `>= 76` cols for Sheets) and expand the parent thread.
+    fn ensure_comments_sidebar_visible_for_inline(&mut self, reply_comment_id: Option<&str>) {
+        let me = self.current_user().cloned();
+        match &mut self.active_view {
+            ActiveView::Doc(doc) if self.last_term_width >= 60 => {
+                if doc.pane_mode == DocPaneMode::DocFullWidth {
+                    doc.pane_mode = DocPaneMode::CommentsSplit;
+                    doc.user_overrode_pane = true;
+                }
+                if doc.comment_cfg.base == CommentBaseFilter::Hidden {
+                    doc.comment_cfg.base = CommentBaseFilter::OpenOnly;
+                    doc.recompute_comment_views(me.as_ref());
+                }
+                if let Some(cid) = reply_comment_id {
+                    if let Some(item) = doc
+                        .displayed_comments
+                        .iter()
+                        .find(|d| d.comment.id == cid)
+                        .cloned()
+                    {
+                        doc.comments_sidebar.expand_thread(&item);
+                    }
+                }
+            }
+            ActiveView::Sheet(sheet) if self.last_term_width >= 76 => {
+                if sheet.pane_mode == SheetPaneMode::GridFull {
+                    sheet.pane_mode = SheetPaneMode::CommentsSplit;
+                    sheet.user_overrode_pane = true;
+                }
+                if sheet.comment_cfg.base == CommentBaseFilter::Hidden {
+                    sheet.comment_cfg.base = CommentBaseFilter::OpenOnly;
+                    sheet.recompute_comment_views(me.as_ref());
+                }
+                if let Some(cid) = reply_comment_id {
+                    if let Some(item) = sheet
+                        .displayed_comments
+                        .iter()
+                        .find(|d| d.comment.id == cid)
+                        .cloned()
+                    {
+                        sheet.comments_sidebar.expand_thread(&item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Collect links for a file selected on the Dashboard: the file's own URL, links in cached
+    /// comments, and links in cached document tabs (for Docs).
+    fn dashboard_links_for_file(&self, file: &DriveFile) -> Vec<LinkItem> {
+        let mut seed = vec![LinkItem::new(file.name.clone(), file.web_url())];
+        let mut comment_text = String::new();
+        if let Some(comments) = self.cache.get_comments(&file.id) {
+            for c in comments {
+                if c.deleted {
+                    continue;
+                }
+                comment_text.push_str(&c.content);
+                comment_text.push('\n');
+                for r in &c.replies {
+                    if !r.deleted {
+                        comment_text.push_str(&r.content);
+                        comment_text.push('\n');
+                    }
+                }
+            }
+        }
+        if file.kind == FileKind::Doc {
+            if let Some(raw_bytes) = self.cache.read_doc_json(&file.id) {
+                if let Ok(raw_doc) = serde_json::from_slice::<GoogleDocument>(&raw_bytes) {
+                    let parsed = ParsedDocument::from_google_doc(&raw_doc);
+                    for tab in parsed.tabs {
+                        seed.extend(tab.links);
+                    }
+                }
+            }
+        }
+        LinkPickerModal::extract_links(&comment_text, &seed)
     }
 
     fn dispatch_sheet_batch(&mut self, file_id: String, mut snapshot: SheetPendingBatch) {
@@ -8400,18 +8525,16 @@ fn dashboard_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("J / K", "Jump to next / previous triage section"),
                 HelpEntry::new(
                     "u / d / PgUp / PgDn",
-                    "Page up / down (Ctrl+u/d also supported)",
+                    "Page up / down (C-u/d also supported)",
                 ),
                 HelpEntry::new("gg / Home / G / End", "Jump to top / bottom"),
                 HelpEntry::new("1-4 / Tab / h / l", "Switch triage tabs"),
                 HelpEntry::new("T", "Cycle type filter (All → Docs → Sheets)"),
-                HelpEntry::new(
-                    "o / Enter",
-                    "Open file in gdocs-dash or collapse/expand section",
-                ),
-                HelpEntry::new("O", "Open in new kmux tab & mark read"),
-                HelpEntry::new("I", "Open selected Google Doc in external $EDITOR"),
-                HelpEntry::new("Ctrl+o", "Convert pane into true single-file mode"),
+                HelpEntry::new("↵", "Open file in gdocs-dash or collapse/expand section"),
+                HelpEntry::new("C-↵", "Convert pane into true single-file mode"),
+                HelpEntry::new("S-↵", "Open in new kmux tab & mark read"),
+                HelpEntry::new("O", "Open Link Picker for selected file & cached links"),
+                HelpEntry::new("I", "Open selected Google Doc in external editor"),
             ],
         ),
         HelpSection::new(
@@ -8422,7 +8545,7 @@ fn dashboard_help_sections() -> Vec<HelpSection> {
                     "Live local filter + Drive search / paste Doc or Sheet URL",
                 ),
                 HelpEntry::new(
-                    "x / Ctrl+x / X",
+                    "x / C-x / X",
                     "Mark & advance / toggle mark all / clear marks",
                 ),
                 HelpEntry::new("m", "Toggle read / unread (batch-capable)"),
@@ -8469,12 +8592,9 @@ fn doc_help_sections() -> Vec<HelpSection> {
                     "H / L",
                     "Horizontal pan ±8 cols (in Comments: thread top/bot)",
                 ),
+                HelpEntry::new("u / d / C-u / C-d", "Half-page scroll (0.5× viewport)"),
                 HelpEntry::new(
-                    "u / d / Ctrl+u / Ctrl+d",
-                    "Half-page scroll (0.5× viewport)",
-                ),
-                HelpEntry::new(
-                    "Ctrl+b/f / PgUp/Dn / Space",
+                    "C-b/f / PgUp/Dn / Space",
                     "Full-page scroll (0.8× viewport)",
                 ),
                 HelpEntry::new("gg / Home / G / End", "Jump to top / bottom"),
@@ -8491,16 +8611,13 @@ fn doc_help_sections() -> Vec<HelpSection> {
                     "Adjust prose width (±8 cols) / switch doc sub-tabs",
                 ),
                 HelpEntry::new("o / t", "Tabs & Outline modal / Fold heading (or comment)"),
+                HelpEntry::new("O / Y / C-s / R", "Links / Copy Markdown / Star / Refresh"),
                 HelpEntry::new(
-                    "O / Y / Ctrl+S / R",
-                    "Links / Copy Markdown / Star / Refresh",
-                ),
-                HelpEntry::new(
-                    "P / Enter (on image)",
+                    "P / ↵ (on image)",
                     "Full-screen pixel-cropped Zoom Image Viewer",
                 ),
                 HelpEntry::new(
-                    "z / p / Ctrl+o",
+                    "z / p / S-↵",
                     "Snooze / Sharing modal / Pop out to new kmux tab",
                 ),
             ],
@@ -8508,10 +8625,7 @@ fn doc_help_sections() -> Vec<HelpSection> {
         HelpSection::new(
             "Comments & Review",
             vec![
-                HelpEntry::new(
-                    "Tab / Shift+Tab",
-                    "Cycle Doc (split) → Comments → Doc (full)",
-                ),
+                HelpEntry::new("Tab / S-Tab", "Cycle Doc (split) → Comments → Doc (full)"),
                 HelpEntry::new(
                     "J / K",
                     "Select next / prev comment thread from either column",
@@ -8533,7 +8647,7 @@ fn doc_help_sections() -> Vec<HelpSection> {
                     "Step messages & expand/collapse long messages (Comments)",
                 ),
                 HelpEntry::new(
-                    "t / T / Enter",
+                    "t / T / ↵",
                     "Fold thread / fold all / jump to anchor & focus Doc",
                 ),
                 HelpEntry::new(
@@ -8543,14 +8657,14 @@ fn doc_help_sections() -> Vec<HelpSection> {
             ],
         ),
         HelpSection::new(
-            "In-TUI WYSIWYG Vim Editor & $EDITOR",
+            "In-TUI WYSIWYG Vim Editor & External Editor",
             vec![
                 HelpEntry::new(
                     "M / i / I",
-                    "Edit Normal / Insert (carries Visual) / External $EDITOR",
+                    "Edit Normal / Insert (carries Visual) / External editor",
                 ),
                 HelpEntry::new(
-                    "Esc / Ctrl+Q",
+                    "Esc / C-q",
                     "Stay in Edit-Normal / Discard session & return to Viewing",
                 ),
                 HelpEntry::new(
@@ -8558,7 +8672,7 @@ fn doc_help_sections() -> Vec<HelpSection> {
                     "Composable operators with 1..9999 counts & iw/iW/ip/i\"/i(",
                 ),
                 HelpEntry::new(
-                    "Ctrl+B / Ctrl+I / Ctrl+` / Ctrl+K",
+                    "C-b / C-i / C-` / C-k",
                     "Toggle Bold / Italic / Code / 2-field Link (Insert & Visual)",
                 ),
                 HelpEntry::new(
@@ -8570,7 +8684,7 @@ fn doc_help_sections() -> Vec<HelpSection> {
                     "1-key Table Menu / Insert Table / Merge Visual cell range",
                 ),
                 HelpEntry::new(
-                    "u / Ctrl+R / Ctrl+S / Ctrl+X",
+                    "u / C-r / C-↵ / C-x",
                     "Burst Undo / Redo / Save or Retry / Discard failed batch",
                 ),
             ],
@@ -8596,8 +8710,8 @@ fn sheet_help_sections() -> Vec<HelpSection> {
                     "Row start, first non-empty, row end, top, bottom/row N",
                 ),
                 HelpEntry::new(
-                    "u / d / Ctrl+u / Ctrl+d",
-                    "Viewport half-page scroll (Ctrl+b/f / PgUp/Dn full page)",
+                    "u / d / C-u / C-d",
+                    "Viewport half-page scroll (C-b/f / PgUp/Dn full page)",
                 ),
                 HelpEntry::new(":", "Go-To prompt (:C34, :A1:D10 visual, :'Tab'!B2, :42)"),
                 HelpEntry::new(
@@ -8625,41 +8739,41 @@ fn sheet_help_sections() -> Vec<HelpSection> {
                     "Links / Browser / Yank TSV / Cell deep-link / Refresh",
                 ),
                 HelpEntry::new(
-                    "p / z / Ctrl+S / Ctrl+o",
+                    "p / z / C-s / S-↵",
                     "Share / Snooze / Star (Viewing) / Pop out to new kmux tab",
                 ),
             ],
         ),
         HelpSection::new(
-            "WYSIWYG Editing, Structure & $EDITOR",
+            "WYSIWYG Editing, Structure & External Editor",
             vec![
                 HelpEntry::new(
                     "M / I",
-                    "Toggle Viewing ↔ Editing / External $EDITOR TSV bulk edit",
+                    "Toggle Viewing ↔ Editing / External editor TSV bulk edit",
                 ),
                 HelpEntry::new(
-                    "Enter / i / a / I / s / F2",
-                    "Cell-anchored editor (Enter toggles Checkbox / opens Dropdown)",
+                    "↵ / i / a / I / s / F2",
+                    "Cell-anchored editor (↵ toggles Checkbox / opens Dropdown)",
                 ),
                 HelpEntry::new(
-                    "Shift+Enter / Tab / Esc / Ctrl+C",
+                    "S-↵ / Tab / Esc / C-c",
                     "Newline / Save+Right / Save+Stay / Cancel edit cleanly",
                 ),
                 HelpEntry::new(
-                    "b / Ctrl+I / Ctrl+K",
+                    "b / C-i / C-k",
                     "Format menu (bold/italic/strike/align/fills) / Italic / Link",
                 ),
                 HelpEntry::new(
                     "t",
                     "Table menu (rows/cols, merge/unmerge, sort asc/desc, freeze)",
                 ),
-                HelpEntry::new("N", "Multi-line Cell Note editor (Ctrl+S save)"),
+                HelpEntry::new("N", "Multi-line Cell Note editor (C-↵ save)"),
                 HelpEntry::new(
                     "y / p / d / x",
                     "Yank TSV / Paste (A1 formula shift) / Cut / Clear",
                 ),
                 HelpEntry::new(
-                    "u / Ctrl+R / Ctrl+S / Ctrl+Q",
+                    "u / C-r / C-↵ / C-q",
                     "Undo / Redo / Save or Retry / Discard session or failed batch",
                 ),
             ],
@@ -8667,10 +8781,7 @@ fn sheet_help_sections() -> Vec<HelpSection> {
         HelpSection::new(
             "Comments Sidebar",
             vec![
-                HelpEntry::new(
-                    "Tab / Shift+Tab",
-                    "Cycle Grid (split) → Comments → Grid (full)",
-                ),
+                HelpEntry::new("Tab / S-Tab", "Cycle Grid (split) → Comments → Grid (full)"),
                 HelpEntry::new(
                     "J / K",
                     "Select next / prev comment thread from either column",
@@ -8688,7 +8799,7 @@ fn sheet_help_sections() -> Vec<HelpSection> {
                     "Step messages, expand long messages, fold thread / all",
                 ),
                 HelpEntry::new(
-                    "Enter / Esc",
+                    "↵ / Esc",
                     "Jump to anchored cell & focus Grid / Back (or Exit)",
                 ),
             ],

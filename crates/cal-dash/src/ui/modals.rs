@@ -60,7 +60,7 @@ impl EventDetailsPopup {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') | KeyCode::Enter => {
+            KeyCode::Esc | KeyCode::Char('i') | KeyCode::Enter => {
                 self.close();
                 EventDetailsAction::Close
             }
@@ -346,7 +346,7 @@ fn build_event_detail_lines(
         let label = event.short_meet_label().unwrap_or_else(|| url.clone());
         let tag = hyperlinks.register(url.clone());
         let join_hint = if is_alert_modal {
-            "  [y/Enter Join]"
+            "  [y/↵ Join]"
         } else {
             "  [J Join]"
         };
@@ -634,7 +634,7 @@ impl ViewPickerModal {
         let hint = Line::from(vec![
             Span::styled(" d/w/m/y/s/f", theme::key_hint_style().bg(Color::Reset)),
             Span::styled(" Jump  ", theme::key_label_style().bg(Color::Reset)),
-            Span::styled("Enter", theme::key_hint_style().bg(Color::Reset)),
+            Span::styled("↵", theme::key_hint_style().bg(Color::Reset)),
             Span::styled(" Select  ", theme::key_label_style().bg(Color::Reset)),
             Span::styled("Esc", theme::key_hint_style().bg(Color::Reset)),
             Span::styled(" Close", theme::key_label_style().bg(Color::Reset)),
@@ -683,7 +683,7 @@ impl ApiErrorModal {
                 self.close();
                 ApiErrorAction::Close
             }
-            KeyCode::Char('o') | KeyCode::Enter => {
+            KeyCode::Enter => {
                 if let Some(url) = info.activation_url.clone() {
                     ApiErrorAction::OpenUrl(url)
                 } else if info.needs_reauth {
@@ -1303,7 +1303,7 @@ impl TimezoneModalState {
             Span::styled(" Move  ", theme::key_label_style().bg(Color::Reset)),
             Span::styled("/", theme::key_hint_style().bg(Color::Reset)),
             Span::styled(" Filter  ", theme::key_label_style().bg(Color::Reset)),
-            Span::styled("Enter", theme::key_hint_style().bg(Color::Reset)),
+            Span::styled("↵", theme::key_hint_style().bg(Color::Reset)),
             Span::styled(" Apply  ", theme::key_label_style().bg(Color::Reset)),
         ];
         if self.target == TimezoneTarget::Secondary {
@@ -1504,7 +1504,7 @@ impl MeetingStartAlertModal {
             .render(body_rect, buf);
 
         let hint_line = Line::from(vec![
-            Span::styled("y/Enter", theme::key_hint_style().bg(Color::Reset)),
+            Span::styled("y/↵", theme::key_hint_style().bg(Color::Reset)),
             Span::styled(" Join  ", theme::key_label_style().bg(Color::Reset)),
             Span::styled("s", theme::key_hint_style().bg(Color::Reset)),
             Span::styled(" Snooze 5m  ", theme::key_label_style().bg(Color::Reset)),
@@ -1564,7 +1564,7 @@ pub fn build_help_modal() -> HelpModal {
                     "Jump to start / end of day, month, year, or schedule",
                 ),
                 HelpEntry::new(
-                    "Ctrl-d / Ctrl-u",
+                    "C-d / C-u",
                     "Scroll grid half-page or ±10 events in Schedule",
                 ),
                 HelpEntry::new(
@@ -1589,7 +1589,7 @@ pub fn build_help_modal() -> HelpModal {
                 HelpEntry::new("Tab / u", "Jump to next event needing RSVP"),
                 HelpEntry::new(
                     "/",
-                    "Filter visible events by search query (Enter keep, Esc clear)",
+                    "Filter visible events by search query (↵ keep, Esc clear)",
                 ),
             ],
         ),
@@ -1601,10 +1601,7 @@ pub fn build_help_modal() -> HelpModal {
                     "a / A / X",
                     "Create event / recurring event / Out of Office",
                 ),
-                HelpEntry::new(
-                    "e / E",
-                    "Edit selected event in modal / directly in $EDITOR",
-                ),
+                HelpEntry::new("e / E", "Edit selected event in modal / directly in editor"),
                 HelpEntry::new("d", "Delete selected event (or recurring series)"),
                 HelpEntry::new(
                     "y / m / n / r",
@@ -1612,7 +1609,7 @@ pub fn build_help_modal() -> HelpModal {
                 ),
                 HelpEntry::new("f", "Interactive Move / Find-Time mode (/freeBusy)"),
                 HelpEntry::new("w", "Set Working Location (Home / Office / Custom)"),
-                HelpEntry::new("Enter / o", "Open Details (or drill Month→Day, Year→Month)"),
+                HelpEntry::new("↵ / i", "Open Details (or drill Month→Day, Year→Month)"),
                 HelpEntry::new("J / M / O", "Join Meet / Open Google Maps / Link Picker"),
                 HelpEntry::new(
                     "s / x / N",

@@ -343,7 +343,7 @@ pub fn render_dashboard(
     if view.search_active && chunks[1].height >= 3 {
         let block = Block::default()
             .title(Span::styled(
-                " Drive Search (type to filter · Enter: remote search / open URL · Esc: cancel) ",
+                " Drive Search (type to filter · ↵: remote search / open URL · Esc: cancel) ",
                 Style::default()
                     .fg(theme::MOCHA_BLUE)
                     .add_modifier(Modifier::BOLD),

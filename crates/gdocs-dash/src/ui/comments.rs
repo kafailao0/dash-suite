@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use dash_ui::modals::{centered_fixed_rect, highlight_search_spans};
 use dash_ui::theme;
 use dash_ui::vi_input::{ViAction, ViInput, ViMode};
@@ -340,7 +340,150 @@ pub fn comment_matches_query(c: &DriveComment, query: &str) -> bool {
     })
 }
 
-/// Render the frameless, word-wrapped, collapsible Comments sidebar for `DocPage`.
+#[derive(Debug, Clone, Copy)]
+struct InlineComposerLayout {
+    start_line: usize,
+    end_line: usize,
+    input_start_line: usize,
+    input_h: usize,
+    inner_w: usize,
+}
+
+fn push_inline_composer_box(
+    lines: &mut Vec<Line<'static>>,
+    body_width: u16,
+    comp: &CommentComposerModal,
+    is_reply_attached: bool,
+    parent_selected: bool,
+    max_input_h: usize,
+) -> InlineComposerLayout {
+    let outer_w = usize::from(body_width).saturating_sub(2).max(12);
+    let inner_w = outer_w.saturating_sub(4).max(8);
+    let border_st = Style::default().fg(theme::MOCHA_BLUE).bg(Color::Reset);
+    let title_st = Style::default()
+        .fg(theme::MOCHA_BLUE)
+        .bg(Color::Reset)
+        .add_modifier(Modifier::BOLD);
+
+    let start_line = lines.len();
+
+    // Top border with rail attachment (`┠─ ` / `├─ `) for replies or rounded `╭─ ` for new comments
+    let (left_prefix, title_raw) = match &comp.kind {
+        CommentModalKind::Reply { author, .. } => {
+            let prefix = if is_reply_attached {
+                if parent_selected {
+                    " ┠─ "
+                } else {
+                    " ├─ "
+                }
+            } else {
+                " ╭─ "
+            };
+            (prefix, format!("Reply to {author}"))
+        }
+        CommentModalKind::NewComment { quoted: Some(_) } => (" ╭─ ", "New Comment".to_string()),
+        CommentModalKind::NewComment { quoted: None } => (" ╭─ ", "New Doc Comment".to_string()),
+        _ => (" ╭─ ", "Comment".to_string()),
+    };
+
+    let max_title_w = outer_w.saturating_sub(6).max(4);
+    let title = truncate_inline_text(&title_raw, max_title_w);
+    let used_top = 3 + title.width() + 2; // `╭─ ` (3 cols after leading space) + title + ` ╮` (2 cols)
+    let top_dashes = outer_w.saturating_sub(used_top);
+    lines.push(Line::from(vec![
+        Span::styled(left_prefix, border_st),
+        Span::styled(title, title_st),
+        Span::styled(format!(" {}╮", "─".repeat(top_dashes)), border_st),
+    ]));
+
+    // Optional quoted anchor preview for NewComment
+    if let CommentModalKind::NewComment { quoted: Some(q) } = &comp.kind {
+        let q_lines = wrap_comment_text(&format!("“{q}”"), inner_w.saturating_sub(2).max(4));
+        let show_n = q_lines.len().min(2);
+        for (i, ql) in q_lines.iter().take(show_n).enumerate() {
+            let mut text = ql.clone();
+            if i + 1 == show_n && q_lines.len() > show_n {
+                text = truncate_inline_text(&format!("{text}…"), inner_w.saturating_sub(2).max(4));
+            }
+            let pad = inner_w.saturating_sub(2 + text.width());
+            lines.push(Line::from(vec![
+                Span::styled(" │ ", border_st),
+                Span::styled("▎", Style::default().fg(theme::MOCHA_SURFACE2)),
+                Span::styled(
+                    text,
+                    Style::default()
+                        .fg(theme::MOCHA_SUBTEXT0)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+                Span::raw(" ".repeat(pad + 1)),
+                Span::styled(" │", border_st),
+            ]));
+        }
+    }
+
+    // Reserve editable ViInput viewport rows
+    let wrapped_len = comp.input.wrap_lines(inner_w).len().max(1);
+    let input_h = (wrapped_len + 1).clamp(3, 6).min(max_input_h.max(1));
+    let input_start_line = lines.len();
+    for _ in 0..input_h {
+        lines.push(Line::from(vec![
+            Span::styled(" │ ", border_st),
+            Span::raw(" ".repeat(inner_w)),
+            Span::styled(" │", border_st),
+        ]));
+    }
+
+    // Bottom border with concise C-↵ footer hint
+    let hint_raw = if outer_w >= 24 {
+        "C-↵ Post · Esc×2"
+    } else {
+        "C-↵ · Esc×2"
+    };
+    let hint = truncate_inline_text(hint_raw, outer_w.saturating_sub(6).max(4));
+    let used_bot = 3 + hint.width() + 2;
+    let bot_dashes = outer_w.saturating_sub(used_bot);
+    lines.push(Line::from(vec![
+        Span::styled(" ╰─ ", border_st),
+        Span::styled(hint, theme::dim_style()),
+        Span::styled(format!(" {}╯", "─".repeat(bot_dashes)), border_st),
+    ]));
+
+    let end_line = lines.len();
+    InlineComposerLayout {
+        start_line,
+        end_line,
+        input_start_line,
+        input_h,
+        inner_w,
+    }
+}
+
+fn truncate_inline_text(s: &str, max_width: usize) -> String {
+    if s.width() <= max_width {
+        return s.to_string();
+    }
+    if max_width <= 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw + 1 > max_width {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// Render the frameless, word-wrapped, collapsible Comments sidebar for `DocPage` and `SheetPage`.
+///
+/// When `inline_composer` is `Some(comp)` with `comp.open && comp.supports_inline()`, docks the
+/// New Comment / Reply composer inline in the sidebar stream, auto-scrolls it into view, and
+/// returns the active hardware cursor position `(x, y)`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_doc_comments_sidebar(
     area: Rect,
@@ -351,10 +494,13 @@ pub fn render_doc_comments_sidebar(
     cfg: CommentFilterConfig,
     sidebar: &mut CommentsSidebarState,
     now: DateTime<Utc>,
-) {
+    inline_composer: Option<&mut CommentComposerModal>,
+) -> Option<(u16, u16)> {
     if area.width < 12 || area.height < 3 {
-        return;
+        return None;
     }
+
+    let inline_composer = inline_composer.filter(|c| c.open && c.supports_inline());
 
     // 1-row frameless header bar
     let header_rect = Rect::new(area.x, area.y, area.width, 1);
@@ -366,7 +512,7 @@ pub fn render_doc_comments_sidebar(
     );
     sidebar.view_height = usize::from(body_rect.height);
 
-    let header_color = if focused {
+    let header_color = if focused || inline_composer.is_some() {
         theme::MOCHA_BLUE
     } else {
         theme::MOCHA_SUBTEXT0
@@ -395,7 +541,7 @@ pub fn render_doc_comments_sidebar(
     }
     Paragraph::new(Line::from(header_spans)).render(header_rect, buf);
 
-    if items.is_empty() {
+    if items.is_empty() && inline_composer.is_none() {
         let empty = vec![
             Line::from(""),
             Line::from(Span::styled("  No matching comments.", theme::dim_style())),
@@ -409,11 +555,36 @@ pub fn render_doc_comments_sidebar(
             .render(body_rect, buf);
         sidebar.total_lines = 3;
         sidebar.thread_line_ranges.clear();
-        return;
+        return None;
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+    let mut composer_layout: Option<InlineComposerLayout> = None;
+    let max_input_h = usize::from(body_rect.height).saturating_sub(5).max(1);
+
+    // Dock NewComment inline at the top of the comments stream
+    if let Some(ref comp) = inline_composer {
+        if matches!(comp.kind, CommentModalKind::NewComment { .. }) {
+            let layout = push_inline_composer_box(
+                &mut lines,
+                body_rect.width,
+                comp,
+                false,
+                false,
+                max_input_h,
+            );
+            composer_layout = Some(layout);
+            lines.push(Line::from(""));
+        }
+    }
+
+    let reply_target_id: Option<String> =
+        inline_composer.as_ref().and_then(|comp| match &comp.kind {
+            CommentModalKind::Reply { comment_id, .. } => Some(comment_id.clone()),
+            _ => None,
+        });
+
     let rail_w = 3usize; // ` ┃ ` or ` │ `
     let content_w = usize::from(body_rect.width)
         .saturating_sub(rail_w + 1)
@@ -429,7 +600,8 @@ pub fn render_doc_comments_sidebar(
         let is_selected = idx == selected_idx;
         let c = &item.comment;
         let resolved = c.resolved;
-        let collapsed = sidebar.is_thread_collapsed(item, is_selected);
+        let is_reply_parent = reply_target_id.as_deref() == Some(c.id.as_str());
+        let collapsed = !is_reply_parent && sidebar.is_thread_collapsed(item, is_selected);
 
         let (rail_sym, rail_color) = if is_selected {
             (" ┃ ", theme::MOCHA_BLUE)
@@ -739,25 +911,79 @@ pub fn render_doc_comments_sidebar(
             }
         }
 
+        // Attach inline Reply composer directly below the parent comment card (seamless rail)
+        if is_reply_parent {
+            if let Some(ref comp) = inline_composer {
+                let layout = push_inline_composer_box(
+                    &mut lines,
+                    body_rect.width,
+                    comp,
+                    true,
+                    is_selected,
+                    max_input_h,
+                );
+                composer_layout = Some(layout);
+            }
+        }
+
         // Clean 1-line breathing space between cards (NO `─────` dividers!)
         lines.push(Line::from(""));
         ranges.push((start_line, lines.len()));
     }
 
+    // Fallback if reply target was not in currently displayed items
+    if composer_layout.is_none() {
+        if let Some(ref comp) = inline_composer {
+            let layout = push_inline_composer_box(
+                &mut lines,
+                body_rect.width,
+                comp,
+                false,
+                false,
+                max_input_h,
+            );
+            composer_layout = Some(layout);
+            lines.push(Line::from(""));
+        }
+    }
+
     sidebar.total_lines = lines.len();
     sidebar.thread_line_ranges = ranges;
-    if sidebar.pending_scroll_to_selected {
+    let view_h = sidebar.view_height.max(1);
+    if sidebar.pending_scroll_to_selected && composer_layout.is_none() {
         sidebar.pending_scroll_to_selected = false;
         sidebar.scroll_to_thread(selected_idx);
     }
-    let max_scroll = sidebar
-        .total_lines
-        .saturating_sub(sidebar.view_height.max(1));
+    let max_scroll = sidebar.total_lines.saturating_sub(view_h);
+    if let Some(layout) = composer_layout {
+        sidebar.pending_scroll_to_selected = false;
+        if layout.end_line > sidebar.scroll + view_h {
+            sidebar.scroll = layout.end_line.saturating_sub(view_h);
+        }
+        if layout.start_line < sidebar.scroll {
+            sidebar.scroll = layout.start_line;
+        }
+    }
     sidebar.scroll = sidebar.scroll.min(max_scroll);
 
     Paragraph::new(lines)
         .scroll((sidebar.scroll as u16, 0))
         .render(body_rect, buf);
+
+    if let (Some(comp), Some(layout)) = (inline_composer, composer_layout) {
+        let vis_start = layout.input_start_line.max(sidebar.scroll);
+        let vis_end = (layout.input_start_line + layout.input_h).min(sidebar.scroll + view_h);
+        if vis_end > vis_start {
+            let input_rect = Rect::new(
+                body_rect.x + 3,
+                body_rect.y + (vis_start - sidebar.scroll) as u16,
+                layout.inner_w as u16,
+                (vis_end - vis_start) as u16,
+            );
+            return comp.input.render(input_rect, buf, true);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -966,7 +1192,7 @@ impl CommentFilterModal {
             buf,
         );
         Paragraph::new(Line::from(Span::styled(
-            "Keys apply live · Enter / Esc / C: Close",
+            "Keys apply live · ↵ / Esc / C: Close",
             theme::dim_style(),
         )))
         .render(
@@ -1120,7 +1346,7 @@ impl CommentPostPickerModal {
             buf,
         );
         Paragraph::new(Line::from(Span::styled(
-            "1-9 / Enter: Edit · j/k: Move · Esc: Cancel",
+            "1-9 / ↵: Edit · j/k: Move · Esc: Cancel",
             theme::dim_style(),
         )))
         .render(
@@ -1392,12 +1618,20 @@ impl CommentComposerModal {
         !self.input.text().trim().is_empty()
     }
 
+    /// Whether this composer kind docks inline inside the Comments sidebar on wide terminals
+    /// (`NewComment` and `Reply` dock inline; `EditComment` and `EditReply` stay in the modal).
+    pub fn supports_inline(&self) -> bool {
+        matches!(
+            self.kind,
+            CommentModalKind::NewComment { .. } | CommentModalKind::Reply { .. }
+        )
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> CommentModalAction {
         if !self.open {
             return CommentModalAction::None;
         }
-        if (key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL))
-            || (key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL))
+        if dash_ui::terminal::is_submit_key(key)
             || (key.code == KeyCode::Enter && self.input.mode() == ViMode::Normal)
         {
             let content = self.input.text().trim().to_string();
@@ -1485,7 +1719,7 @@ impl CommentComposerModal {
         let cursor = self.input.render(input_rect, buf, true);
 
         let hint = Line::from(Span::styled(
-            "Ctrl+S / Normal+Enter: Post · Enter: Newline · Esc (Normal): Cancel",
+            "C-↵ / Normal+↵: Post · ↵: Newline · Esc (Normal): Cancel",
             theme::dim_style(),
         ));
         Paragraph::new(hint).render(
@@ -1504,6 +1738,7 @@ impl CommentComposerModal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyModifiers;
 
     #[test]
     fn wrap_comment_text_never_truncates_long_paragraphs() {
@@ -1511,5 +1746,96 @@ mod tests {
         let wrapped = wrap_comment_text(long, 24);
         assert!(wrapped.len() >= 5);
         assert_eq!(wrapped.join(" "), long);
+    }
+
+    #[test]
+    fn comment_composer_submits_on_ctrl_enter_and_not_ctrl_s() {
+        let mut comp = CommentComposerModal::default();
+        comp.open_new(None);
+        comp.input.insert_str("Looks good!");
+
+        // Ctrl+s must NOT submit
+        assert_eq!(
+            comp.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            CommentModalAction::None
+        );
+        assert!(comp.open);
+
+        // C-↵ submits cleanly
+        assert_eq!(
+            comp.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            CommentModalAction::Submit {
+                kind: CommentModalKind::NewComment { quoted: None },
+                content: "Looks good!".to_string(),
+            }
+        );
+        assert!(!comp.open);
+    }
+
+    #[test]
+    fn inline_comment_composer_docks_new_and_reply_with_rail_and_cursor() {
+        let c = DriveComment {
+            id: "c1".to_string(),
+            content: "Please check this paragraph.".to_string(),
+            author: crate::model::CommentAuthor {
+                display_name: "Alice".to_string(),
+                email_address: "alice@example.com".to_string(),
+                me: false,
+            },
+            created_time: None,
+            modified_time: None,
+            resolved: false,
+            deleted: false,
+            quoted_file_content: None,
+            anchor: None,
+            replies: vec![],
+        };
+        let items = vec![DisplayComment {
+            comment: c,
+            thread_number: 1,
+            anchor_order: Some(0),
+            anchor_label: Some("L1".to_string()),
+            anchor_tab_idx: None,
+            is_for_you: false,
+        }];
+
+        // Reply attaches directly below parent card with `┠─ ` rail and returns cursor
+        let mut comp = CommentComposerModal::default();
+        comp.open_reply("c1".to_string(), "Alice".to_string());
+        assert!(comp.supports_inline());
+        comp.input.insert_str("Done!");
+        let mut sidebar = CommentsSidebarState::default();
+        let area = Rect::new(0, 0, 36, 18);
+        let mut buf = Buffer::empty(area);
+        let cur = render_doc_comments_sidebar(
+            area,
+            &mut buf,
+            true,
+            &items,
+            0,
+            CommentFilterConfig::default(),
+            &mut sidebar,
+            Utc::now(),
+            Some(&mut comp),
+        );
+        assert!(
+            cur.is_some(),
+            "expected hardware cursor inside inline reply"
+        );
+        let rendered: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("┠─ Reply to Alice"));
+        assert!(rendered.contains("Done!"));
+        assert!(rendered.contains("C-↵ Post · Esc×2"));
+
+        // EditComment stays centered modal (not inline)
+        comp.open_edit("c1".to_string(), "Edited");
+        assert!(!comp.supports_inline());
     }
 }

@@ -308,15 +308,11 @@ impl PromptModal {
         // Bottom hints
         let hy = inner.y + inner.height.saturating_sub(1);
         let hints_text = match self.kind {
-            PromptKind::UploadPath => {
-                "Enter Upload  Tab Complete  Ctrl-f Local Browser  Esc Cancel"
-            }
-            PromptKind::DownloadDir { .. } => "Enter Download  Tab Complete  Esc Cancel",
-            PromptKind::Create { .. } => "Enter Create  Tab Change Type  Esc Cancel",
-            PromptKind::GlobalSearch => {
-                "Enter Search (try type:pdf, starred, owner:me)  Esc Cancel"
-            }
-            _ => "Enter Confirm  Esc Cancel",
+            PromptKind::UploadPath => "↵ Upload  Tab Complete  C-f Local Browser  Esc Cancel",
+            PromptKind::DownloadDir { .. } => "↵ Download  Tab Complete  Esc Cancel",
+            PromptKind::Create { .. } => "↵ Create  Tab Change Type  Esc Cancel",
+            PromptKind::GlobalSearch => "↵ Search (try type:pdf, starred, owner:me)  Esc Cancel",
+            _ => "↵ Confirm  Esc Cancel",
         };
         buf.set_line(
             pad_x,
@@ -673,7 +669,7 @@ impl LocalPickerModal {
 
         let hy = inner.y + inner.height.saturating_sub(1);
         let hint = format!(
-            "h/l Nav  Space Select ({})  . Hidden  ~ Home  Enter Upload  Esc Cancel",
+            "h/l Nav  Space Select ({})  . Hidden  ~ Home  ↵ Upload  Esc Cancel",
             self.selected.len()
         );
         buf.set_line(
@@ -829,7 +825,7 @@ impl ExportPickerModal {
             inner.x + 1,
             hy,
             &Line::from(Span::styled(
-                "1-4 / Enter Choose Format  Esc Cancel",
+                "1-4 / ↵ Choose Format  Esc Cancel",
                 theme::dim_style().bg(Color::Reset),
             )),
             inner.width.saturating_sub(2),
@@ -1471,7 +1467,7 @@ impl SharingModal {
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!("  {notify_lbl} (Tab role · Ctrl-n notify)"),
+                        format!("  {notify_lbl} (Tab role · C-n notify)"),
                         theme::dim_style().bg(Color::Reset),
                     ),
                 ]),
@@ -1513,7 +1509,7 @@ impl SharingModal {
 
         let hy = inner.y + inner.height.saturating_sub(1);
         let hint = if self.adding {
-            "Enter Add  Tab Cycle Role  Ctrl-n Notify  Esc Back"
+            "↵ Add  Tab Cycle Role  C-n Notify  Esc Back"
         } else {
             "a Add  r Cycle Role  d Remove  l Anyone Link  y Copy Link  Esc Close"
         };
@@ -1675,7 +1671,7 @@ impl ViewerModal {
             inner.x + 1,
             hy,
             &Line::from(Span::styled(
-                "j/k Scroll  Ctrl-d/u Page  e Edit in $EDITOR  s Download  O Links  B Browser  Esc Close",
+                "j/k Scroll  C-d/u Page  e Edit in Editor  s Download  O Links  B Browser  Esc Close",
                 theme::dim_style().bg(Color::Reset),
             )),
             inner.width.saturating_sub(2),
@@ -1962,10 +1958,8 @@ impl ConfirmModal {
         block.render(popup, buf);
 
         let footer = match self.kind {
-            Some(ConfirmKind::PermanentDelete { .. }) => {
-                "[y/Enter] Delete Permanently   [Esc] Cancel"
-            }
-            _ => "[o] Overwrite Remote   [n/Enter] Upload Copy   [Esc] Keep Local",
+            Some(ConfirmKind::PermanentDelete { .. }) => "[y/↵] Delete Permanently   [Esc] Cancel",
+            _ => "[o] Overwrite Remote   [n/↵] Upload Copy   [Esc] Keep Local",
         };
 
         let mut lines: Vec<Line<'static>> = self

@@ -334,7 +334,7 @@ pub fn render_status_bar(area: Rect, buf: &mut Buffer, summary: &StatusSummary<'
             Span::styled("▏", Style::default().fg(theme::MOCHA_BLUE)),
             Span::styled(
                 format!(
-                    "  ({} matches · Enter keep · Esc clear)",
+                    "  ({} matches · ↵ keep · Esc clear)",
                     summary.search_match_count
                 ),
                 theme::muted_style(),
@@ -483,19 +483,19 @@ pub fn render_keybinding_bar(
     if let Some(modal) = active_modal {
         match modal {
             ActiveModalBarHint::MoveConfirm => {
-                hints.push(("y/Enter", "Move & Notify"));
+                hints.push(("y/↵", "Move & Notify"));
                 hints.push(("s", "Silently"));
                 hints.push(("n/Esc", "Cancel"));
             }
             ActiveModalBarHint::EventForm => {
-                hints.push(("Enter/Ctrl-s", "Save"));
+                hints.push(("↵/C-↵", "Save"));
                 hints.push(("Tab/↑/↓", "Field"));
-                hints.push(("Ctrl-o", "OOO"));
-                hints.push(("Ctrl-v", "$EDITOR"));
+                hints.push(("C-o", "OOO"));
+                hints.push(("C-v", "Editor"));
                 hints.push(("Esc×2", "Cancel"));
             }
             ActiveModalBarHint::RecurringRsvp => {
-                hints.push(("Enter", "Confirm"));
+                hints.push(("↵", "Confirm"));
                 hints.push(("Tab", "Scope/Note"));
                 hints.push(("y/m/n", "Status"));
                 hints.push(("t/f/a", "Scope"));
@@ -505,24 +505,24 @@ pub fn render_keybinding_bar(
                 hints.push(("h", "Home"));
                 hints.push(("o/c", "Office/Custom"));
                 hints.push(("Tab", "Label"));
-                hints.push(("Enter", "Save"));
+                hints.push(("↵", "Save"));
                 hints.push(("Esc", "Cancel"));
             }
             ActiveModalBarHint::QuickCommandPreview => {
-                hints.push(("y/Enter", "Apply & Notify"));
+                hints.push(("y/↵", "Apply & Notify"));
                 hints.push(("s", "Silently"));
                 hints.push(("Space", "Toggle"));
-                hints.push(("Ctrl-e", "EventForm"));
+                hints.push(("C-e", "EventForm"));
                 hints.push(("Esc", "Edit"));
             }
             ActiveModalBarHint::QuickCommandInput => {
-                hints.push(("Enter", "Plan (agy)"));
+                hints.push(("↵", "Plan (agy)"));
                 hints.push(("@", "Mention"));
                 hints.push(("Tab", "Complete"));
                 hints.push(("Esc", "Cancel"));
             }
             ActiveModalBarHint::Timezone { is_secondary } => {
-                hints.push(("Enter", "Apply"));
+                hints.push(("↵", "Apply"));
                 hints.push(("j/k", "Select"));
                 hints.push(("/", "Filter"));
                 if is_secondary {
@@ -534,11 +534,11 @@ pub fn render_keybinding_bar(
             }
             ActiveModalBarHint::ViewPicker => {
                 hints.push(("d/w/m/y/s/f", "View"));
-                hints.push(("Enter", "Apply"));
+                hints.push(("↵", "Apply"));
                 hints.push(("Esc/v", "Close"));
             }
             ActiveModalBarHint::MeetingStartAlert => {
-                hints.push(("y/Enter", "Join"));
+                hints.push(("y/↵", "Join"));
                 hints.push(("s", "Snooze 5m"));
                 hints.push(("m", "Maybe"));
                 hints.push(("n", "Decline"));
@@ -555,21 +555,21 @@ pub fn render_keybinding_bar(
                 hints.push(("y/m/n/r", "RSVP"));
                 hints.push(("e", "Edit"));
                 hints.push(("f", "Move"));
-                hints.push(("Esc/o", "Close"));
+                hints.push(("Esc/i", "Close"));
             }
             ActiveModalBarHint::DeleteConfirm => {
-                hints.push(("y/Enter", "Delete"));
+                hints.push(("y/↵", "Delete"));
                 hints.push(("s", "Silently"));
                 hints.push(("n/Esc", "Cancel"));
             }
             ActiveModalBarHint::RecurringScope => {
                 hints.push(("t", "This event"));
                 hints.push(("a", "All events"));
-                hints.push(("Enter", "Confirm"));
+                hints.push(("↵", "Confirm"));
                 hints.push(("Esc", "Cancel"));
             }
             ActiveModalBarHint::LinkPicker => {
-                hints.push(("Enter", "Open"));
+                hints.push(("↵", "Open"));
                 hints.push(("t", "New tab"));
                 hints.push(("b", "Browser"));
                 hints.push(("y", "Copy"));
@@ -578,7 +578,7 @@ pub fn render_keybinding_bar(
         }
     } else if in_move_mode {
         hints.push(("1-9", "Pick slot"));
-        hints.push(("Enter", "Move here"));
+        hints.push(("↵", "Move here"));
         hints.push(("j/k/h/l", "Navigate"));
         hints.push(("</>", "Week"));
         hints.push(("i", "My cal only"));
@@ -586,15 +586,15 @@ pub fn render_keybinding_bar(
         hints.push(("W", "5d/7d"));
         hints.push(("Esc/f", "Cancel"));
     } else if search_active {
-        hints.push(("Enter", "Keep filter"));
+        hints.push(("↵", "Keep filter"));
         hints.push(("Esc", "Clear & exit"));
     } else {
         match view {
             CalendarView::Month => {
                 hints.push(("h/l/j/k", "Day"));
                 hints.push(("[/]", "Event"));
-                hints.push(("Enter", "Day view"));
-                hints.push(("o", "Details"));
+                hints.push(("↵", "Day view"));
+                hints.push(("i", "Details"));
                 hints.push(("W", "5d/7d"));
             }
             CalendarView::Year => {
@@ -602,8 +602,8 @@ pub fn render_keybinding_bar(
                 hints.push(("{/}", "Month"));
                 hints.push(("</>", "Year"));
                 hints.push(("[/]", "Event"));
-                hints.push(("Enter", "Month view"));
-                hints.push(("o", "Details"));
+                hints.push(("↵", "Month view"));
+                hints.push(("i", "Details"));
             }
             CalendarView::Schedule => {
                 hints.push(("j/k", "Event"));
@@ -611,7 +611,7 @@ pub fn render_keybinding_bar(
                 hints.push(("</>", "Month"));
                 hints.push(("+/-", "Cozy/Compact"));
                 if has_selected_event {
-                    hints.push(("Enter", "Details"));
+                    hints.push(("↵", "Details"));
                 }
             }
             _ => {
@@ -623,7 +623,7 @@ pub fn render_keybinding_bar(
                 }
                 hints.push(("+/-", "Zoom"));
                 if has_selected_event {
-                    hints.push(("Enter", "Details"));
+                    hints.push(("↵", "Details"));
                 }
             }
         }

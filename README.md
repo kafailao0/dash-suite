@@ -20,7 +20,7 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 > 1. **`drive-dash`** — 2-column & 3-column Miller Drive browser, CSV Sheet & Markdown Doc previews, native Kitty inline image previews, persistent root tabs, and direct `o`/`O` handoff to `gdocs-dash`.
 > 2. **`gdocs-dash` Dashboard** — Unified Docs & Sheets triage (`Needs Attention`, `Recent`, `Snoozed`), type pills (`T`), and live incremental `/` search.
 > 3. **Google Docs Reader & WYSIWYG Vim Editor** — Multi-tab pills, Smart Chips, inline suggestions, merged box-drawing tables, Kitty inline diagrams, synchronized Drive v3 comments + Filter/Outline modals (`C`, `o`), and in-place WYSIWYG Vim editing (`M`/`i`).
-> 4. **Google Sheets Viewer & Grid Editor** — Calibrated dark-mode cell fills, frozen rows/columns, Visual range live statistics (`v`), inline formula toggle (`=`), rounded semantic Dropdown pickers (`Enter`), 1-key Checkboxes (`Space`), and cell-anchored multi-line editing.
+> 4. **Google Sheets Viewer & Grid Editor** — Calibrated dark-mode cell fills, frozen rows/columns, Visual range live statistics (`v`), inline formula toggle (`=`), rounded semantic Dropdown pickers (`↵`), 1-key Checkboxes (`Space`), and cell-anchored multi-line editing.
 
 ## Screenshots
 
@@ -89,8 +89,8 @@ Tokens are persisted to `~/.config/dash-suite/google/token.json` with `0600` per
 
 On first launch (or anytime from the Inbox by pressing `L`), `gmail-dash` opens a 2-step guided OAuth 2.0 wizard:
 
-1. **Step 1 — Google OAuth Credentials**: Paste your **Client ID** and **Client Secret**, or paste the full downloaded `client_secret.json` (`{...}`) directly into the form. `gmail-dash` validates and saves credentials with `0600` permissions automatically — no `scp` or manual file editing needed. Toggle optional Calendar/Drive/Contacts scopes inline (`Alt-1`/`2`/`3`), or press `Ctrl-p` to point to an existing file path. (Auto-skipped when valid credentials already exist; press `Ctrl-b` in Step 2 to return.)
-2. **Step 2 — Authorize & Paste Redirect URL**: Open (`Ctrl-o`) or copy (`Ctrl-y`) the clickable Google Sign-In URL. On a local machine, the loopback callback completes automatically; on a remote/headless SSH host, simply paste the browser's `http://127.0.0.1:...` redirect URL (or raw authorization code) into the input box — no `ssh -L` port forwarding required.
+1. **Step 1 — Google OAuth Credentials**: Paste your **Client ID** and **Client Secret**, or paste the full downloaded `client_secret.json` (`{...}`) directly into the form. `gmail-dash` validates and saves credentials with `0600` permissions automatically — no `scp` or manual file editing needed. Toggle optional Calendar/Drive/Contacts scopes inline (`A-1`/`2`/`3`), or press `C-p` to point to an existing file path. (Auto-skipped when valid credentials already exist; press `C-b` in Step 2 to return.)
+2. **Step 2 — Authorize & Paste Redirect URL**: Open (`C-o`) or copy (`C-y`) the clickable Google Sign-In URL. On a local machine, the loopback callback completes automatically; on a remote/headless SSH host, simply paste the browser's `http://127.0.0.1:...` redirect URL (or raw authorization code) into the input box — no `ssh -L` port forwarding required.
 
 ### CLI Login (`--login` + `ssh -L` Alternative)
 
@@ -135,7 +135,7 @@ See [examples/gmail-dash-config.toml](examples/gmail-dash-config.toml) for a com
 | `client_secret_path` | `~/.config/dash-suite/google/client_secret.json` | Path to shared Google OAuth Desktop credentials JSON (`~/` expanded) |
 | `oauth_port` | `8765` | Loopback port for OAuth 2.0 PKCE callback |
 | `open_command` | *(unset)* | Command for opening links/attachments (falls back to `xdg-open`/`open`) |
-| `editor` | *(unset)* | External editor override (falls back to `$VISUAL` → `$EDITOR` → `nvim`) |
+| `editor` | *(unset)* | External editor override (falls back to `$EDITOR` → `$VISUAL` → `vi`) |
 | `badge_tab` | `"Primary"` | Tab whose unread count is published to terminal badges/title |
 | `enable_calendar` | `false` | Enable Calendar invite RSVP actions |
 | `enable_drive` | `false` | Enable Google Docs comment reply/resolve actions |
@@ -167,10 +167,10 @@ The 2-row dynamic footer always displays only the keybindings valid in the curre
 | `u` / `d` | Half-page scroll up / down |
 | `g` / `G` | Jump to top / bottom |
 | `.` | Jump to next unread thread |
-| `o` / `Enter` | Open selected thread (or switch tab on a teaser card) |
-| `1`–`8`, `Tab`/`Shift-Tab`, `h`/`l` | Switch tabs |
+| `↵` | Open selected thread (or switch tab on a teaser card) |
+| `1`–`8`, `Tab`/`S-Tab`, `h`/`l` | Switch tabs |
 | `v` | Cycle inbox layout (`OneRow` → `TwoRow` → `Card`) |
-| `x` / `Ctrl-x` / `X` | Toggle select / select all / clear selection |
+| `x` / `C-x` / `X` | Toggle select / select all / clear selection |
 | `A` / `#` / `*` / `m` | Archive / Trash / Star / Toggle read-unread |
 | `U` | Undo last in-session Archive, Trash, or Read/Unread action |
 | `c` | Open category/label picker modal |
@@ -187,14 +187,14 @@ The 2-row dynamic footer always displays only the keybindings valid in the curre
 | --- | --- |
 | `Esc` | Return to Inbox List |
 | `j` / `k`, `u` / `d`, `g` / `G` | Scroll line / half-page / top & bottom |
-| `Ctrl-j` / `Ctrl-k` | Next / previous thread |
+| `C-j` / `C-k` | Next / previous thread |
 | `n` / `p` (or `N`) | Next / previous message (or find match when `/` search is active) |
 | `/` | Find text within thread |
-| `o` / `E` / `Z` | Fold/unfold focused message / all messages / quoted history |
+| `↵` / `E` / `Z` | Fold/unfold focused message / all messages / quoted history |
 | `h` / `l` | Pan wide data tables horizontally |
 | `[` / `]` | Narrow / widen reading column (persisted in `state.json`) |
 | `r` / `a` / `f` | Reply / Reply All / Forward |
-| `e` / `v` / `S` / `D` | On focused draft card: edit inline / edit in `$EDITOR` / send / discard |
+| `e` / `v` / `S` / `D` | On focused draft card: edit inline / edit in external editor / send / discard |
 | `Y` / `M` / `N` | Calendar invite RSVP: Yes / Maybe / No |
 | `K` | Open focused Calendar invite directly in `cal-dash` (`--event` & `--date`) |
 | `r` / `D` | On Google Docs card: reply / resolve comment |
@@ -205,11 +205,11 @@ The 2-row dynamic footer always displays only the keybindings valid in the curre
 
 | Keys | Action |
 | --- | --- |
-| `Tab` / `Shift-Tab` | Switch between `To`, `Cc`, `Bcc`, `Subject`, and Markdown body (`ViInput`) |
-| `Ctrl-s` | Send message (`multipart/alternative` plain + HTML via Markdown) |
-| `Ctrl-o` | Save as Gmail draft |
-| `Ctrl-v` | Open message headers + Markdown body in external `$EDITOR` |
-| `Ctrl-z` | Toggle quoted text |
+| `Tab` / `S-Tab` | Switch between `To`, `Cc`, `Bcc`, `Subject`, and Markdown body (`ViInput`) |
+| `C-↵` | Send message (`multipart/alternative` plain + HTML via Markdown) |
+| `C-o` | Save as Gmail draft |
+| `C-v` | Open message headers + Markdown body in external editor |
+| `C-z` | Toggle quoted text |
 | `Esc` | Cancel (prompts to discard if modified) |
 
 ## Intentionally Omitted in v1
@@ -223,7 +223,7 @@ The 2-row dynamic footer always displays only the keybindings valid in the curre
 - **OSC 52 Clipboard**: Copies URLs and IDs directly to the host clipboard, automatically wrapping with DCS passthrough (`\x1bPtmux;...`) when `$TMUX` is set.
 - **OSC 1337 Badges (`kitty-mux` / Kitty)**: Publishes unread counts for `badge_tab` via ST-terminated `SetUserVar` (`pin_badge`, `tab_badge`, `pin_icon`, `tab_name`, `notify_priority`) plus OSC 2 window title, and clears them cleanly on exit.
 - **Kitty Graphics Protocol**: Lazily downloads and previews inline images/attachments (`i`) inside Kitty, falling back to saving/opening via `open_command` on other terminals.
-- **`$EDITOR` Round-Trip**: Cleanly suspends raw mode and alternate screen to edit drafts in `$EDITOR` (default `nvim`), then restores the TUI and reloads changes.
+- **External Editor Round-Trip**: Cleanly suspends raw mode, Kitty CSI-u flags, and alternate screen to edit drafts in your external editor (`$EDITOR` → `$VISUAL` → `vi`), then restores the TUI and reloads changes.
 
 ## drive-dash (Google Drive File Manager)
 
@@ -257,19 +257,19 @@ See [examples/drive-dash-config.toml](examples/drive-dash-config.toml) for a com
 
 | Keys | Action |
 | --- | --- |
-| `j` / `k`, `Ctrl-d` / `Ctrl-u`, `gg` / `G` | Move cursor / half-page scroll / top & bottom |
-| `h` / `l` / `Enter` | Parent folder / Enter folder, open Workspace doc in browser, or open viewer |
+| `j` / `k`, `C-d` / `C-u`, `gg` / `G` | Move cursor / half-page scroll / top & bottom |
+| `h` / `l` / `↵` | Parent folder / Enter folder, open Workspace doc in `gdocs-dash`, or open viewer |
 | `J` / `K`, `PgDn` / `PgUp` | Scroll right-hand preview pane |
-| `1`–`6`, `Tab` / `Shift-Tab`, `gm`/`gs`/`gd`/`g*`/`gr`/`gt` | Switch persistent root tabs (`My Drive`, `Shared`, `Drives`, `Starred`, `Recent`, `Trash`) |
+| `1`–`6`, `Tab` / `S-Tab`, `gm`/`gs`/`gd`/`g*`/`gr`/`gt` | Switch persistent root tabs (`My Drive`, `Shared`, `Drives`, `Starred`, `Recent`, `Trash`) |
 | `gf` | Jump to selected item's parent folder (from Search, Recent, or Starred) |
-| `Space` / `v` / `Ctrl-a` | Toggle select / Visual range select / Select all |
-| `s` / `U` | Download (with Workspace export format picker) / Upload (`Tab` complete, `Ctrl-f` visual picker) |
-| `e` | Edit non-Workspace file in `$EDITOR` with remote `modifiedTime` conflict check & sync-back |
+| `Space` / `v` / `C-a` | Toggle select / Visual range select / Select all |
+| `s` / `U` | Download (with Workspace export format picker) / Upload (`Tab` complete, `C-f` visual picker) |
+| `e` | Edit non-Workspace file in external editor with remote `modifiedTime` conflict check & sync-back |
 | `a` / `r` / `y` / `x` / `p` | Create (`/` folder, file, or `Tab` for Doc/Sheet/Slides) / Rename / Copy / Cut / Paste |
 | `*` / `d` / `u` / `D` | Toggle Star / Move to Trash / Undo or Restore / Permanent Delete (confirmed) |
-| `f` / `/` / `o` / `z` | Live local filter / Global Drive search (`type:pdf`, `starred`, `owner:me`) / Sort / Toggle 2-col vs 3-col |
-| `i` / `P` / `O` / `cc`/`cn`/`ci` | Inspector modal / Sharing & Permissions modal / Open in browser / Copy link, name, or ID |
-| `w` / `R` / `L` / `?` / `q` | Background Tasks queue / Refresh / OAuth Login wizard / Help / Exit or Restart |
+| `f` / `/` / `S` / `z` | Live local filter / Global Drive search (`type:pdf`, `starred`, `owner:me`) / Sort / Toggle 2-col vs 3-col |
+| `i` / `P` / `O` / `cc`/`cn`/`ci` | Inspector modal / Sharing & Permissions modal / Open in new tab or Link Picker / Copy link, name, or ID |
+| `w` / `R` / `L` / `?` / `Esc` | Background Tasks queue / Refresh / OAuth Login wizard / Help / Exit or Restart (`C-c` also opens Exit) |
 
 ### Terminal Badges (`kitty-mux` / Kitty)
 
@@ -361,18 +361,18 @@ else:
 
 | Keys | Action |
 | --- | --- |
-| `1`–`5`, `Tab` / `Shift-Tab` | Switch tabs (`All`, `Pinned`, `Lists`, `Archive`, `Trash`) |
+| `1`–`5`, `Tab` / `S-Tab` | Switch tabs (`All`, `Pinned`, `Lists`, `Archive`, `Trash`) |
 | `j` / `k`, `J` / `K` | Move across notes & checklist items / jump next & previous note |
-| `g` / `G`, `Ctrl-d` / `Ctrl-u` | Top / bottom, half-page down / up |
+| `g` / `G`, `C-d` / `C-u` | Top / bottom, half-page down / up |
 | `z` / `Z` | Fold/unfold focused note / all notes |
 | `Space` / `x` | Toggle checklist item checked/unchecked |
 | `H` | Toggle visibility of completed checklist items |
-| `Ctrl-j`/`Ctrl-k`, `Alt-j`/`Alt-k`, `[`/`]` | Reorder selected checklist item down / up |
+| `C-j`/`C-k`, `A-j`/`A-k`, `[`/`]` | Reorder selected checklist item down / up |
 | `d` | Remove selected checklist item |
-| `Enter` / `e`, `t` | Edit selected item or body / edit note title in place (Vi Insert mode) |
+| `↵` / `e`, `t` | Edit selected item or body / edit note title in place (Vi Insert mode) |
 | `o` / `I`, `n` / `N` | Insert item below/above / create new text note (`n`) or checklist (`N`) |
-| `Ctrl-s` / `Esc` | Save in-place edit / exit Insert → Normal → cancel (with discard prompt) |
-| `v` / `Ctrl-v` | Edit focused note/checklist in `$EDITOR` (auto-diffs checklist changes) |
+| `C-↵` / `Esc` | Save in-place edit / exit Insert → Normal → cancel (with discard prompt) |
+| `v` / `C-v` | Edit focused note/checklist in external editor (auto-diffs checklist changes) |
 | `p` / `c` / `f` / `a` | Pin / Color Picker / Quick color filter / Archive |
 | `D` / `u` | Move to Trash (or permanent delete in Trash) / Undo delete or restore |
 | `O` / `y` / `Y` | Link Picker / Copy item or line / Copy full Markdown (OSC 52) |

@@ -268,6 +268,9 @@ impl ViInput {
 
     /// Handle a crossterm [`KeyEvent`].
     pub fn handle_key(&mut self, key: KeyEvent) -> ViAction {
+        if crate::terminal::is_submit_key(key) {
+            return ViAction::Submit;
+        }
         match self.mode {
             ViMode::Normal => self.handle_normal_key(key),
             ViMode::Insert => self.handle_insert_key(key),
@@ -456,6 +459,11 @@ impl ViInput {
             KeyCode::Enter => {
                 if !self.multiline {
                     return ViAction::Submit;
+                }
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                if ctrl || alt {
+                    return ViAction::Ignored;
                 }
                 self.push_undo();
                 let byte_idx = char_to_byte_idx(&self.lines[self.row], self.col);
@@ -1151,5 +1159,34 @@ mod tests {
         multi.set_mode(ViMode::Normal);
         multi.handle_key(key(KeyCode::Char('u')));
         assert_eq!(multi.text(), "startend");
+    }
+
+    #[test]
+    fn ctrl_enter_submits_multiline_in_insert_and_normal_modes() {
+        let mut vi = ViInput::new(true, ViMode::Insert);
+        vi.set_text("hello");
+        vi.set_cursor(0, 5);
+
+        // C-↵ submits in Insert mode without inserting a newline
+        assert_eq!(
+            vi.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            ViAction::Submit
+        );
+        assert_eq!(vi.text(), "hello");
+
+        // A-↵ does not insert a newline in multiline Insert mode
+        assert_eq!(
+            vi.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+            ViAction::Ignored
+        );
+        assert_eq!(vi.text(), "hello");
+
+        // C-↵ also submits in Normal mode
+        vi.set_mode(ViMode::Normal);
+        assert_eq!(
+            vi.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            ViAction::Submit
+        );
+        assert_eq!(vi.text(), "hello");
     }
 }

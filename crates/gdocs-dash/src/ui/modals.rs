@@ -113,8 +113,8 @@ impl CreateFileModal {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-        // Ctrl+S submits from either field
-        if ctrl && key.code == KeyCode::Char('s') {
+        // C-↵ submits from either field
+        if dash_ui::terminal::is_submit_key(key) {
             return self.submit();
         }
         // Tab / Ctrl+T toggles Doc/Sheet
@@ -249,7 +249,7 @@ impl CreateFileModal {
             Span::styled(" \u{f0219} Google Doc ", doc_style),
             Span::raw("  "),
             Span::styled(" \u{f021b} Google Sheet ", sheet_style),
-            Span::styled("  (Tab / Ctrl+T)", theme::dim_style()),
+            Span::styled("  (Tab / C-t)", theme::dim_style()),
         ]);
         Paragraph::new(type_line).render(Rect::new(inner.x + 1, inner.y, inner.width - 2, 1), buf);
 
@@ -328,9 +328,9 @@ impl CreateFileModal {
         }
 
         let hint = if self.kind == FileKind::Doc {
-            "Ctrl+S / Enter(Title): Create · ↑/↓: Field · Tab/Ctrl+T: Doc/Sheet · Esc: Cancel"
+            "C-↵ / ↵(Title): Create · ↑/↓: Field · Tab/C-t: Doc/Sheet · Esc: Cancel"
         } else {
-            "Ctrl+S / Enter: Create · Tab/Ctrl+T: Doc/Sheet · Esc: Cancel"
+            "C-↵ / ↵: Create · Tab/C-t: Doc/Sheet · Esc: Cancel"
         };
         Paragraph::new(Line::from(Span::styled(hint, theme::dim_style()))).render(
             Rect::new(
@@ -613,7 +613,7 @@ impl SnoozeModal {
         }
 
         let hint = Line::from(Span::styled(
-            "1-6 / z(∞) / Enter: Snooze · u: Wake toggle · Esc: Cancel",
+            "1-6 / z(∞) / ↵: Snooze · u: Wake toggle · Esc: Cancel",
             theme::dim_style(),
         ));
         Paragraph::new(hint).render(
@@ -769,7 +769,7 @@ impl TextPromptModal {
         let input_rect = Rect::new(inner.x + 1, inner.y + 1, inner.width - 2, 1);
         let cursor = self.input.render(input_rect, buf, true);
         Paragraph::new(Line::from(Span::styled(
-            "Enter: Confirm · Esc (Normal): Cancel",
+            "↵: Confirm · Esc (Normal): Cancel",
             theme::dim_style(),
         )))
         .render(
@@ -942,7 +942,7 @@ impl ApiErrorModal {
                 self.open = false;
                 ApiErrorModalAction::Close
             }
-            KeyCode::Char('o') | KeyCode::Enter => {
+            KeyCode::Enter => {
                 if let Some(url) = &self.action_url {
                     ApiErrorModalAction::OpenUrl(url.clone())
                 } else if self.needs_login {
@@ -1024,7 +1024,7 @@ impl ApiErrorModal {
 
         let mut hints = Vec::new();
         if self.action_url.is_some() {
-            hints.push("[o/Enter] Open link in browser");
+            hints.push("[↵] Open link in browser");
             hints.push("[y] Copy URL");
         }
         if self.needs_login {
@@ -1167,7 +1167,7 @@ impl HyperlinkModal {
             return HyperlinkModalAction::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('s') {
+        if dash_ui::terminal::is_submit_key(key) {
             return self.submit();
         }
         if key.code == KeyCode::Tab
@@ -1295,7 +1295,7 @@ impl HyperlinkModal {
         );
 
         Paragraph::new(Line::from(Span::styled(
-            "Enter: Apply · Tab/↑/↓: Switch Field · Esc: Cancel",
+            "↵: Apply · Tab/↑/↓: Switch Field · Esc: Cancel",
             theme::dim_style(),
         )))
         .render(
@@ -1600,7 +1600,7 @@ impl InsertTableModal {
             mk_row("Columns:", self.cols, self.selected == 1),
             Line::from(""),
             Line::from(Span::styled(
-                "  h/l/1-9: Size · Tab/j/k: Field · Enter: Insert",
+                "  h/l/1-9: Size · Tab/j/k: Field · ↵: Insert",
                 theme::dim_style(),
             )),
         ];
@@ -1875,7 +1875,7 @@ impl SheetTabsModal {
             buf,
         );
         Paragraph::new(Line::from(Span::styled(
-            "Enter Switch · / Search · a Add · r Rename · x Delete · Esc Close",
+            "↵ Switch · / Search · a Add · r Rename · x Delete · Esc Close",
             theme::dim_style(),
         )))
         .render(
@@ -2069,7 +2069,7 @@ impl DropdownPickerModal {
             buf,
         );
         Paragraph::new(Line::from(Span::styled(
-            " 1-9 / Enter: Select · j/k: Move · Esc: Cancel",
+            " 1-9 / ↵: Select · j/k: Move · Esc: Cancel",
             theme::dim_style(),
         )))
         .render(
@@ -2542,7 +2542,7 @@ impl CellNoteModal {
             }
             return CellNoteModalAction::None;
         }
-        if ctrl && key.code == KeyCode::Char('s') {
+        if dash_ui::terminal::is_submit_key(key) {
             self.open = false;
             return CellNoteModalAction::Save {
                 row: self.row,
@@ -2615,7 +2615,7 @@ impl CellNoteModal {
         let hint = if self.read_only {
             "j/k: Scroll · Esc: Close"
         } else {
-            "Ctrl+S: Save (empty clears) · Enter: Newline · Esc: Cancel"
+            "C-↵: Save (empty clears) · ↵: Newline · Esc: Cancel"
         };
         Paragraph::new(Line::from(Span::styled(hint, theme::dim_style()))).render(
             Rect::new(

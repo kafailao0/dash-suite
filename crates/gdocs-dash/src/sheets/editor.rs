@@ -270,9 +270,9 @@ impl FloatingCellEditor {
         let cursor = self.input.render(input_area, buf, true);
 
         let hint_text = if inner.width >= 72 {
-            "Enter:Down · Tab:Right · S-Enter:Newline · Esc:Save · Ctrl+C:Cancel"
+            "↵:Down · Tab:Right · S-↵:Newline · Esc:Save · C-c:Cancel"
         } else {
-            "Enter/Tab:Save · S-Enter:NL · Esc:Stay · ^C:Cancel"
+            "↵/Tab:Save · S-↵:NL · Esc:Stay · C-c:Cancel"
         };
         Paragraph::new(Line::from(Span::styled(hint_text, theme::dim_style()))).render(
             Rect::new(

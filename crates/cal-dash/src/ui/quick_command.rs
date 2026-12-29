@@ -284,7 +284,7 @@ impl QuickCommandModal {
                             QuickCommandAction::OpenInEventForm(Box::new(d))
                         } else {
                             self.error = Some(
-                                "Ctrl-e only opens Add or Modify actions in EventForm".to_string(),
+                                "C-e only opens Add or Modify actions in EventForm".to_string(),
                             );
                             QuickCommandAction::None
                         }
@@ -554,7 +554,7 @@ impl QuickCommandModal {
                     pad_x,
                     footer_y,
                     &Line::from(vec![
-                        Span::styled("Enter", theme::key_hint_style().bg(Color::Reset)),
+                        Span::styled("↵", theme::key_hint_style().bg(Color::Reset)),
                         Span::styled(" Plan  ", theme::key_label_style().bg(Color::Reset)),
                         Span::styled("@", theme::key_hint_style().bg(Color::Reset)),
                         Span::styled(" Mention  ", theme::key_label_style().bg(Color::Reset)),
@@ -728,13 +728,13 @@ impl QuickCommandModal {
                     pad_x,
                     footer_y,
                     &Line::from(vec![
-                        Span::styled("y/Enter", theme::key_hint_style().bg(Color::Reset)),
+                        Span::styled("y/↵", theme::key_hint_style().bg(Color::Reset)),
                         Span::styled(" Apply  ", theme::key_label_style().bg(Color::Reset)),
                         Span::styled("s", theme::key_hint_style().bg(Color::Reset)),
                         Span::styled(" Silent  ", theme::key_label_style().bg(Color::Reset)),
                         Span::styled("Space", theme::key_hint_style().bg(Color::Reset)),
                         Span::styled(" Toggle  ", theme::key_label_style().bg(Color::Reset)),
-                        Span::styled("Ctrl-e", theme::key_hint_style().bg(Color::Reset)),
+                        Span::styled("C-e", theme::key_hint_style().bg(Color::Reset)),
                         Span::styled(" Edit Form  ", theme::key_label_style().bg(Color::Reset)),
                         Span::styled("Esc/i", theme::key_hint_style().bg(Color::Reset)),
                         Span::styled(" Edit Prompt", theme::key_label_style().bg(Color::Reset)),

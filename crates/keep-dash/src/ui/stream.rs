@@ -366,26 +366,26 @@ pub fn build_footer_hints(ctx: FooterHintContext) -> Vec<KeyHint> {
     if let Some(edit_kind) = ctx.editing_mode {
         return match edit_kind {
             EditHintKind::SingleLine | EditHintKind::NewChecklistItem => vec![
-                KeyHint::enabled("Enter", "Save"),
-                KeyHint::enabled("Ctrl-s", "Save"),
+                KeyHint::enabled("↵", "Save"),
+                KeyHint::enabled("C-↵", "Save"),
                 KeyHint::enabled("Esc", "Normal/Cancel"),
             ],
             EditHintKind::MultiLine => vec![
-                KeyHint::enabled("Ctrl-s", "Save"),
+                KeyHint::enabled("C-↵", "Save"),
                 KeyHint::enabled("Esc", "Normal/Cancel"),
             ],
             EditHintKind::NewNoteTitle => vec![
-                KeyHint::enabled("Enter/Tab", "Content"),
-                KeyHint::enabled("Ctrl-s", "Save"),
+                KeyHint::enabled("↵/Tab", "Content"),
+                KeyHint::enabled("C-↵", "Save"),
                 KeyHint::enabled("Esc", "Normal/Cancel"),
             ],
             EditHintKind::NewNoteBody => vec![
-                KeyHint::enabled("Ctrl-s", "Save"),
+                KeyHint::enabled("C-↵", "Save"),
                 KeyHint::enabled("S-Tab", "Title"),
                 KeyHint::enabled("Esc", "Normal/Cancel"),
             ],
             EditHintKind::LocalFilter => vec![
-                KeyHint::enabled("Enter", "Apply"),
+                KeyHint::enabled("↵", "Apply"),
                 KeyHint::enabled("Esc", "Clear"),
             ],
         };
@@ -473,7 +473,7 @@ pub fn build_footer_hints(ctx: FooterHintContext) -> Vec<KeyHint> {
     if ctx.focused_kind == Some(NoteKind::Checklist) {
         hints.push(KeyHint::enabled("t", "Title"));
     }
-    hints.push(KeyHint::enabled("v", "$EDITOR"));
+    hints.push(KeyHint::enabled("v", "Editor"));
     hints.push(KeyHint::enabled(
         "p",
         if ctx.focused_is_pinned {
@@ -1229,7 +1229,7 @@ fn render_new_note_card(
             ),
         ];
         let right_spans = vec![Span::styled(
-            "  Ctrl-s save · Esc cancel ",
+            "  C-↵ save · Esc cancel ",
             theme::muted_style().bg(Color::Reset),
         )];
         paint_card_top_border(area, buf, left_spans, right_spans);
@@ -1263,8 +1263,8 @@ fn render_new_note_card(
 
     // Row 1: Section label
     let content_header = match kind {
-        NoteKind::Note => "Body (Ctrl-s to save):",
-        NoteKind::Checklist => "First item (Enter or Ctrl-s to save):",
+        NoteKind::Note => "Body (C-↵ to save):",
+        NoteKind::Checklist => "First item (↵ or C-↵ to save):",
     };
     buf.set_line(
         pad_x,
@@ -2131,7 +2131,7 @@ mod tests {
         };
         let hints = build_footer_hints(ctx);
         let keys = hint_keys(&hints);
-        assert_eq!(keys, vec!["Ctrl-s", "Esc"]);
+        assert_eq!(keys, vec!["C-↵", "Esc"]);
     }
 
     #[test]

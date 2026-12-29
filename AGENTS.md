@@ -22,3 +22,8 @@ When a change affects `gmail-dash` or `keep-dash` (or shared `dash-ui` behavior)
    - Restart any active `gmail-dash` / `keep-dash` panes in place without leaving stray panes or detached `zmx` sessions (verify pane/session lists before and after).
 3. **Perform read-only live verification**:
    - Run a non-destructive live check (e.g., `kmux capture` / `kmux screenshot`) confirming the updated behavior, layout, and keybindings work cleanly before finishing. Never perform destructive actions against live user accounts or log private content.
+
+## README Screenshots & Screencasts
+
+- Update README screenshots automatically after each major change. When in doubt, ask the user whether to update.
+- Screencasts are expensive — always ask the user before recording or updating one; never update screencasts automatically.

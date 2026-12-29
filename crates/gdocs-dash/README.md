@@ -61,13 +61,13 @@ Press `?` in any view for the searchable contextual help overlay.
 | Key | Action |
 | --- | --- |
 | `j` / `k`, `J` / `K`, `u` / `d`, `gg` / `G` | Navigate files & jump between triage sections (`Needs Attention` / `Recent` / `Snoozed`) |
-| `1`–`4`, `Tab` / `Shift+Tab`, `h` / `l` | Switch tabs (`Action & Recent`, `Owned`, `Shared`, `Starred`) |
+| `1`–`4`, `Tab` / `S-Tab`, `h` / `l` | Switch tabs (`Action & Recent`, `Owned`, `Shared`, `Starred`) |
 | `T` | Cycle type filter (`All → Docs → Sheets`) |
 | `/` / `Esc` | Live local filter + Drive remote search or paste Doc/Sheet URL/ID / Clear marks → search → Exit / Restart (`Esc → y` quit, `Esc → r` restart; `SIGUSR1` also restarts cleanly) |
-| `o` / `Enter` | Open selected Doc/Sheet or collapse/expand section header |
-| `O` / `Ctrl+o` | Open in a new `kmux` tab (& mark read) / Convert current pane into true single-file mode |
-| `I` | Open selected Google Doc directly in external `$EDITOR` / Neovim |
-| `x` / `Ctrl+x` / `X` | Mark & advance / Toggle mark all visible / Clear marks |
+| `↵` / `C-↵` / `S-↵` | Open selected Doc/Sheet (or fold section) / Single-file mode / Open in new `kmux` tab (& mark read) |
+| `O` | Open Link Picker for selected file & cached links |
+| `I` | Open selected Google Doc directly in external editor |
+| `x` / `C-x` / `X` | Mark & advance / Toggle mark all visible / Clear marks |
 | `m` / `*` / `z` | Toggle read/unread / Star / Snooze (`1`–`6`, `z`=∞, `u`=wake) or quick-unsnooze (all batch-capable) |
 | `n` / `N` | Create new Google Doc (with optional initial Markdown) / Google Sheet |
 | `p` / `B` / `y` / `Y` / `R` | Sharing & Permissions / Browser / Copy URL / Copy Markdown `[Title](url)` / Refresh |
@@ -79,14 +79,14 @@ Press `?` in any view for the searchable contextual help overlay.
 | `v` / `V`, `o`, `y` | Char/Line Visual selection, swap ends, clean paragraph yank (OSC 52) |
 | `t`, `o`, `<` / `>` / `gt` / `gT`, `[` / `]` | Fold heading / Tabs & Outline modal / Switch doc sub-tabs / Adjust prose width (±8 cols) |
 | `/`, `n` / `N`, `*` / `#` | Live incremental search & whole-word search under cursor |
-| `Tab` / `Shift+Tab`, `J` / `K` | Cycle `Doc (split) → Comments (split) → Doc (full-width)` / Step comment threads from either column |
-| `C`, `c`, `r` / `i` / `D` / `X` | Comment Filter & Sort modal / New comment / Reply, Edit own, Resolve-Reopen, Delete own |
-| `n` / `p`, `e` / `E`, `t` / `T`, `Enter` | In Comments: step messages, expand long messages, fold thread/all, jump to anchor & focus Doc |
-| `M` / `i` / `I` | In-TUI WYSIWYG Vim Editor (`EDIT · NORMAL` / `EDIT · INSERT`, carries Visual) / External `$EDITOR` multi-tab Markdown sync |
-| `Ctrl+B` / `Ctrl+I` / ``Ctrl+` `` / `Ctrl+K` | Bold / Italic / Inline Code / 2-field Hyperlink modal (Insert & Visual; Markdown auto-triggers also active) |
+| `Tab` / `S-Tab`, `J` / `K` | Cycle `Doc (split) → Comments (split) → Doc (full-width)` / Step comment threads from either column |
+| `C`, `c`, `r` / `i` / `D` / `X` | Comment Filter & Sort modal / New comment (inline composer) / Reply (inline), Edit own, Resolve-Reopen, Delete own |
+| `n` / `p`, `e` / `E`, `t` / `T`, `↵` | In Comments: step messages, expand long messages, fold thread/all, jump to anchor & focus Doc |
+| `M` / `i` / `I` | In-TUI WYSIWYG Vim Editor (`EDIT · NORMAL` / `EDIT · INSERT`, carries Visual) / External editor multi-tab Markdown sync |
+| `C-b` / `C-i` / ``C-` `` / `C-k` | Bold / Italic / Inline Code / 2-field Hyperlink modal (Insert & Visual; Markdown auto-triggers also active) |
 | `t` (in Edit Mode) | Contextual 1-key Table Menu (rows/cols/merge/unmerge), merge Visual cells, or Insert Table outside a table |
-| `Ctrl+S`, `Ctrl+Q`, `Ctrl+X`, `u` / `Ctrl+R` | Save or Retry / Discard edit session / Discard failed batch / Burst Undo & Redo |
-| `P` (or `Enter` on image), `O`, `p`, `z`, `R`, `Ctrl+S` (Viewing), `Ctrl+o` | Full-screen Zoom Image Viewer / Link Picker / Share / Snooze / Refresh / Star / Pop out to new `kmux` tab |
+| `C-↵`, `C-q`, `C-x`, `u` / `C-r` | Save or Retry / Discard edit session / Discard failed batch / Burst Undo & Redo |
+| `P` (or `↵` on image), `O`, `p`, `z`, `R`, `C-s` (Viewing), `S-↵` | Full-screen Zoom Image Viewer / Link Picker / Share / Snooze / Refresh / Star / Pop out to new `kmux` tab |
 
 ### Google Sheets (`SheetPage`)
 | Key | Action |
@@ -94,12 +94,12 @@ Press `?` in any view for the searchable contextual help overlay.
 | `[count] h` / `j` / `k` / `l`, `w`/`b`/`{`/`}`, `0`/`^`/`$`, `gg`/`[n]G`, `:` | Merge-aware Vim grid navigation (skips hidden rows/cols), block jumps & `:` Go-To (`:C34`, `:A1:D10`, `:'Tab'!B2`, `:42`) |
 | `o`, `<` / `>` / `gt` / `gT` | Searchable Worksheet Tabs modal (`a` add, `r` rename, `x` delete w/ confirm) & tab switch |
 | `[` / `]`, `W`, `|`, `=` | Adjust active col width ±4 (Comments: resize split) / Multi-line wrap (up to 4 lines) / Wrapped row dividers / Raw formulas |
-| `M` / `I` | Toggle Viewing ↔ Editing (2-col green rail) / External `$EDITOR` TSV bulk edit |
-| `Enter` / `i` / `a` / `I` / `s` / `F2` | Cell-anchored floating multi-line editor (`Enter` toggles Checkbox / opens Dropdown; `Shift+Enter` NL, `Tab`/`Enter` save+move, `Esc` save+stay, `Ctrl+C` cancel) |
-| `b` / `Ctrl+I` / `Ctrl+K`, `t`, `N` | Format menu (bold/italic/strike/align/fills) / Quick italic / 2-field Link / Table menu (rows/cols/merge/sort/freeze) / Multi-line Cell Note |
+| `M` / `I` | Toggle Viewing ↔ Editing (2-col green rail) / External editor TSV bulk edit |
+| `↵` / `i` / `a` / `I` / `s` / `F2` | Cell-anchored floating multi-line editor (`↵` toggles Checkbox / opens Dropdown; `S-↵` NL, `Tab`/`↵` save+move, `Esc` save+stay, `C-c` cancel) |
+| `b` / `C-i` / `C-k`, `t`, `N` | Format menu (bold/italic/strike/align/fills) / Quick italic / 2-field Link / Table menu (rows/cols/merge/sort/freeze) / Multi-line Cell Note (`C-↵` save) |
 | `v`, `y` / `Y` / `p` / `d` / `x` | Visual range (live Count/Sum/Avg/Min/Max stats) / Yank TSV / Cell deep link (`&range=`) / A1-shifted paste / Cut / Clear |
-| `u` / `Ctrl+R`, `Ctrl+S`, `Ctrl+Q`, `R` | Unified Undo & Redo / Save or Retry (Star in Viewing) / Discard / Refresh from API |
-| `Tab`, `J` / `K`, `C` / `c` / `r` / `i` / `D` / `X`, `O`, `p`, `z`, `Ctrl+o` | Comments sidebar parity / Prioritized Link Picker / Share (Viewing) / Snooze / Pop out to new `kmux` tab |
+| `u` / `C-r`, `C-↵`, `C-s`, `C-q`, `R` | Unified Undo & Redo / Save or Retry / Star (Viewing) / Discard / Refresh from API |
+| `Tab`, `J` / `K`, `C` / `c` / `r` / `i` / `D` / `X`, `O`, `p`, `z`, `S-↵` | Comments sidebar parity (inline New/Reply) / Prioritized Link Picker / Share (Viewing) / Snooze / Pop out to new `kmux` tab |
 
 ## License
 

@@ -316,8 +316,8 @@ impl LoginModal {
             return LoginModalAction::None;
         }
 
-        // Ctrl-s submits credentials
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+        // C-↵ submits credentials
+        if dash_ui::terminal::is_submit_key(key) {
             return self.submit_credentials();
         }
 
@@ -520,7 +520,7 @@ impl LoginModal {
                 Span::styled(mark, mstyle),
                 Span::styled(format!(" {label}"), theme::text_style().bg(Color::Reset)),
                 Span::styled(
-                    format!(" (Alt-{num})  "),
+                    format!(" (A-{num})  "),
                     theme::muted_style().bg(Color::Reset),
                 ),
             ]
@@ -542,9 +542,9 @@ impl LoginModal {
         };
         let hints = [
             ("Tab", "Field"),
-            ("Enter", "Continue"),
-            ("Ctrl-p", path_toggle_label),
-            ("Ctrl-r", "Show Secret"),
+            ("↵", "Continue"),
+            ("C-p", path_toggle_label),
+            ("C-r", "Show Secret"),
             ("Esc", "Close"),
         ];
 
@@ -594,7 +594,7 @@ impl LoginModal {
             AuthSessionStatus::Waiting { auth_url, port, .. } => {
                 guide_lines.push(LoginGuideLine::with_link(
                     "1. ",
-                    "Click here or press Ctrl-o to open Google Sign-In",
+                    "Click here or press C-o to open Google Sign-In",
                     auth_url.clone(),
                     "",
                 ));
@@ -602,7 +602,7 @@ impl LoginModal {
                     "2. Browser redirects to http://127.0.0.1:{port}/?code=... (\"can't be reached\" is normal!)"
                 )));
                 guide_lines.push(LoginGuideLine::text(
-                    "3. Copy that URL from your browser address bar, paste below, and press Enter.",
+                    "3. Copy that URL from your browser address bar, paste below, and press ↵.",
                 ));
                 fields.push(self.redirect_input.clone());
                 focused_field = Some(0);
@@ -613,10 +613,10 @@ impl LoginModal {
         }
 
         let hints = [
-            ("Enter", "Submit URL"),
-            ("Ctrl-y", "Copy Link"),
-            ("Ctrl-o", "Open"),
-            ("Ctrl-b", "Credentials"),
+            ("↵", "Submit URL"),
+            ("C-y", "Copy Link"),
+            ("C-o", "Open"),
+            ("C-b", "Credentials"),
             ("Esc", "Close"),
         ];
 

@@ -299,21 +299,9 @@ impl Config {
         }
     }
 
-    /// Resolve the effective external editor (`config.editor` -> `$VISUAL` -> `$EDITOR` -> `"nvim"`).
+    /// Resolve the effective external editor (`config.editor` -> `$EDITOR` -> `$VISUAL` -> `"vi"`).
     pub fn effective_editor(&self) -> String {
-        if let Some(ed) = &self.editor {
-            if !ed.trim().is_empty() {
-                return ed.clone();
-            }
-        }
-        for var in ["VISUAL", "EDITOR"] {
-            if let Ok(val) = env::var(var) {
-                if !val.trim().is_empty() {
-                    return val;
-                }
-            }
-        }
-        "nvim".to_string()
+        dash_ui::terminal::resolve_editor_cmd(self.editor.as_deref())
     }
 
     /// Return the OAuth scopes required for the enabled features.

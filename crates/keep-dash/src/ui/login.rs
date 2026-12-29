@@ -134,6 +134,9 @@ impl KeepLoginModal {
             return KeepLoginAction::None;
         }
 
+        if dash_ui::terminal::is_submit_key(key) {
+            return self.try_submit();
+        }
         if ctrl {
             match key.code {
                 KeyCode::Char('o') => {
@@ -145,9 +148,6 @@ impl KeepLoginModal {
                 KeyCode::Char('r') => {
                     self.fields[1].toggle_reveal();
                     return KeepLoginAction::None;
-                }
-                KeyCode::Char('s') => {
-                    return self.try_submit();
                 }
                 _ => {}
             }
@@ -225,7 +225,7 @@ impl KeepLoginModal {
                 "1. Sign in at ",
                 "EmbeddedSetup",
                 KEEP_EMBEDDED_SETUP_URL,
-                " (Ctrl-o open · Ctrl-y copy).",
+                " (C-o open · C-y copy).",
             ),
             LoginGuideLine::text(
                 "2. Copy oauth_token cookie from DevTools -> Cookies (or aas_et/...).",
@@ -233,11 +233,11 @@ impl KeepLoginModal {
         ];
 
         let hints: [(&str, &str); 6] = [
-            ("Enter", "Login"),
+            ("↵", "Login"),
             ("Tab", "Next"),
-            ("Ctrl-r", "Show"),
-            ("Ctrl-o", "Open"),
-            ("Ctrl-y", "Copy"),
+            ("C-r", "Show"),
+            ("C-o", "Open"),
+            ("C-y", "Copy"),
             ("Esc", "Close"),
         ];
 
@@ -355,10 +355,10 @@ mod tests {
         );
         assert!(!modal.open);
 
-        // Re-open, fill token, and submit with Ctrl-s
+        // Re-open, fill token, and submit with C-↵
         modal.open_with_email(Some("alice@example.com"));
         modal.handle_paste("aas_et/test-master-token");
-        let submit = modal.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let submit = modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
         assert_eq!(
             submit,
             KeepLoginAction::Submit {

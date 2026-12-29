@@ -632,13 +632,13 @@ impl SharingModal {
 
         let hint = match self.focus {
             ShareFocus::AddInput => {
-                "Enter: Share · Ctrl+R: Role · Ctrl+N: Notify · Tab: Next section · Esc: Close"
+                "↵: Share · C-r: Role · C-n: Notify · Tab: Next section · Esc: Close"
             }
             ShareFocus::List => {
                 "r: Role · d: Remove · g/G: Jump · a: Add · R: Refresh · y: Copy · Tab: Section"
             }
             ShareFocus::GeneralAccess => {
-                "Enter/Space: Cycle access · f: Discovery · R: Refresh · y: Copy · Tab: Section"
+                "↵/Space: Cycle access · f: Discovery · R: Refresh · y: Copy · Tab: Section"
             }
         };
         Paragraph::new(Line::from(Span::styled(hint, theme::dim_style()))).render(
