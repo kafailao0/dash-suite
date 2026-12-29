@@ -175,7 +175,10 @@ pub fn parse_agy_json_envelope(stdout: &str) -> Result<AgyJsonResponse> {
     })
 }
 
-/// Build CLI args for `agy` print mode, ALWAYS placing `-p <prompt>` at the very end.
+/// Build CLI args for `agy` print mode, ALWAYS placing `-p=<prompt>` at the very end.
+///
+/// Uses the `-p=<prompt>` form so prompts beginning with `-` (e.g. Markdown bullet lists)
+/// are never misinterpreted as flags by `agy`'s CLI parser.
 pub fn build_agy_print_args(
     cfg: &AgyRunConfig,
     output_format: &str,
@@ -223,8 +226,7 @@ pub fn build_agy_print_args(
         args.push("--print-timeout".to_string());
         args.push(format!("{}s", cfg.timeout_secs));
     }
-    args.push("-p".to_string());
-    args.push(prompt.to_string());
+    args.push(format!("-p={prompt}"));
     args
 }
 
@@ -1782,6 +1784,8 @@ impl AgyModalState {
 }
 
 /// Build the `agy` CLI invocation args for an [`AgyLaunchRequest`].
+///
+/// Uses `-i=<prompt>` so prompts starting with `-` are never parsed as flags.
 pub fn build_agy_launch_cmd_args(req: &AgyLaunchRequest) -> Vec<String> {
     let mut agy_args = vec!["agy".to_string()];
     if let AgyTarget::ResumeConversation {
@@ -1802,10 +1806,98 @@ pub fn build_agy_launch_cmd_args(req: &AgyLaunchRequest) -> Vec<String> {
         agy_args.push(m.to_string());
     }
     if req.mode == AgyLaunchMode::Send && !req.prompt.trim().is_empty() {
-        agy_args.push("-i".to_string());
-        agy_args.push(req.prompt.clone());
+        agy_args.push(format!("-i={}", req.prompt));
     }
     agy_args
+}
+
+/// Wrap `text` in terminal bracketed-paste markers (`ESC[200~ ... ESC[201~`), stripping any
+/// embedded `ESC[201~` end sequences so multiline or leading-dash prompts stay atomic.
+pub fn encode_bracketed_paste(text: &str) -> String {
+    let sanitized = text.replace("\x1b[201~", "");
+    format!("\x1b[200~{sanitized}\x1b[201~")
+}
+
+/// Pipe `text` into a live `kmux` pane via stdin as a bracketed paste so multiline and
+/// leading-dash prompts are absorbed cleanly without premature submission or argparse issues.
+///
+/// When `press_enter` is `true`, waits briefly (~120ms) for the interactive `agy` TUI to
+/// process the paste, then sends `\r` to submit.
+pub fn send_bracketed_paste_to_kmux(
+    session: &str,
+    text: &str,
+    press_enter: bool,
+) -> (bool, String) {
+    use std::io::Write;
+
+    let payload = encode_bracketed_paste(text);
+    let mut child = match Command::new("kmux")
+        .args(["send", session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => return (false, format!("failed to run kmux: {err}")),
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(err) = stdin.write_all(payload.as_bytes()) {
+            let _ = child.kill();
+            return (false, format!("failed to write to kmux send: {err}"));
+        }
+    }
+
+    match child.wait_with_output() {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return (
+                false,
+                if err.is_empty() {
+                    format!("kmux send exited with status {}", out.status)
+                } else {
+                    format!("kmux send failed: {err}")
+                },
+            );
+        }
+        Err(err) => return (false, format!("failed to wait on kmux send: {err}")),
+    }
+
+    if press_enter {
+        std::thread::sleep(Duration::from_millis(120));
+        let mut enter_child = match Command::new("kmux")
+            .args(["send", session])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(err) => return (false, format!("failed to submit via kmux: {err}")),
+        };
+        if let Some(mut stdin) = enter_child.stdin.take() {
+            let _ = stdin.write_all(b"\r");
+        }
+        match enter_child.wait_with_output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return (
+                    false,
+                    if err.is_empty() {
+                        format!("kmux send submit exited with status {}", out.status)
+                    } else {
+                        format!("kmux send submit failed: {err}")
+                    },
+                );
+            }
+            Err(err) => return (false, format!("failed to wait on kmux send submit: {err}")),
+        }
+    }
+
+    (true, String::new())
 }
 
 /// Execute an [`AgyLaunchRequest`] via `kmux` (`split`, `new-tab`, or `send`).
@@ -1814,46 +1906,17 @@ pub fn build_agy_launch_cmd_args(req: &AgyLaunchRequest) -> Vec<String> {
 pub fn execute_agy_launch(req: &AgyLaunchRequest) -> (bool, String) {
     match &req.target {
         AgyTarget::ExistingPane(pane) => {
-            let mut cmd = Command::new("kmux");
-            cmd.arg("send").arg(&pane.session);
-            if req.mode == AgyLaunchMode::ContinueDraft {
-                cmd.arg("--no-enter");
-            }
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped());
-
-            if req.mode == AgyLaunchMode::Send {
-                cmd.arg(&req.prompt);
-                match cmd.output() {
-                    Ok(out) if out.status.success() => {
-                        (true, format!("Sent prompt to agy pane {}", pane.tab_title))
-                    }
-                    Ok(out) => (
-                        false,
-                        format!(
-                            "kmux send failed: {}",
-                            String::from_utf8_lossy(&out.stderr).trim()
-                        ),
-                    ),
-                    Err(err) => (false, format!("failed to run kmux: {err}")),
-                }
+            let press_enter = req.mode == AgyLaunchMode::Send;
+            let (ok, err) = send_bracketed_paste_to_kmux(&pane.session, &req.prompt, press_enter);
+            if ok {
+                let verb = if press_enter {
+                    "Sent prompt to"
+                } else {
+                    "Pre-filled draft in"
+                };
+                (true, format!("{verb} agy pane {}", pane.tab_title))
             } else {
-                cmd.arg(&req.prompt);
-                match cmd.output() {
-                    Ok(out) if out.status.success() => (
-                        true,
-                        format!("Pre-filled draft in agy pane {}", pane.tab_title),
-                    ),
-                    Ok(out) => (
-                        false,
-                        format!(
-                            "kmux send failed: {}",
-                            String::from_utf8_lossy(&out.stderr).trim()
-                        ),
-                    ),
-                    Err(err) => (false, format!("failed to run kmux: {err}")),
-                }
+                (false, err)
             }
         }
         AgyTarget::NewSplit | AgyTarget::NewTab | AgyTarget::ResumeConversation { .. } => {
@@ -1892,12 +1955,7 @@ pub fn execute_agy_launch(req: &AgyLaunchRequest) -> (bool, String) {
                                 let draft = req.prompt.clone();
                                 std::thread::spawn(move || {
                                     std::thread::sleep(Duration::from_millis(1200));
-                                    let _ = Command::new("kmux")
-                                        .args(["send", &sess, "--no-enter", &draft])
-                                        .stdin(Stdio::null())
-                                        .stdout(Stdio::null())
-                                        .stderr(Stdio::null())
-                                        .status();
+                                    let _ = send_bracketed_paste_to_kmux(&sess, &draft, false);
                                 });
                             }
                         }
@@ -1987,7 +2045,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_agy_print_args_always_places_prompt_last() {
+    fn build_agy_print_args_and_launch_args_use_equals_form_for_leading_dash_safety() {
         let cfg = AgyRunConfig {
             binary: "agy".to_string(),
             model: Some("gemini-4-carbon-low".to_string()),
@@ -1997,12 +2055,44 @@ mod tests {
             disable_slash_commands: true,
         };
         let args = build_agy_print_args(&cfg, "json", Some("{}"), "summarize this");
-        assert_eq!(args[args.len() - 2], "-p");
-        assert_eq!(args[args.len() - 1], "summarize this");
+        assert_eq!(args.last().map(String::as_str), Some("-p=summarize this"));
         assert!(args.contains(&"--disable-slash-commands".to_string()));
         assert!(args.contains(&"--print-timeout".to_string()));
         assert!(args.contains(&"30s".to_string()));
         assert!(args.contains(&"--conversation".to_string()));
+
+        // Leading-dash Markdown bullet prompt stays safely bound via `-p=...` and `-i=...`
+        let dash_prompt = "- item one\n- item two";
+        let dash_print = build_agy_print_args(&cfg, "json", None, dash_prompt);
+        assert_eq!(
+            dash_print.last().map(String::as_str),
+            Some("-p=- item one\n- item two")
+        );
+
+        let launch_req = AgyLaunchRequest {
+            target: AgyTarget::NewSplit,
+            mode: AgyLaunchMode::Send,
+            model: Some("gemini-4-carbon-low".to_string()),
+            prompt: dash_prompt.to_string(),
+            tab_title: "agy".to_string(),
+            cwd: None,
+        };
+        let launch_args = build_agy_launch_cmd_args(&launch_req);
+        assert_eq!(
+            launch_args.last().map(String::as_str),
+            Some("-i=- item one\n- item two")
+        );
+    }
+
+    #[test]
+    fn encode_bracketed_paste_strips_embedded_end_markers() {
+        let raw = "- line 1\nline 2 \x1b[201~injected\x1b[201~ tail";
+        let encoded = encode_bracketed_paste(raw);
+        assert!(encoded.starts_with("\x1b[200~"));
+        assert!(encoded.ends_with("\x1b[201~"));
+        let inner = &encoded["\x1b[200~".len()..encoded.len() - "\x1b[201~".len()];
+        assert!(!inner.contains("\x1b[201~"));
+        assert_eq!(inner, "- line 1\nline 2 injected tail");
     }
 
     #[test]

@@ -185,6 +185,8 @@ pub struct CommentsSidebarState {
     pub msg_explicitly_focused: bool,
     /// Pending scroll-to-selected trigger consumed by `render_doc_comments_sidebar` after computing ranges!
     pub pending_scroll_to_selected: bool,
+    /// Pending scroll-to-focused-`✦ AI`-thread trigger consumed by `render_doc_comments_sidebar`!
+    pub pending_scroll_to_ai: bool,
     /// Expanded long message keys (`"{comment_id}:root"` or `"{comment_id}:{reply_id}"`).
     pub expanded_msg_keys: HashSet<String>,
     /// Active search query inside the Comments column.
@@ -489,9 +491,6 @@ fn truncate_inline_text(s: &str, max_width: usize) -> String {
     out
 }
 
-/// Render the frameless, word-wrapped, collapsible Comments sidebar for `DocPage` and `SheetPage`.
-///
-/// When `inline_composer` is `Some(comp)` with `comp.open && comp.supports_inline()`, docks the
 fn push_inline_ai_composer_box(
     lines: &mut Vec<Line<'static>>,
     body_width: u16,
@@ -598,6 +597,9 @@ fn push_inline_ai_composer_box(
     }
 }
 
+/// Render the frameless, word-wrapped, collapsible Comments sidebar for `DocPage` and `SheetPage`.
+///
+/// When `inline_composer` is `Some(comp)` with `comp.open && comp.supports_inline()`, docks the
 /// New Comment / Reply composer inline in the sidebar stream, plus inline `✦ AI` threads.
 #[allow(clippy::too_many_arguments)]
 pub fn render_doc_comments_sidebar(
@@ -731,7 +733,9 @@ pub fn render_doc_comments_sidebar(
 
     // Render `✦ AI` threads (newest-first, purple `MOCHA_MAUVE` rail)
     const AI_SPIN: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let mut focused_ai_range: Option<(usize, usize)> = None;
     for t in ai_threads {
+        let ai_start = lines.len();
         let is_focused = focused_ai_id == Some(t.id.as_str());
         let rail_sym = if is_focused { " ┃ " } else { " │ " };
         let rail_st = Style::default()
@@ -896,6 +900,9 @@ pub fn render_doc_comments_sidebar(
         }
 
         lines.push(Line::from(""));
+        if is_focused {
+            focused_ai_range = Some((ai_start, lines.len()));
+        }
     }
 
     // Dock NewComment inline at the top of the comments stream
@@ -1282,7 +1289,12 @@ pub fn render_doc_comments_sidebar(
     sidebar.thread_line_ranges = ranges;
     let view_h = sidebar.view_height.max(1);
     let active_layout = ai_composer_layout.or(composer_layout);
-    if sidebar.pending_scroll_to_selected && active_layout.is_none() {
+    if sidebar.pending_scroll_to_ai && active_layout.is_none() {
+        sidebar.pending_scroll_to_ai = false;
+        if let Some((start, _end)) = focused_ai_range {
+            sidebar.scroll = start.saturating_sub(1);
+        }
+    } else if sidebar.pending_scroll_to_selected && active_layout.is_none() {
         sidebar.pending_scroll_to_selected = false;
         sidebar.scroll_to_thread(selected_idx);
     }
@@ -2184,5 +2196,112 @@ mod tests {
         // EditComment stays centered modal (not inline)
         comp.open_edit("c1".to_string(), "Edited");
         assert!(!comp.supports_inline());
+    }
+
+    #[test]
+    fn pending_scroll_to_ai_scrolls_to_second_and_third_tall_ai_threads() {
+        use crate::ai::AiTurn;
+
+        let make_tall_thread = |id: &str, question: &str| AiThread {
+            id: id.to_string(),
+            conversation_id: Some(format!("cid-{id}")),
+            doc_id: "doc-1".to_string(),
+            anchor_quote: None,
+            model: Some("gemini-4-carbon-low".to_string()),
+            turns: vec![AiTurn {
+                question: question.to_string(),
+                answer: (1..=12)
+                    .map(|i| format!("Paragraph line {i} for {id} with plenty of detail."))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                timestamp: Utc::now(),
+            }],
+            pending_question: None,
+            streaming_buffer: String::new(),
+            running: false,
+            error: None,
+            updated_at: Utc::now(),
+        };
+
+        let threads = vec![
+            make_tall_thread("ai-1", "First tall AI question"),
+            make_tall_thread("ai-2", "Second target AI question"),
+            make_tall_thread("ai-3", "Third target AI question"),
+        ];
+
+        let mut sidebar = CommentsSidebarState::default();
+        let area = Rect::new(0, 0, 42, 10);
+
+        // Scroll to 2nd AI thread when 1st thread exceeds the 9-row viewport
+        sidebar.pending_scroll_to_ai = true;
+        let mut buf2 = Buffer::empty(area);
+        render_doc_comments_sidebar(
+            area,
+            &mut buf2,
+            true,
+            &[],
+            0,
+            CommentFilterConfig::default(),
+            &mut sidebar,
+            Utc::now(),
+            None,
+            Some(AiSidebarContext {
+                threads: &threads,
+                focused_thread_id: Some("ai-2"),
+                inline_composer: None,
+                spinner_tick: 0,
+            }),
+        );
+        assert!(!sidebar.pending_scroll_to_ai);
+        let scroll_2 = sidebar.scroll;
+        assert!(
+            scroll_2 > 10,
+            "expected scroll past tall 1st thread, got {scroll_2}"
+        );
+        let rendered_2: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf2[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered_2.contains("Second target AI question"));
+
+        // Scroll further down to 3rd AI thread
+        sidebar.pending_scroll_to_ai = true;
+        let mut buf3 = Buffer::empty(area);
+        render_doc_comments_sidebar(
+            area,
+            &mut buf3,
+            true,
+            &[],
+            0,
+            CommentFilterConfig::default(),
+            &mut sidebar,
+            Utc::now(),
+            None,
+            Some(AiSidebarContext {
+                threads: &threads,
+                focused_thread_id: Some("ai-3"),
+                inline_composer: None,
+                spinner_tick: 0,
+            }),
+        );
+        assert!(!sidebar.pending_scroll_to_ai);
+        assert!(
+            sidebar.scroll > scroll_2,
+            "expected scroll to advance past 2nd thread ({scroll_2}), got {}",
+            sidebar.scroll
+        );
+        let rendered_3: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf3[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered_3.contains("Third target AI question"));
     }
 }

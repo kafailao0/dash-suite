@@ -318,8 +318,7 @@ pub async fn invoke_agy_nl_planner(cfg: &NlCommandConfig, prompt: &str) -> Resul
         .arg(format!("{timeout_secs}s"))
         .arg("--json-schema")
         .arg(nl_plan_json_schema())
-        .arg("-p")
-        .arg(prompt)
+        .arg(format!("-p={prompt}"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

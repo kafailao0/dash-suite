@@ -8564,12 +8564,14 @@ impl App {
             ActiveView::Doc(doc) => {
                 doc.pane_mode = DocPaneMode::CommentsSplit;
                 doc.user_overrode_pane = true;
-                doc.comments_sidebar.scroll = 0;
+                doc.comments_sidebar.pending_scroll_to_selected = false;
+                doc.comments_sidebar.pending_scroll_to_ai = true;
             }
             ActiveView::Sheet(sheet) => {
                 sheet.pane_mode = SheetPaneMode::CommentsSplit;
                 sheet.user_overrode_pane = true;
-                sheet.comments_sidebar.scroll = 0;
+                sheet.comments_sidebar.pending_scroll_to_selected = false;
+                sheet.comments_sidebar.pending_scroll_to_ai = true;
             }
             ActiveView::Dashboard => {}
         }
