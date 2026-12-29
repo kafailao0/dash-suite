@@ -55,6 +55,7 @@ pub struct InboxViewState {
     pub local_filter_input: ViInput,
     pub local_filter_query: String,
     pub local_filter_include_quotes: bool,
+    pub nl_search_mode: bool,
     pub server_search_query: Option<String>,
     pub server_search_thread_ids: Vec<String>,
 }
@@ -70,6 +71,7 @@ impl Default for InboxViewState {
                 .with_placeholder("Filter sender, subject, body... (A-q toggle quotes)"),
             local_filter_query: String::new(),
             local_filter_include_quotes: false,
+            nl_search_mode: false,
             server_search_query: None,
             server_search_thread_ids: Vec::new(),
         }
@@ -140,6 +142,7 @@ pub fn inbox_footer_hints(
         ),
         KeyHint::new("D", "Dismiss", is_teaser),
         KeyHint::enabled("n", "Compose"),
+        KeyHint::enabled("q", "✦ AI"),
         KeyHint::new("r", "Reply", is_thread),
         KeyHint::new("A", "Archive", is_thread || selected_count > 0),
         KeyHint::new("*", "Star", is_thread || selected_count > 0),
@@ -181,33 +184,67 @@ pub fn render_inbox(
     let mut cursor_pos = None;
     if ctx.state.local_filter_active {
         let bar = chunks[1];
-        let prompt = " / ";
-        buf.set_line(
-            bar.x,
-            bar.y,
-            &Line::from(Span::styled(prompt, theme::key_hint_style())),
-            prompt.len() as u16,
-        );
-        let qbadge = if ctx.state.local_filter_include_quotes {
-            " [+quotes] "
-        } else {
-            " [no-quotes] "
-        };
-        let qb_w = qbadge.len() as u16;
-        let input_area = Rect::new(
-            bar.x + prompt.len() as u16,
-            bar.y,
-            bar.width.saturating_sub(prompt.len() as u16 + qb_w),
-            1,
-        );
-        cursor_pos = ctx.state.local_filter_input.render(input_area, buf, true);
-        if qb_w < bar.width {
+        if ctx.state.nl_search_mode {
+            let badge = " ✦ NL: ";
+            let badge_w = badge.width() as u16;
             buf.set_line(
-                bar.x + bar.width - qb_w,
+                bar.x,
                 bar.y,
-                &Line::from(Span::styled(qbadge, theme::muted_style())),
-                qb_w,
+                &Line::from(Span::styled(
+                    badge,
+                    Style::default()
+                        .fg(theme::MOCHA_CRUST)
+                        .bg(theme::MOCHA_MAUVE)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                badge_w,
             );
+            let hint = " [Tab Query Mode · ↵ Search] ";
+            let hint_w = hint.width() as u16;
+            let input_area = Rect::new(
+                bar.x + badge_w + 1,
+                bar.y,
+                bar.width.saturating_sub(badge_w + 1 + hint_w),
+                1,
+            );
+            cursor_pos = ctx.state.local_filter_input.render(input_area, buf, true);
+            if hint_w < bar.width {
+                buf.set_line(
+                    bar.x + bar.width - hint_w,
+                    bar.y,
+                    &Line::from(Span::styled(hint, theme::muted_style())),
+                    hint_w,
+                );
+            }
+        } else {
+            let prompt = " / ";
+            buf.set_line(
+                bar.x,
+                bar.y,
+                &Line::from(Span::styled(prompt, theme::key_hint_style())),
+                prompt.len() as u16,
+            );
+            let qbadge = if ctx.state.local_filter_include_quotes {
+                " [+quotes · Tab ✦ NL Mode] "
+            } else {
+                " [no-quotes · Tab ✦ NL Mode] "
+            };
+            let qb_w = qbadge.width() as u16;
+            let input_area = Rect::new(
+                bar.x + prompt.len() as u16,
+                bar.y,
+                bar.width.saturating_sub(prompt.len() as u16 + qb_w),
+                1,
+            );
+            cursor_pos = ctx.state.local_filter_input.render(input_area, buf, true);
+            if qb_w < bar.width {
+                buf.set_line(
+                    bar.x + bar.width - qb_w,
+                    bar.y,
+                    &Line::from(Span::styled(qbadge, theme::muted_style())),
+                    qb_w,
+                );
+            }
         }
     }
 

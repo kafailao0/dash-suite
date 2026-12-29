@@ -20,6 +20,12 @@ oauth_port = 8765
 # Resolution order: `editor` -> $EDITOR -> $VISUAL -> "vi".
 # editor = "vi"
 
+# Optional AI integration settings (`q` AI chord, summary, draft/revise, NL search).
+# [ai]
+# binary = "agy"
+# model = "gemini-4-carbon-low"
+# timeout_secs = 45
+
 # Tab name whose unread count is published to terminal badges (OSC 1337 / title).
 badge_tab = "Primary"
 

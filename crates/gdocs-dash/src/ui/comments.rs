@@ -16,10 +16,20 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::ai::{AiComposerKind, AiComposerModal, AiThread};
 use crate::model::{
     format_relative_time, CommentBaseFilter, CommentFilterConfig, CommentSort, DriveComment,
     DriveUser,
 };
+
+/// Optional `✦ AI` threads and inline `✦ Ask AI` / `✦ Follow up` composer state passed to the
+/// Comments sidebar renderer on `DocPage` and `SheetPage`.
+pub struct AiSidebarContext<'a> {
+    pub threads: &'a [AiThread],
+    pub focused_thread_id: Option<&'a str>,
+    pub inline_composer: Option<&'a mut AiComposerModal>,
+    pub spinner_tick: usize,
+}
 
 /// Maximum rendered lines per comment/reply body before truncating with `[e] expand`.
 const LONG_MESSAGE_LINE_CAP: usize = 12;
@@ -482,8 +492,113 @@ fn truncate_inline_text(s: &str, max_width: usize) -> String {
 /// Render the frameless, word-wrapped, collapsible Comments sidebar for `DocPage` and `SheetPage`.
 ///
 /// When `inline_composer` is `Some(comp)` with `comp.open && comp.supports_inline()`, docks the
-/// New Comment / Reply composer inline in the sidebar stream, auto-scrolls it into view, and
-/// returns the active hardware cursor position `(x, y)`.
+fn push_inline_ai_composer_box(
+    lines: &mut Vec<Line<'static>>,
+    body_width: u16,
+    comp: &AiComposerModal,
+    is_follow_up_attached: bool,
+    parent_focused: bool,
+    max_input_h: usize,
+) -> InlineComposerLayout {
+    let outer_w = usize::from(body_width).saturating_sub(2).max(12);
+    let inner_w = outer_w.saturating_sub(4).max(8);
+    let border_st = Style::default().fg(theme::MOCHA_MAUVE).bg(Color::Reset);
+    let title_st = Style::default()
+        .fg(theme::MOCHA_MAUVE)
+        .bg(Color::Reset)
+        .add_modifier(Modifier::BOLD);
+
+    let start_line = lines.len();
+    let model_short = truncate_inline_text(comp.active_model_label(), 14);
+    let (left_prefix, title_raw) = match &comp.kind {
+        AiComposerKind::FollowUp { .. } => {
+            let prefix = if is_follow_up_attached {
+                if parent_focused {
+                    " ┠─ "
+                } else {
+                    " ├─ "
+                }
+            } else {
+                " ╭─ "
+            };
+            (prefix, format!("✦ Follow up [{model_short}]"))
+        }
+        AiComposerKind::NewQuestion { .. } => (" ╭─ ", format!("✦ Ask AI [{model_short}]")),
+    };
+
+    let max_title_w = outer_w.saturating_sub(6).max(4);
+    let title = truncate_inline_text(&title_raw, max_title_w);
+    let used_top = 3 + title.width() + 2;
+    let top_dashes = outer_w.saturating_sub(used_top);
+    lines.push(Line::from(vec![
+        Span::styled(left_prefix, border_st),
+        Span::styled(title, title_st),
+        Span::styled(format!(" {}╮", "─".repeat(top_dashes)), border_st),
+    ]));
+
+    if let AiComposerKind::NewQuestion {
+        anchor_quote: Some(q),
+    } = &comp.kind
+    {
+        let q_lines = wrap_comment_text(&format!("“{q}”"), inner_w.saturating_sub(2).max(4));
+        let show_n = q_lines.len().min(2);
+        for (i, ql) in q_lines.iter().take(show_n).enumerate() {
+            let mut text = ql.clone();
+            if i + 1 == show_n && q_lines.len() > show_n {
+                text = truncate_inline_text(&format!("{text}…"), inner_w.saturating_sub(2).max(4));
+            }
+            let pad = inner_w.saturating_sub(2 + text.width());
+            lines.push(Line::from(vec![
+                Span::styled(" │ ", border_st),
+                Span::styled("▎", Style::default().fg(theme::MOCHA_SURFACE2)),
+                Span::styled(
+                    text,
+                    Style::default()
+                        .fg(theme::MOCHA_SUBTEXT0)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+                Span::raw(" ".repeat(pad + 1)),
+                Span::styled(" │", border_st),
+            ]));
+        }
+    }
+
+    let wrapped_len = comp.input.wrap_lines(inner_w).len().max(1);
+    let input_h = (wrapped_len + 1).clamp(3, 6).min(max_input_h.max(1));
+    let input_start_line = lines.len();
+    for _ in 0..input_h {
+        lines.push(Line::from(vec![
+            Span::styled(" │ ", border_st),
+            Span::raw(" ".repeat(inner_w)),
+            Span::styled(" │", border_st),
+        ]));
+    }
+
+    let hint_raw = if outer_w >= 30 {
+        "C-↵ Ask · C-o Model · Esc×2"
+    } else {
+        "C-↵ Ask · Esc×2"
+    };
+    let hint = truncate_inline_text(hint_raw, outer_w.saturating_sub(6).max(4));
+    let used_bot = 3 + hint.width() + 2;
+    let bot_dashes = outer_w.saturating_sub(used_bot);
+    lines.push(Line::from(vec![
+        Span::styled(" ╰─ ", border_st),
+        Span::styled(hint, theme::dim_style()),
+        Span::styled(format!(" {}╯", "─".repeat(bot_dashes)), border_st),
+    ]));
+
+    let end_line = lines.len();
+    InlineComposerLayout {
+        start_line,
+        end_line,
+        input_start_line,
+        input_h,
+        inner_w,
+    }
+}
+
+/// New Comment / Reply composer inline in the sidebar stream, plus inline `✦ AI` threads.
 #[allow(clippy::too_many_arguments)]
 pub fn render_doc_comments_sidebar(
     area: Rect,
@@ -495,12 +610,22 @@ pub fn render_doc_comments_sidebar(
     sidebar: &mut CommentsSidebarState,
     now: DateTime<Utc>,
     inline_composer: Option<&mut CommentComposerModal>,
+    ai: Option<AiSidebarContext<'_>>,
 ) -> Option<(u16, u16)> {
     if area.width < 12 || area.height < 3 {
         return None;
     }
 
     let inline_composer = inline_composer.filter(|c| c.open && c.supports_inline());
+    let (ai_threads, focused_ai_id, ai_inline_composer, ai_spinner_tick) = match ai {
+        Some(ctx) => (
+            ctx.threads,
+            ctx.focused_thread_id,
+            ctx.inline_composer.filter(|c| c.open),
+            ctx.spinner_tick,
+        ),
+        None => (&[][..], None, None, 0),
+    };
 
     // 1-row frameless header bar
     let header_rect = Rect::new(area.x, area.y, area.width, 1);
@@ -512,7 +637,9 @@ pub fn render_doc_comments_sidebar(
     );
     sidebar.view_height = usize::from(body_rect.height);
 
-    let header_color = if focused || inline_composer.is_some() {
+    let header_color = if ai_inline_composer.is_some() || focused_ai_id.is_some() {
+        theme::MOCHA_MAUVE
+    } else if focused || inline_composer.is_some() {
         theme::MOCHA_BLUE
     } else {
         theme::MOCHA_SUBTEXT0
@@ -529,6 +656,14 @@ pub fn render_doc_comments_sidebar(
             theme::dim_style(),
         ),
     ];
+    if !ai_threads.is_empty() {
+        header_spans.push(Span::styled(
+            format!(" · ✦ AI ({})", ai_threads.len()),
+            Style::default()
+                .fg(theme::MOCHA_MAUVE)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if let Some(q) = &sidebar.search_query {
         header_spans.push(Span::raw(" "));
         header_spans.push(Span::styled(
@@ -541,12 +676,16 @@ pub fn render_doc_comments_sidebar(
     }
     Paragraph::new(Line::from(header_spans)).render(header_rect, buf);
 
-    if items.is_empty() && inline_composer.is_none() {
+    if items.is_empty()
+        && inline_composer.is_none()
+        && ai_threads.is_empty()
+        && ai_inline_composer.is_none()
+    {
         let empty = vec![
             Line::from(""),
             Line::from(Span::styled("  No matching comments.", theme::dim_style())),
             Line::from(Span::styled(
-                "  Press `c` to add a comment or `C` to change filter.",
+                "  Press `c` to comment, `q` to ask ✦ AI, or `C` for filter.",
                 theme::dim_style(),
             )),
         ];
@@ -561,7 +700,203 @@ pub fn render_doc_comments_sidebar(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(items.len());
     let mut composer_layout: Option<InlineComposerLayout> = None;
+    let mut ai_composer_layout: Option<InlineComposerLayout> = None;
     let max_input_h = usize::from(body_rect.height).saturating_sub(5).max(1);
+    let rail_w = 3usize;
+    let content_w = usize::from(body_rect.width)
+        .saturating_sub(rail_w + 1)
+        .max(8);
+
+    // Dock `✦ Ask AI` inline composer at the top of the sidebar stream
+    if let Some(ref comp) = ai_inline_composer {
+        if matches!(comp.kind, AiComposerKind::NewQuestion { .. }) {
+            let layout = push_inline_ai_composer_box(
+                &mut lines,
+                body_rect.width,
+                comp,
+                false,
+                false,
+                max_input_h,
+            );
+            ai_composer_layout = Some(layout);
+            lines.push(Line::from(""));
+        }
+    }
+
+    let ai_follow_up_target: Option<String> =
+        ai_inline_composer.as_ref().and_then(|c| match &c.kind {
+            AiComposerKind::FollowUp { thread_id, .. } => Some(thread_id.clone()),
+            _ => None,
+        });
+
+    // Render `✦ AI` threads (newest-first, purple `MOCHA_MAUVE` rail)
+    const AI_SPIN: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    for t in ai_threads {
+        let is_focused = focused_ai_id == Some(t.id.as_str());
+        let rail_sym = if is_focused { " ┃ " } else { " │ " };
+        let rail_st = Style::default()
+            .fg(theme::MOCHA_MAUVE)
+            .add_modifier(if is_focused {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            });
+        let head_bg = if is_focused && focused {
+            theme::MOCHA_SURFACE0
+        } else {
+            Color::Reset
+        };
+
+        let mut head = vec![
+            Span::styled(rail_sym, rail_st.bg(head_bg)),
+            Span::styled(
+                if is_focused { "▶ " } else { "" },
+                Style::default()
+                    .fg(theme::MOCHA_MAUVE)
+                    .bg(head_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "✦ AI",
+                Style::default()
+                    .fg(theme::MOCHA_MAUVE)
+                    .bg(head_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if let Some(ref m) = t.model {
+            head.push(Span::styled(
+                format!(" [{}]", truncate_inline_text(m, 14)),
+                theme::dim_style().bg(head_bg),
+            ));
+        }
+        if t.running {
+            let spin = AI_SPIN[ai_spinner_tick % AI_SPIN.len()];
+            head.push(Span::styled(
+                format!(" {spin} streaming"),
+                Style::default()
+                    .fg(theme::MOCHA_PEACH)
+                    .bg(head_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            head.push(Span::styled(
+                format!(" · {}", format_relative_time(Some(t.updated_at), now)),
+                theme::dim_style().bg(head_bg),
+            ));
+            if t.conversation_id.is_some() && is_focused {
+                head.push(Span::styled(
+                    " · r/w/W/D",
+                    Style::default().fg(theme::MOCHA_OVERLAY1).bg(head_bg),
+                ));
+            }
+        }
+        lines.push(Line::from(head).style(Style::default().bg(head_bg)));
+
+        if let Some(ref quote) = t.anchor_quote {
+            for ql in wrap_comment_text(&format!("“{quote}”"), content_w.saturating_sub(3))
+                .into_iter()
+                .take(2)
+            {
+                lines.push(Line::from(vec![
+                    Span::styled(rail_sym, rail_st),
+                    Span::styled("▎", Style::default().fg(theme::MOCHA_SURFACE2)),
+                    Span::styled(
+                        ql,
+                        Style::default()
+                            .fg(theme::MOCHA_SUBTEXT0)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ]));
+            }
+        }
+
+        for turn in &t.turns {
+            for (i, ql) in wrap_comment_text(&turn.question, content_w.saturating_sub(3))
+                .into_iter()
+                .enumerate()
+            {
+                let pref = if i == 0 { "Q: " } else { "   " };
+                lines.push(Line::from(vec![
+                    Span::styled(rail_sym, rail_st),
+                    Span::styled(
+                        pref,
+                        Style::default()
+                            .fg(theme::MOCHA_BLUE)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(ql, theme::text_style().add_modifier(Modifier::BOLD)),
+                ]));
+            }
+            for al in wrap_comment_text(turn.answer.trim(), content_w.saturating_sub(1)) {
+                lines.push(Line::from(vec![
+                    Span::styled(rail_sym, rail_st),
+                    Span::styled(al, theme::subtext_style()),
+                ]));
+            }
+        }
+
+        if let Some(ref pq) = t.pending_question {
+            for (i, ql) in wrap_comment_text(pq, content_w.saturating_sub(3))
+                .into_iter()
+                .enumerate()
+            {
+                let pref = if i == 0 { "Q: " } else { "   " };
+                lines.push(Line::from(vec![
+                    Span::styled(rail_sym, rail_st),
+                    Span::styled(
+                        pref,
+                        Style::default()
+                            .fg(theme::MOCHA_BLUE)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(ql, theme::text_style().add_modifier(Modifier::BOLD)),
+                ]));
+            }
+        }
+
+        if t.running {
+            if !t.streaming_buffer.is_empty() {
+                for sl in wrap_comment_text(&t.streaming_buffer, content_w.saturating_sub(1)) {
+                    lines.push(Line::from(vec![
+                        Span::styled(rail_sym, rail_st),
+                        Span::styled(sl, theme::text_style()),
+                    ]));
+                }
+            } else {
+                let spin = AI_SPIN[ai_spinner_tick % AI_SPIN.len()];
+                lines.push(Line::from(vec![
+                    Span::styled(rail_sym, rail_st),
+                    Span::styled(format!("{spin} Thinking..."), theme::dim_style()),
+                ]));
+            }
+        }
+
+        if let Some(ref err) = t.error {
+            for el in wrap_comment_text(err, content_w.saturating_sub(1)) {
+                lines.push(Line::from(vec![
+                    Span::styled(rail_sym, rail_st),
+                    Span::styled(el, theme::error_style()),
+                ]));
+            }
+        }
+
+        if ai_follow_up_target.as_deref() == Some(t.id.as_str()) {
+            if let Some(ref comp) = ai_inline_composer {
+                let layout = push_inline_ai_composer_box(
+                    &mut lines,
+                    body_rect.width,
+                    comp,
+                    true,
+                    is_focused,
+                    max_input_h,
+                );
+                ai_composer_layout = Some(layout);
+            }
+        }
+
+        lines.push(Line::from(""));
+    }
 
     // Dock NewComment inline at the top of the comments stream
     if let Some(ref comp) = inline_composer {
@@ -585,10 +920,6 @@ pub fn render_doc_comments_sidebar(
             _ => None,
         });
 
-    let rail_w = 3usize; // ` ┃ ` or ` │ `
-    let content_w = usize::from(body_rect.width)
-        .saturating_sub(rail_w + 1)
-        .max(8);
     let needle = sidebar.search_query.as_deref().unwrap_or("");
     let hi_style = Style::default()
         .fg(theme::MOCHA_CRUST)
@@ -950,12 +1281,13 @@ pub fn render_doc_comments_sidebar(
     sidebar.total_lines = lines.len();
     sidebar.thread_line_ranges = ranges;
     let view_h = sidebar.view_height.max(1);
-    if sidebar.pending_scroll_to_selected && composer_layout.is_none() {
+    let active_layout = ai_composer_layout.or(composer_layout);
+    if sidebar.pending_scroll_to_selected && active_layout.is_none() {
         sidebar.pending_scroll_to_selected = false;
         sidebar.scroll_to_thread(selected_idx);
     }
     let max_scroll = sidebar.total_lines.saturating_sub(view_h);
-    if let Some(layout) = composer_layout {
+    if let Some(layout) = active_layout {
         sidebar.pending_scroll_to_selected = false;
         if layout.end_line > sidebar.scroll + view_h {
             sidebar.scroll = layout.end_line.saturating_sub(view_h);
@@ -969,6 +1301,20 @@ pub fn render_doc_comments_sidebar(
     Paragraph::new(lines)
         .scroll((sidebar.scroll as u16, 0))
         .render(body_rect, buf);
+
+    if let (Some(comp), Some(layout)) = (ai_inline_composer, ai_composer_layout) {
+        let vis_start = layout.input_start_line.max(sidebar.scroll);
+        let vis_end = (layout.input_start_line + layout.input_h).min(sidebar.scroll + view_h);
+        if vis_end > vis_start {
+            let input_rect = Rect::new(
+                body_rect.x + 3,
+                body_rect.y + (vis_start - sidebar.scroll) as u16,
+                layout.inner_w as u16,
+                (vis_end - vis_start) as u16,
+            );
+            return comp.input.render(input_rect, buf, !comp.model_picker_open);
+        }
+    }
 
     if let (Some(comp), Some(layout)) = (inline_composer, composer_layout) {
         let vis_start = layout.input_start_line.max(sidebar.scroll);
@@ -1817,6 +2163,7 @@ mod tests {
             &mut sidebar,
             Utc::now(),
             Some(&mut comp),
+            None,
         );
         assert!(
             cur.is_some(),

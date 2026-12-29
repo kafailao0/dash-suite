@@ -15,6 +15,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::ai::ThreadAiSummaryState;
 use crate::docs_card::{parse_docs_card, DocsCommentCard};
 use crate::gmail::{AttachmentMeta, Label, Message, Thread};
 use crate::ics::{
@@ -83,6 +84,7 @@ pub struct ThreadViewState {
     pub find_query: String,
     pub find_match_lines: Vec<usize>,
     pub find_match_idx: usize,
+    pub ai_summary: Option<ThreadAiSummaryState>,
 }
 
 impl ThreadViewState {
@@ -249,6 +251,7 @@ pub fn thread_footer_hints(
         KeyHint::enabled("C", "Labels"),
         KeyHint::new("U", "Undo", can_undo),
         KeyHint::enabled("[/]", "Width"),
+        KeyHint::enabled("q", "✦ AI"),
         KeyHint::enabled("O", "Links"),
     ]
 }
@@ -345,6 +348,22 @@ pub fn render_thread(
     let mut msg_offsets: Vec<usize> = Vec::with_capacity(ctx.thread.messages.len());
     let mut has_wide_table = false;
     let now = Local::now();
+
+    // Render optional inline `✦ AI Summary` card at the top of ThreadPage
+    if let Some(ref summary_state) = ctx.state.ai_summary {
+        let latest_id = ctx
+            .thread
+            .latest_message()
+            .map(|m| m.id.as_str())
+            .unwrap_or("");
+        push_ai_summary_card(
+            &mut lines,
+            summary_state,
+            latest_id,
+            body_width,
+            ctx.spinner_tick,
+        );
+    }
 
     for (idx, msg) in ctx.thread.messages.iter().enumerate() {
         msg_offsets.push(lines.len());
@@ -761,6 +780,192 @@ pub fn render_thread(
     }
 
     (cursor_pos, placements)
+}
+
+fn push_ai_summary_card(
+    lines: &mut Vec<Line<'static>>,
+    state: &ThreadAiSummaryState,
+    latest_msg_id: &str,
+    body_width: usize,
+    spinner_tick: usize,
+) {
+    let border_st = Style::default().fg(theme::MOCHA_MAUVE).bg(Color::Reset);
+    let title_st = Style::default()
+        .fg(theme::MOCHA_MAUVE)
+        .bg(Color::Reset)
+        .add_modifier(Modifier::BOLD);
+    let outer_w = body_width.max(30);
+    let inner_w = outer_w.saturating_sub(4).max(16);
+
+    if let ThreadAiSummaryState::Ready {
+        collapsed: true, ..
+    } = state
+    {
+        let stale = if state.is_stale(latest_msg_id) {
+            " · stale (qS refresh)"
+        } else {
+            ""
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  ▸ ", border_st),
+            Span::styled("✦ AI Summary", title_st),
+            Span::styled(format!("  (qs expand{stale})"), theme::dim_style()),
+        ]));
+        lines.push(Line::default());
+        return;
+    }
+
+    let badge = match state {
+        ThreadAiSummaryState::Loading { .. } => {
+            let spin = SPINNER_FRAMES[spinner_tick % SPINNER_FRAMES.len()];
+            format!(" {spin} summarizing... ")
+        }
+        ThreadAiSummaryState::Ready { .. } if state.is_stale(latest_msg_id) => {
+            " stale (qs refresh) ".to_string()
+        }
+        ThreadAiSummaryState::Ready { .. } => " qs hide · qS refresh ".to_string(),
+        ThreadAiSummaryState::Error { .. } => " error (qs retry) ".to_string(),
+    };
+    let head_lbl = " ✦ AI Summary ";
+    let used = 2 + head_lbl.width() + badge.width() + 2;
+    let dashes = outer_w.saturating_sub(used);
+    lines.push(Line::from(vec![
+        Span::styled(" ╭─", border_st),
+        Span::styled(head_lbl, title_st),
+        Span::styled("─".repeat(dashes), border_st),
+        Span::styled(badge, theme::dim_style()),
+        Span::styled("─╮", border_st),
+    ]));
+
+    let push_row = |out: &mut Vec<Line<'static>>, content: Vec<Span<'static>>| {
+        let used_w: usize = content.iter().map(|s| s.content.width()).sum();
+        let pad = inner_w.saturating_sub(used_w);
+        let mut row = vec![Span::styled(" │ ", border_st)];
+        row.extend(content);
+        if pad > 0 {
+            row.push(Span::raw(" ".repeat(pad)));
+        }
+        row.push(Span::styled(" │", border_st));
+        out.push(Line::from(row));
+    };
+
+    match state {
+        ThreadAiSummaryState::Loading { .. } => {
+            let spin = SPINNER_FRAMES[spinner_tick % SPINNER_FRAMES.len()];
+            push_row(
+                lines,
+                vec![Span::styled(
+                    format!("{spin} Analyzing thread with agy..."),
+                    theme::subtext_style(),
+                )],
+            );
+        }
+        ThreadAiSummaryState::Error { message, .. } => {
+            for wrapped in wrap_plain_words(message, inner_w) {
+                push_row(lines, vec![Span::styled(wrapped, theme::error_style())]);
+            }
+        }
+        ThreadAiSummaryState::Ready { summary, .. } => {
+            let sections: [(&str, &[String], Style); 3] = [
+                ("TL;DR", &summary.tldr, theme::text_style()),
+                (
+                    "For You",
+                    &summary.for_you,
+                    Style::default()
+                        .fg(theme::MOCHA_YELLOW)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                ("Next Steps", &summary.next_steps, theme::subtext_style()),
+            ];
+            let mut printed_any = false;
+            for (heading, bullets, b_style) in sections {
+                if bullets.is_empty() {
+                    continue;
+                }
+                if printed_any {
+                    push_row(lines, vec![]);
+                }
+                printed_any = true;
+                push_row(
+                    lines,
+                    vec![Span::styled(
+                        heading.to_string(),
+                        Style::default()
+                            .fg(if heading == "For You" {
+                                theme::MOCHA_YELLOW
+                            } else {
+                                theme::MOCHA_MAUVE
+                            })
+                            .add_modifier(Modifier::BOLD),
+                    )],
+                );
+                for bullet in bullets {
+                    let wrapped = wrap_plain_words(bullet, inner_w.saturating_sub(2).max(8));
+                    for (i, seg) in wrapped.into_iter().enumerate() {
+                        let prefix = if i == 0 { "• " } else { "  " };
+                        push_row(
+                            lines,
+                            vec![Span::styled(prefix, border_st), Span::styled(seg, b_style)],
+                        );
+                    }
+                }
+            }
+            if !printed_any {
+                push_row(
+                    lines,
+                    vec![Span::styled(
+                        "No summary points returned.",
+                        theme::dim_style(),
+                    )],
+                );
+            }
+        }
+    }
+
+    lines.push(Line::from(Span::styled(
+        format!(" ╰{}╯", "─".repeat(outer_w.saturating_sub(2))),
+        border_st,
+    )));
+    lines.push(Line::default());
+}
+
+fn wrap_plain_words(text: &str, max_width: usize) -> Vec<String> {
+    let w = max_width.max(8);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for word in text.split_whitespace() {
+        let ww = word.width();
+        if cur_w > 0 && cur_w + 1 + ww > w {
+            out.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        if cur_w > 0 {
+            cur.push(' ');
+            cur_w += 1;
+        }
+        if ww <= w {
+            cur.push_str(word);
+            cur_w += ww;
+        } else {
+            for ch in word.chars() {
+                let cw = ch.width().unwrap_or(1);
+                if cur_w + cw > w && !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    cur_w = 0;
+                }
+                cur.push(ch);
+                cur_w += cw;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
 }
 
 fn render_sticky_header(area: Rect, buf: &mut Buffer, ctx: &ThreadRenderContext<'_>) {

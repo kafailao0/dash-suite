@@ -19,6 +19,10 @@ use dash_auth::{
     expand_tilde, save_client_credentials_from_json, save_client_credentials_from_pair,
     start_login_session, ClientCredentials, TokenManager, SCOPE_DRIVE,
 };
+use dash_ui::ai::{
+    discover_live_agy_panes, execute_agy_launch, fetch_agy_models, AgyContextChip, AgyModalAction,
+    AgyModalContext, AgyModalState, AgyModelEntry, LiveAgyPane,
+};
 use dash_ui::cross_dash::{
     build_target_args, classify_cross_dash_url, resolve_sibling_binary, spawn_in_kmux_tab,
 };
@@ -244,6 +248,8 @@ enum AppEvent {
     },
     LoginSucceeded,
     LoginFailed(String),
+    AgyPanesLoaded(Vec<LiveAgyPane>),
+    AgyModelsLoaded(Vec<AgyModelEntry>),
 }
 
 pub struct App {
@@ -287,6 +293,7 @@ pub struct App {
     inspector_modal: InspectorModal,
     sharing_modal: SharingModal,
     viewer_modal: ViewerModal,
+    agy_modal: AgyModalState,
     link_picker: LinkPickerModal,
     tasks_modal: TasksModal,
     confirm_modal: ConfirmModal,
@@ -392,6 +399,7 @@ impl App {
             inspector_modal: InspectorModal::default(),
             sharing_modal: SharingModal::default(),
             viewer_modal: ViewerModal::default(),
+            agy_modal: AgyModalState::default(),
             link_picker: LinkPickerModal::default(),
             tasks_modal: TasksModal::default(),
             confirm_modal: ConfirmModal::default(),
@@ -499,6 +507,7 @@ impl App {
         self.footer.tick_spinner();
         self.footer.prune_expired_toast();
         self.login_modal.tick();
+        self.agy_modal.tick();
         let _ = self.theme_watcher.poll();
 
         // Focus-aware adaptive periodic background refresh of active folder
@@ -550,6 +559,7 @@ impl App {
             || self.inspector_modal.open
             || self.sharing_modal.open
             || self.viewer_modal.open
+            || self.agy_modal.open
             || self.link_picker.open
             || self.tasks_modal.open
             || self.confirm_modal.open
@@ -916,6 +926,9 @@ impl App {
             if self.link_picker.open {
                 self.link_picker.render(area, buf);
             }
+            if self.agy_modal.open {
+                cursor_pos = self.agy_modal.render(area, buf);
+            }
             if self.help_modal.open {
                 self.help_modal.render(area, buf);
             }
@@ -1023,6 +1036,7 @@ impl App {
             KeyHint::new("e", "Edit", can_edit),
             KeyHint::new("P", "Share", has_item),
             KeyHint::new("B", "Browser", has_item),
+            KeyHint::new("q/Q", "✦ AI", has_item),
             KeyHint::enabled("/", "Search"),
             KeyHint::enabled("w", "Tasks"),
         ]
@@ -1075,7 +1089,9 @@ impl App {
     }
 
     fn handle_paste(&mut self, text: &str) {
-        if self.login_modal.open {
+        if self.agy_modal.open {
+            self.agy_modal.handle_paste(text);
+        } else if self.login_modal.open {
             let act = self.login_modal.handle_paste(text);
             self.handle_login_action(act);
         } else if self.prompt_modal.open {
@@ -1149,13 +1165,30 @@ impl App {
                 _ => Ok(None),
             };
         }
+        if self.help_modal.open {
+            self.help_modal.handle_key(key);
+            return Ok(None);
+        }
+        if self.agy_modal.open {
+            match self.agy_modal.handle_key(key) {
+                AgyModalAction::None | AgyModalAction::Close => {}
+                AgyModalAction::EditPromptInExternalEditor => {
+                    self.edit_agy_prompt_externally(terminal)?;
+                }
+                AgyModalAction::Launch(req) => {
+                    let (ok, msg) = execute_agy_launch(&req);
+                    self.footer.toast = Some(if ok {
+                        Toast::success(msg)
+                    } else {
+                        Toast::error(msg)
+                    });
+                }
+            }
+            return Ok(None);
+        }
         // Global 1st Ctrl-c -> ExitModal
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.exit_modal.open();
-            return Ok(None);
-        }
-        if self.help_modal.open {
-            self.help_modal.handle_key(key);
             return Ok(None);
         }
         if self.link_picker.open {
@@ -1276,6 +1309,8 @@ impl App {
                         self.open_in_browser(&item);
                     }
                 }
+                ViewerAction::OpenAiSplit => self.open_agy_modal(false),
+                ViewerAction::OpenAiTab => self.open_agy_modal(true),
                 _ => {}
             }
             return Ok(None);
@@ -1578,6 +1613,12 @@ impl App {
             }
             KeyCode::Char('w') => {
                 self.tasks_modal.toggle();
+            }
+            KeyCode::Char('q') => {
+                self.open_agy_modal(false);
+            }
+            KeyCode::Char('Q') => {
+                self.open_agy_modal(true);
             }
             KeyCode::Char('z') => {
                 self.config.show_parent = !self.config.show_parent;
@@ -1932,6 +1973,184 @@ impl App {
     fn copy_text_toast(&mut self, text: &str, msg: &str) {
         let _ = copy_to_clipboard(text);
         self.footer.toast = Some(Toast::success(msg));
+    }
+
+    fn open_agy_modal(&mut self, default_new_tab: bool) {
+        let targets = if self.viewer_modal.open {
+            self.current_item().into_iter().collect()
+        } else {
+            self.target_items()
+        };
+        if targets.is_empty() {
+            self.footer.toast = Some(Toast::warning("No Drive item selected"));
+            return;
+        }
+        let ctx = self.build_drive_agy_context(&targets);
+        self.agy_modal
+            .open_with_context(ctx, default_new_tab, Vec::new());
+
+        let tx_panes = self.tx.clone();
+        tokio::spawn(async move {
+            let panes = discover_live_agy_panes().await;
+            let _ = tx_panes.send(AppEvent::AgyPanesLoaded(panes));
+        });
+        let tx_models = self.tx.clone();
+        tokio::spawn(async move {
+            let models = fetch_agy_models("agy").await;
+            let _ = tx_models.send(AppEvent::AgyModelsLoaded(models));
+        });
+    }
+
+    fn build_drive_agy_context(&self, items: &[DriveItem]) -> AgyModalContext {
+        let single = items.len() == 1;
+        let preview_snippet: Option<String> = if single {
+            let item = &items[0];
+            let raw_lines: Option<&[String]> =
+                if self.viewer_modal.open && !self.viewer_modal.loading {
+                    Some(&self.viewer_modal.lines)
+                } else if self.preview_target_id.as_deref() == Some(item.id.as_str()) {
+                    match &self.preview_content {
+                        PreviewContent::Text { lines, .. } => Some(lines.as_slice()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+            raw_lines.and_then(|lines| {
+                let joined: String = lines.join("\n").chars().take(400).collect();
+                let trimmed = joined.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut chips = Vec::new();
+        let (tab_title, preview_sender, preview_text) = if single {
+            let item = &items[0];
+            chips.push(AgyContextChip {
+                label: if item.is_folder() { "Folder" } else { "File" }.to_string(),
+                value: item.name.clone(),
+                color: theme::MOCHA_BLUE,
+            });
+            chips.push(AgyContextChip {
+                label: "Kind".to_string(),
+                value: item.kind_label().to_string(),
+                color: theme::MOCHA_MAUVE,
+            });
+            let owner = item.owner_display();
+            if owner != "—" {
+                chips.push(AgyContextChip {
+                    label: "Owner".to_string(),
+                    value: owner,
+                    color: theme::MOCHA_TEAL,
+                });
+            }
+            let title: String = format!("agy: {}", item.name).chars().take(28).collect();
+            let snippet = preview_snippet
+                .clone()
+                .unwrap_or_else(|| format!("{} ({})", item.kind_label(), item.browser_url()));
+            (title, Some(item.name.clone()), snippet)
+        } else {
+            chips.push(AgyContextChip {
+                label: "Selected".to_string(),
+                value: format!("{} items", items.len()),
+                color: theme::MOCHA_BLUE,
+            });
+            chips.push(AgyContextChip {
+                label: "Root".to_string(),
+                value: self.active_root.full_label().to_string(),
+                color: theme::MOCHA_MAUVE,
+            });
+            let names: Vec<&str> = items.iter().take(5).map(|i| i.name.as_str()).collect();
+            let mut summary = names.join(", ");
+            if items.len() > 5 {
+                summary.push_str(&format!(" (+{} more)", items.len() - 5));
+            }
+            (
+                format!("agy: {} Drive items", items.len()),
+                Some(format!("{} selected items", items.len())),
+                summary,
+            )
+        };
+
+        let mut base_prompt = String::from("<DRIVE_CONTEXT>\n");
+        base_prompt.push_str(&format!("Root: {}\n", self.active_root.full_label()));
+        base_prompt.push_str(&format!("Selected items: {}\n", items.len()));
+        for (idx, item) in items.iter().take(10).enumerate() {
+            base_prompt.push_str(&format!(
+                "\n{}. {}\n   Kind: {}\n   MIME: {}\n   ID: {}\n   URL: {}\n   Owner: {}\n",
+                idx + 1,
+                item.name,
+                item.kind_label(),
+                item.effective_mime(),
+                item.effective_id(),
+                item.browser_url(),
+                item.owner_display(),
+            ));
+        }
+        if items.len() > 10 {
+            base_prompt.push_str(&format!("\n... (+{} more items)\n", items.len() - 10));
+        }
+        if let Some(snippet) = preview_snippet {
+            base_prompt.push_str("\nPreview excerpt:\n");
+            base_prompt.push_str(&snippet);
+            base_prompt.push('\n');
+        }
+        base_prompt.push_str("</DRIVE_CONTEXT>\n");
+
+        AgyModalContext {
+            chips,
+            preview_sender,
+            preview_text,
+            base_prompt,
+            tab_title,
+            cwd: std::env::current_dir().ok(),
+        }
+    }
+
+    fn edit_agy_prompt_externally(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    ) -> Result<()> {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "drive-dash-agy-{}-{}.md",
+            std::process::id(),
+            Utc::now().timestamp_millis()
+        ));
+        let _ = fs::write(&tmp_path, self.agy_modal.prompt_input.text());
+
+        {
+            let mut stdout = io::stdout();
+            let _ = delete_kitty_images(&mut stdout);
+            let _ = execute!(stdout, DisableMouseCapture);
+            let _ = restore_terminal();
+            self.kitty_transmitted.clear();
+            self.kitty_has_placement = false;
+        }
+
+        let status_res = run_external_editor(&tmp_path, self.config.editor.as_deref());
+
+        enter_terminal()?;
+        {
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, EnableMouseCapture);
+            let _ = set_window_title(&mut stdout, "drive-dash");
+            let _ = set_pin_icon(&mut stdout, PIN_ICON_DRIVE);
+        }
+        terminal.clear()?;
+
+        if status_res.is_ok() {
+            if let Ok(updated) = fs::read_to_string(&tmp_path) {
+                self.agy_modal.prompt_input.set_text(updated.trim_end());
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -3562,6 +3781,12 @@ impl App {
             AppEvent::LoginFailed(err) => {
                 self.login_modal.error = Some(err);
             }
+            AppEvent::AgyPanesLoaded(panes) => {
+                self.agy_modal.set_live_panes(panes);
+            }
+            AppEvent::AgyModelsLoaded(models) => {
+                self.agy_modal.set_models(models);
+            }
         }
     }
 }
@@ -3851,6 +4076,10 @@ fn build_help_sections() -> Vec<HelpSection> {
                     "Copy Drive link / filename / file ID (OSC 52)",
                 ),
                 HelpEntry::new("w", "Background Tasks queue modal"),
+                HelpEntry::new(
+                    "q / Q",
+                    "Open ✦ AI launcher (agy in kmux split / tab) for selected item(s) or Viewer",
+                ),
                 HelpEntry::new("z", "Toggle 2-column / 3-column (parent) layout"),
                 HelpEntry::new(
                     "R / L / ? / Esc",

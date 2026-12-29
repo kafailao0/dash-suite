@@ -27,8 +27,8 @@ use crate::model::{
     CommentBaseFilter, CommentFilterConfig, CommentSort, DriveComment, DriveFile, DriveUser,
 };
 use crate::ui::comments::{
-    filter_and_sort_doc_comments, render_doc_comments_sidebar, CommentComposerModal,
-    CommentFilterCounts, CommentsSidebarState, DisplayComment,
+    filter_and_sort_doc_comments, render_doc_comments_sidebar, AiSidebarContext,
+    CommentComposerModal, CommentFilterCounts, CommentsSidebarState, DisplayComment,
 };
 use crate::ui::dashboard::{truncate_str, PILL_LEFT, PILL_RIGHT};
 use crate::ui::images::{kitty_images_enabled, write_kitty_placeholder_row, LoadedDocImage};
@@ -2318,6 +2318,7 @@ pub fn render_doc_page(
     now: DateTime<Utc>,
     hyperlinks: &mut HyperlinkRegistry,
     inline_composer: Option<&mut CommentComposerModal>,
+    ai_sidebar: Option<AiSidebarContext<'_>>,
 ) -> (Vec<VisibleInlineImage>, Option<(u16, u16)>) {
     if area.height < 5 || area.width < 24 {
         return (Vec::new(), None);
@@ -2496,6 +2497,7 @@ pub fn render_doc_page(
             &mut state.comments_sidebar,
             now,
             inline_composer,
+            ai_sidebar,
         );
     }
 

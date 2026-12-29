@@ -11,6 +11,11 @@ use anyhow::Result;
 use crossterm::cursor::MoveTo;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
+use dash_ui::ai::{
+    discover_live_agy_panes, execute_agy_launch, fetch_agy_models, render_ai_chord_bar,
+    AgyModalAction, AgyModalState, AgyModelEntry, AiChordItem, AiIntentModalState, AiIntentOutcome,
+    LiveAgyPane,
+};
 use dash_ui::cross_dash::{
     build_target_args, classify_cross_dash_url, resolve_sibling_binary, spawn_in_kmux_tab,
     CrossDashTarget,
@@ -26,8 +31,8 @@ use dash_ui::terminal::{
     delete_kitty_images, emit_kitty_placements, emit_osc8_overlay_with_cursor,
     encode_kitty_delete_all_data, encode_kitty_delete_placements, encode_kitty_image,
     encode_kitty_transmit_png, enter_terminal, is_kitty, query_terminal_cell_size,
-    restore_terminal, set_notify_priority, set_pin_badge, set_pin_icon, set_tab_badge,
-    set_window_title, HyperlinkRegistry, KittyPlacement,
+    restore_terminal, run_external_editor, set_notify_priority, set_pin_badge, set_pin_icon,
+    set_tab_badge, set_window_title, HyperlinkRegistry, KittyPlacement,
 };
 use dash_ui::theme::{remap_buffer_to_latte, ThemeMode, ThemeWatcher};
 use dash_ui::vi_input::{ViAction, ViMode};
@@ -35,6 +40,10 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
+use crate::ai::{
+    build_thread_agy_context, draft_reply, format_thread_transcript, has_multiple_recipients,
+    revise_draft, summarize_thread, translate_nl_search, ThreadAiSummary, ThreadAiSummaryState,
+};
 use crate::auth::{
     load_token_manager, save_client_credentials_from_json, save_client_credentials_from_pair,
     start_login_session, ClientCredentials, SCOPE_GMAIL_SETTINGS_BASIC,
@@ -189,7 +198,43 @@ pub enum AppEvent {
         count: usize,
         thread_ids: Vec<String>,
     },
+    AiSummaryReady {
+        thread_id: String,
+        latest_msg_id: String,
+        summary: ThreadAiSummary,
+    },
+    AiSummaryFailed {
+        thread_id: String,
+        latest_msg_id: String,
+        error: String,
+    },
+    AiDraftReplyReady {
+        thread_id: String,
+        msg_idx: usize,
+        reply_all: bool,
+        body: String,
+    },
+    AiReviseReady {
+        body: String,
+    },
+    AiIntentFailed(String),
+    AiNlSearchReady {
+        query: String,
+    },
+    AiNlSearchFailed(String),
+    AgyPanesLoaded(Vec<LiveAgyPane>),
+    AgyModelsLoaded(Vec<AgyModelEntry>),
     SyncTaskDone,
+}
+
+#[derive(Debug, Clone)]
+enum PendingAiIntent {
+    DraftReply {
+        thread_id: String,
+        msg_idx: usize,
+        reply_all: bool,
+    },
+    ReviseComposer,
 }
 
 pub struct App {
@@ -223,6 +268,12 @@ pub struct App {
     pub login_modal: LoginModal,
     login_task: Option<tokio::task::JoinHandle<()>>,
     login_manual_tx: Option<tokio::sync::oneshot::Sender<String>>,
+    pub ai_chord_pending: bool,
+    pub ai_summaries: HashMap<String, ThreadAiSummaryState>,
+    pub ai_intent_modal: AiIntentModalState,
+    ai_intent_kind: Option<PendingAiIntent>,
+    ai_intent_task: Option<tokio::task::JoinHandle<()>>,
+    pub agy_modal: AgyModalState,
 
     pub undo_stack: Vec<UndoAction>,
     pub footer: FooterModel,
@@ -326,6 +377,12 @@ impl App {
             login_modal: LoginModal::default(),
             login_task: None,
             login_manual_tx: None,
+            ai_chord_pending: false,
+            ai_summaries: HashMap::new(),
+            ai_intent_modal: AiIntentModalState::default(),
+            ai_intent_kind: None,
+            ai_intent_task: None,
+            agy_modal: AgyModalState::default(),
             undo_stack: Vec::new(),
             footer,
             theme_watcher: ThemeWatcher::new(),
@@ -488,9 +545,20 @@ impl App {
 
             // Poll theme file and update spinner/toast state
             let theme_mode = self.theme_watcher.poll();
-            self.footer.syncing = self.pending_syncs > 0;
+            let any_ai_loading = self.ai_intent_modal.loading
+                || self
+                    .ai_summaries
+                    .values()
+                    .any(|s| matches!(s, ThreadAiSummaryState::Loading { .. }));
+            self.footer.syncing = self.pending_syncs > 0 || any_ai_loading;
             if self.footer.syncing {
                 self.footer.tick_spinner();
+            }
+            if self.ai_intent_modal.open {
+                self.ai_intent_modal.tick();
+            }
+            if self.agy_modal.open {
+                self.agy_modal.tick();
             }
             if self.login_modal.open {
                 self.login_modal.tick();
@@ -647,6 +715,8 @@ impl App {
             || self.docs_reply.open
             || self.image_preview.open
             || self.composer.open
+            || self.ai_intent_modal.open
+            || self.agy_modal.open
     }
 
     fn png_bytes_for_kitty_id(&self, kitty_id: u32) -> Option<Arc<Vec<u8>>> {
@@ -847,6 +917,9 @@ impl App {
                         })
                         .collect();
 
+                    self.thread_view.ai_summary =
+                        self.ai_summaries.get(&self.thread_view.thread_id).cloned();
+
                     let mut ctx = ThreadRenderContext {
                         thread,
                         labels: &self.cache.data.labels,
@@ -903,8 +976,12 @@ impl App {
             }
         }
 
-        // Render 2-row DynamicFooter
+        // Render 2-row DynamicFooter (with optional `q` AI-leader chord bar)
         ratatui::widgets::Widget::render(DynamicFooter::new(&self.footer), footer_area, buf);
+        if self.ai_chord_pending {
+            let items = self.active_ai_chord_items();
+            render_ai_chord_bar(footer_area, buf, &items);
+        }
 
         // Render floating modals on top
         if self.image_preview.open {
@@ -943,14 +1020,33 @@ impl App {
                 active_vi_mode = self.login_modal.active_vi_mode();
             }
         }
+        if self.ai_intent_modal.open {
+            if let Some(c) = self.ai_intent_modal.render(area, buf) {
+                cursor_pos = Some(c);
+                active_vi_mode = Some(self.ai_intent_modal.input.mode());
+            } else {
+                cursor_pos = None;
+            }
+        }
+        if self.agy_modal.open {
+            if let Some(c) = self.agy_modal.render(area, buf) {
+                cursor_pos = Some(c);
+                active_vi_mode = Some(self.agy_modal.prompt_input.mode());
+            } else {
+                cursor_pos = None;
+            }
+        }
         if self.discard_modal.open {
             self.discard_modal.render(area, buf);
+            cursor_pos = None;
         }
         if self.exit_modal.open {
             self.exit_modal.render(area, buf);
+            cursor_pos = None;
         }
         if self.help_modal.open {
             self.help_modal.render(area, buf);
+            cursor_pos = None;
         }
 
         (cursor_pos, active_vi_mode, kitty_placements)
@@ -1410,6 +1506,15 @@ impl App {
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if self.ai_intent_modal.open {
+                self.cancel_ai_intent_modal();
+                return;
+            }
+            if self.agy_modal.open {
+                self.agy_modal.close();
+                return;
+            }
+            self.ai_chord_pending = false;
             self.exit_modal.open();
             return;
         }
@@ -1417,6 +1522,31 @@ impl App {
         // 1. Modals take top priority
         if self.help_modal.open {
             self.help_modal.handle_key(key);
+            return;
+        }
+        if self.ai_intent_modal.open {
+            match self.ai_intent_modal.handle_key(key) {
+                AiIntentOutcome::Submit(intent) => self.submit_ai_intent(intent),
+                AiIntentOutcome::Cancel => self.cancel_ai_intent_modal(),
+                AiIntentOutcome::None => {}
+            }
+            return;
+        }
+        if self.agy_modal.open {
+            match self.agy_modal.handle_key(key) {
+                AgyModalAction::Launch(req) => {
+                    let (ok, msg) = execute_agy_launch(&req);
+                    self.footer.toast = Some(if ok {
+                        Toast::info(format!("✦ {msg}"))
+                    } else {
+                        Toast::error(msg)
+                    });
+                }
+                AgyModalAction::EditPromptInExternalEditor => {
+                    self.edit_agy_modal_prompt_in_editor();
+                }
+                AgyModalAction::Close | AgyModalAction::None => {}
+            }
             return;
         }
         if self.login_modal.open {
@@ -1579,6 +1709,15 @@ impl App {
                         }
                     }
                 }
+                ComposerAction::OpenAiRevise => {
+                    let subj = self.composer.subject.text();
+                    self.ai_intent_kind = Some(PendingAiIntent::ReviseComposer);
+                    self.ai_intent_modal.open_new(
+                        "Revise Draft",
+                        Some(format!("Subject: {subj}")),
+                        "How should AI revise this draft? (empty = polish)",
+                    );
+                }
                 ComposerAction::RequestClose => {
                     if self.composer.dirty {
                         self.discard_modal
@@ -1600,6 +1739,13 @@ impl App {
             return;
         }
 
+        // 3b. Active `q` AI-leader chord dispatch
+        if self.ai_chord_pending {
+            self.ai_chord_pending = false;
+            self.handle_ai_chord_key(key);
+            return;
+        }
+
         // 4. Screen-specific dispatch
         match self.screen {
             Screen::Inbox => self.handle_inbox_key(key),
@@ -1609,9 +1755,23 @@ impl App {
 
     fn handle_inbox_key(&mut self, key: KeyEvent) {
         if self.inbox.local_filter_active {
-            // Alt-q or Ctrl-t toggles searching inside quoted text
-            if (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('q'))
-                || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t'))
+            // Tab toggles between local Query Mode and `✦ NL Mode`
+            if key.code == KeyCode::Tab {
+                self.inbox.nl_search_mode = !self.inbox.nl_search_mode;
+                if self.inbox.nl_search_mode {
+                    self.inbox.local_filter_query.clear();
+                } else {
+                    self.inbox.local_filter_query = self.inbox.local_filter_input.text();
+                }
+                self.inbox.cursor = 0;
+                self.inbox.scroll = 0;
+                return;
+            }
+            // A-q or C-t toggles searching inside quoted text (in local Query mode)
+            if !self.inbox.nl_search_mode
+                && ((key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('q'))
+                    || (key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('t')))
             {
                 self.inbox.local_filter_include_quotes = !self.inbox.local_filter_include_quotes;
                 self.inbox.cursor = 0;
@@ -1620,22 +1780,35 @@ impl App {
             }
             match self.inbox.local_filter_input.handle_key(key) {
                 ViAction::Submit => {
-                    self.inbox.local_filter_query = self.inbox.local_filter_input.text();
+                    let text = self.inbox.local_filter_input.text();
                     self.inbox.local_filter_active = false;
                     self.inbox.cursor = 0;
                     self.inbox.scroll = 0;
+                    if self.inbox.nl_search_mode {
+                        self.inbox.nl_search_mode = false;
+                        self.inbox.local_filter_query.clear();
+                        let trimmed = text.trim().to_string();
+                        if !trimmed.is_empty() {
+                            self.spawn_ai_nl_search(trimmed);
+                        }
+                    } else {
+                        self.inbox.local_filter_query = text;
+                    }
                 }
                 ViAction::Escape => {
                     self.inbox.local_filter_active = false;
+                    self.inbox.nl_search_mode = false;
                     self.inbox.local_filter_input.clear();
                     self.inbox.local_filter_query.clear();
                     self.inbox.cursor = 0;
                     self.inbox.scroll = 0;
                 }
                 ViAction::Handled | ViAction::Ignored => {
-                    self.inbox.local_filter_query = self.inbox.local_filter_input.text();
-                    self.inbox.cursor = 0;
-                    self.inbox.scroll = 0;
+                    if !self.inbox.nl_search_mode {
+                        self.inbox.local_filter_query = self.inbox.local_filter_input.text();
+                        self.inbox.cursor = 0;
+                        self.inbox.scroll = 0;
+                    }
                 }
             }
             return;
@@ -1774,6 +1947,9 @@ impl App {
             }
             KeyCode::Char('n') => {
                 self.composer.open_new();
+            }
+            KeyCode::Char('q') => {
+                self.ai_chord_pending = true;
             }
             KeyCode::Char('r') => {
                 if let Some(InboxItem::Thread(tid)) = items.get(self.inbox.cursor) {
@@ -2057,6 +2233,9 @@ impl App {
             KeyCode::Char(']') => {
                 self.state.reading_width = (self.state.reading_width + 4).min(160);
                 self.save_state();
+            }
+            KeyCode::Char('q') => {
+                self.ai_chord_pending = true;
             }
             KeyCode::Char('r') => {
                 // If focused message has a Docs comment card with comment_id, reply to Docs comment
@@ -3800,13 +3979,528 @@ impl App {
                     self.create_filter.matching_thread_ids = thread_ids;
                 }
             }
+            AppEvent::AiSummaryReady {
+                thread_id,
+                latest_msg_id,
+                summary,
+            } => {
+                self.ai_summaries.insert(
+                    thread_id,
+                    ThreadAiSummaryState::Ready {
+                        summary,
+                        latest_msg_id,
+                        collapsed: false,
+                    },
+                );
+            }
+            AppEvent::AiSummaryFailed {
+                thread_id,
+                latest_msg_id,
+                error,
+            } => {
+                self.ai_summaries.insert(
+                    thread_id,
+                    ThreadAiSummaryState::Error {
+                        message: error.clone(),
+                        latest_msg_id,
+                    },
+                );
+                self.footer.toast = Some(Toast::error(format!("AI summary failed: {error}")));
+            }
+            AppEvent::AiDraftReplyReady {
+                thread_id,
+                msg_idx,
+                reply_all,
+                body,
+            } => {
+                self.ai_intent_task = None;
+                self.ai_intent_kind = None;
+                self.ai_intent_modal.close();
+                if let Some(t) = self.cache.data.threads.get(&thread_id).cloned() {
+                    if let Some(m) = t.messages.get(msg_idx).or_else(|| t.latest_message()) {
+                        self.composer.open_reply(
+                            &t.id,
+                            m,
+                            reply_all,
+                            self.cache.data.profile_email.as_deref(),
+                        );
+                        self.composer.body.set_text(&body);
+                        self.composer.dirty = true;
+                        self.footer.toast =
+                            Some(Toast::info("✦ Draft ready — review & C-↵ to send"));
+                    }
+                }
+            }
+            AppEvent::AiReviseReady { body } => {
+                self.ai_intent_task = None;
+                self.ai_intent_kind = None;
+                self.ai_intent_modal.close();
+                if self.composer.open {
+                    self.composer.replace_body_preserving_undo(&body);
+                    self.footer.toast = Some(Toast::info("✦ Revised draft (u in Normal undoes)"));
+                }
+            }
+            AppEvent::AiIntentFailed(err) => {
+                self.ai_intent_task = None;
+                if self.ai_intent_modal.open {
+                    self.ai_intent_modal.set_error(err.clone());
+                }
+                self.footer.toast = Some(Toast::error(format!("AI draft failed: {err}")));
+            }
+            AppEvent::AiNlSearchReady { query } => {
+                self.footer.toast = Some(Toast::info(format!("✦ Gmail search: {query}")));
+                self.state.push_search_history(&query);
+                self.save_state();
+                self.inbox.server_search_query = Some(query.clone());
+                self.inbox.server_search_thread_ids.clear();
+                self.tab_next_page_tokens.remove("__search__");
+                self.inbox.cursor = 0;
+                self.inbox.scroll = 0;
+                self.return_to_inbox();
+                self.spawn_search_threads(query);
+            }
+            AppEvent::AiNlSearchFailed(err) => {
+                self.footer.toast = Some(Toast::error(format!("AI search failed: {err}")));
+            }
+            AppEvent::AgyPanesLoaded(panes) => {
+                if self.agy_modal.open {
+                    self.agy_modal.set_live_panes(panes);
+                }
+            }
+            AppEvent::AgyModelsLoaded(models) => {
+                if self.agy_modal.open {
+                    self.agy_modal.set_models(models);
+                }
+            }
             AppEvent::SyncTaskDone => {
                 self.pending_syncs = self.pending_syncs.saturating_sub(1);
             }
         }
     }
 
+    // -----------------------------------------------------------------------
+    // AI Chord, Summary, Draft/Revise, NL Search & AgyModal Helpers
+    // -----------------------------------------------------------------------
+
+    fn active_ai_chord_items(&self) -> Vec<AiChordItem> {
+        match self.screen {
+            Screen::Inbox => vec![
+                AiChordItem::new("s", "Summary"),
+                AiChordItem::new("w", "agy Split"),
+                AiChordItem::new("W", "agy Tab"),
+            ],
+            Screen::ThreadDetail => {
+                let mut items = vec![
+                    AiChordItem::new("s", "Summary"),
+                    AiChordItem::new("S", "Refresh"),
+                    AiChordItem::new("r", "Draft Reply"),
+                ];
+                let multi_rcpt = self
+                    .cache
+                    .data
+                    .threads
+                    .get(&self.thread_view.thread_id)
+                    .and_then(|t| t.messages.get(self.thread_view.focused_msg))
+                    .is_some_and(|m| {
+                        !m.is_draft()
+                            && has_multiple_recipients(m, self.cache.data.profile_email.as_deref())
+                    });
+                if multi_rcpt {
+                    items.push(AiChordItem::new("a", "Draft Reply All"));
+                }
+                items.push(AiChordItem::new("w", "agy Split"));
+                items.push(AiChordItem::new("W", "agy Tab"));
+                items
+            }
+        }
+    }
+
+    fn handle_ai_chord_key(&mut self, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
+        match self.screen {
+            Screen::Inbox => {
+                let items = self.visible_inbox_items();
+                let selected_thread = match items.get(self.inbox.cursor) {
+                    Some(InboxItem::Thread(tid)) => self.cache.data.threads.get(tid).cloned(),
+                    _ => None,
+                };
+                match key.code {
+                    KeyCode::Char('s') => {
+                        if let Some(t) = selected_thread {
+                            self.open_thread_screen(&t);
+                            self.trigger_or_toggle_thread_summary(false);
+                        }
+                    }
+                    KeyCode::Char('w') => {
+                        if let Some(t) = selected_thread {
+                            self.open_agy_modal_for_thread(&t, false);
+                        }
+                    }
+                    KeyCode::Char('W') => {
+                        if let Some(t) = selected_thread {
+                            self.open_agy_modal_for_thread(&t, true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Screen::ThreadDetail => match key.code {
+                KeyCode::Char('s') => self.trigger_or_toggle_thread_summary(false),
+                KeyCode::Char('S') => self.trigger_or_toggle_thread_summary(true),
+                KeyCode::Char('r') => self.open_ai_draft_reply_modal(false),
+                KeyCode::Char('a') => self.open_ai_draft_reply_modal(true),
+                KeyCode::Char('w') => {
+                    if let Some(t) = self
+                        .cache
+                        .data
+                        .threads
+                        .get(&self.thread_view.thread_id)
+                        .cloned()
+                    {
+                        self.open_agy_modal_for_thread(&t, false);
+                    }
+                }
+                KeyCode::Char('W') => {
+                    if let Some(t) = self
+                        .cache
+                        .data
+                        .threads
+                        .get(&self.thread_view.thread_id)
+                        .cloned()
+                    {
+                        self.open_agy_modal_for_thread(&t, true);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn trigger_or_toggle_thread_summary(&mut self, force_refresh: bool) {
+        let Some(thread) = self
+            .cache
+            .data
+            .threads
+            .get(&self.thread_view.thread_id)
+            .cloned()
+        else {
+            return;
+        };
+        let latest_id = thread
+            .latest_message()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+
+        if !force_refresh {
+            if let Some(existing) = self.ai_summaries.get_mut(&thread.id) {
+                match existing {
+                    ThreadAiSummaryState::Loading { .. } => return,
+                    ThreadAiSummaryState::Ready {
+                        collapsed,
+                        latest_msg_id,
+                        ..
+                    } if *latest_msg_id == latest_id => {
+                        *collapsed = !*collapsed;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Ensure parsed bodies exist for transcript
+        for m in &thread.messages {
+            self.parsed_cache
+                .entry(m.id.clone())
+                .or_insert_with(|| ParsedMsgCache::from_message(m));
+        }
+        let parsed_snap: HashMap<String, ParsedMsgCache> = thread
+            .messages
+            .iter()
+            .filter_map(|m| {
+                self.parsed_cache
+                    .get(&m.id)
+                    .map(|p| (m.id.clone(), p.clone()))
+            })
+            .collect();
+
+        let tid = thread.id.clone();
+        self.ai_summaries.insert(
+            tid.clone(),
+            ThreadAiSummaryState::Loading {
+                latest_msg_id: latest_id.clone(),
+            },
+        );
+        self.thread_view.scroll = 0;
+
+        let cfg = self.config.ai.to_agy_run_config();
+        let user_email = self.cache.data.profile_email.clone();
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            match summarize_thread(&cfg, &thread, &parsed_snap, user_email.as_deref()).await {
+                Ok(summary) => {
+                    let _ = tx.send(AppEvent::AiSummaryReady {
+                        thread_id: tid,
+                        latest_msg_id: latest_id,
+                        summary,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::AiSummaryFailed {
+                        thread_id: tid,
+                        latest_msg_id: latest_id,
+                        error: format!("{err:#}"),
+                    });
+                }
+            }
+        });
+    }
+
+    fn open_ai_draft_reply_modal(&mut self, reply_all: bool) {
+        let Some(thread) = self
+            .cache
+            .data
+            .threads
+            .get(&self.thread_view.thread_id)
+            .cloned()
+        else {
+            return;
+        };
+        let msg_idx = self
+            .thread_view
+            .focused_msg
+            .min(thread.messages.len().saturating_sub(1));
+        let Some(msg) = thread.messages.get(msg_idx) else {
+            return;
+        };
+        if msg.is_draft() {
+            self.footer.toast = Some(Toast::warning(
+                "Focused message is a draft — open it with e and press q in Normal mode to revise",
+            ));
+            return;
+        }
+        if reply_all && !has_multiple_recipients(msg, self.cache.data.profile_email.as_deref()) {
+            self.footer.toast = Some(Toast::info("Only one recipient — using Draft Reply"));
+        }
+        let actual_all =
+            reply_all && has_multiple_recipients(msg, self.cache.data.profile_email.as_deref());
+        let title = if actual_all {
+            "Draft Reply All"
+        } else {
+            "Draft Reply"
+        };
+        self.ai_intent_kind = Some(PendingAiIntent::DraftReply {
+            thread_id: thread.id.clone(),
+            msg_idx,
+            reply_all: actual_all,
+        });
+        self.ai_intent_modal.open_new(
+            title,
+            Some(format!("To: {} · {}", msg.from(), thread.subject())),
+            "What should this reply say? (leave empty for auto-draft)",
+        );
+    }
+
+    fn cancel_ai_intent_modal(&mut self) {
+        if let Some(handle) = self.ai_intent_task.take() {
+            handle.abort();
+        }
+        self.ai_intent_kind = None;
+        self.ai_intent_modal.close();
+    }
+
+    fn submit_ai_intent(&mut self, intent: String) {
+        let Some(kind) = self.ai_intent_kind.clone() else {
+            self.ai_intent_modal.close();
+            return;
+        };
+        if let Some(handle) = self.ai_intent_task.take() {
+            handle.abort();
+        }
+        let cfg = self.config.ai.to_agy_run_config();
+        let user_email = self.cache.data.profile_email.clone();
+        let tx = self.event_tx.clone();
+
+        match kind {
+            PendingAiIntent::DraftReply {
+                thread_id,
+                msg_idx,
+                reply_all,
+            } => {
+                let Some(thread) = self.cache.data.threads.get(&thread_id).cloned() else {
+                    self.ai_intent_modal.close();
+                    return;
+                };
+                for m in &thread.messages {
+                    self.parsed_cache
+                        .entry(m.id.clone())
+                        .or_insert_with(|| ParsedMsgCache::from_message(m));
+                }
+                let parsed_snap: HashMap<String, ParsedMsgCache> = thread
+                    .messages
+                    .iter()
+                    .filter_map(|m| {
+                        self.parsed_cache
+                            .get(&m.id)
+                            .map(|p| (m.id.clone(), p.clone()))
+                    })
+                    .collect();
+                let Some(target_msg) = thread
+                    .messages
+                    .get(msg_idx)
+                    .or_else(|| thread.latest_message())
+                    .cloned()
+                else {
+                    self.ai_intent_modal.close();
+                    return;
+                };
+
+                self.ai_intent_modal
+                    .start_loading("Drafting reply with agy...");
+                self.ai_intent_task = Some(tokio::spawn(async move {
+                    match draft_reply(
+                        &cfg,
+                        &thread,
+                        &target_msg,
+                        reply_all,
+                        &intent,
+                        &parsed_snap,
+                        user_email.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(body) => {
+                            let _ = tx.send(AppEvent::AiDraftReplyReady {
+                                thread_id,
+                                msg_idx,
+                                reply_all,
+                                body,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(AppEvent::AiIntentFailed(format!("{err:#}")));
+                        }
+                    }
+                }));
+            }
+            PendingAiIntent::ReviseComposer => {
+                let current = self.composer.body.text();
+                let subj = self.composer.subject.text();
+                let to = self.composer.to.text();
+                let excerpt = self
+                    .composer
+                    .thread_id
+                    .as_deref()
+                    .and_then(|tid| self.cache.data.threads.get(tid))
+                    .map(|t| format_thread_transcript(t, &self.parsed_cache, 6_000));
+
+                self.ai_intent_modal
+                    .start_loading("Revising draft with agy...");
+                self.ai_intent_task = Some(tokio::spawn(async move {
+                    match revise_draft(
+                        &cfg,
+                        &current,
+                        &subj,
+                        &to,
+                        excerpt.as_deref(),
+                        &intent,
+                        user_email.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(body) => {
+                            let _ = tx.send(AppEvent::AiReviseReady { body });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(AppEvent::AiIntentFailed(format!("{err:#}")));
+                        }
+                    }
+                }));
+            }
+        }
+    }
+
+    fn spawn_ai_nl_search(&mut self, nl_query: String) {
+        self.footer.toast = Some(Toast::info("✦ Translating search with AI..."));
+        let cfg = self.config.ai.to_agy_run_config();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let user_email = self.cache.data.profile_email.clone();
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            match translate_nl_search(&cfg, &nl_query, &today, user_email.as_deref()).await {
+                Ok(query) if !query.is_empty() => {
+                    let _ = tx.send(AppEvent::AiNlSearchReady { query });
+                }
+                Ok(_) => {
+                    let _ = tx.send(AppEvent::AiNlSearchFailed(
+                        "AI returned an empty search query".to_string(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::AiNlSearchFailed(format!("{err:#}")));
+                }
+            }
+        });
+    }
+
+    fn open_agy_modal_for_thread(&mut self, thread: &Thread, default_new_tab: bool) {
+        for m in &thread.messages {
+            self.parsed_cache
+                .entry(m.id.clone())
+                .or_insert_with(|| ParsedMsgCache::from_message(m));
+        }
+        let ctx = build_thread_agy_context(thread, &self.parsed_cache);
+        self.agy_modal
+            .open_with_context(ctx, default_new_tab, Vec::new());
+
+        let tx_panes = self.event_tx.clone();
+        tokio::spawn(async move {
+            let panes = discover_live_agy_panes().await;
+            let _ = tx_panes.send(AppEvent::AgyPanesLoaded(panes));
+        });
+        let tx_models = self.event_tx.clone();
+        let bin = self.config.ai.binary.clone();
+        tokio::spawn(async move {
+            let models = fetch_agy_models(&bin).await;
+            let _ = tx_models.send(AppEvent::AgyModelsLoaded(models));
+        });
+    }
+
+    fn edit_agy_modal_prompt_in_editor(&mut self) {
+        let tmp_path =
+            std::env::temp_dir().join(format!("gmail-dash-agy-prompt-{}.md", std::process::id()));
+        let _ = std::fs::write(&tmp_path, self.agy_modal.prompt_input.text());
+        self.clear_kitty_thread_images();
+        let editor = self.config.effective_editor();
+        match run_external_editor(&tmp_path, Some(&editor)) {
+            Ok(()) => {
+                if let Ok(updated) = std::fs::read_to_string(&tmp_path) {
+                    self.agy_modal.prompt_input.set_text(updated.trim_end());
+                }
+                self.needs_full_redraw = true;
+            }
+            Err(err) => {
+                self.needs_full_redraw = true;
+                self.footer.toast = Some(Toast::error(format!("Editor error: {err}")));
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
     fn handle_paste(&mut self, text: &str) {
+        if self.ai_intent_modal.open {
+            self.ai_intent_modal.handle_paste(text);
+            return;
+        }
+        if self.agy_modal.open {
+            self.agy_modal.handle_paste(text);
+            return;
+        }
         if self.login_modal.open {
             let action = self.login_modal.handle_paste(text);
             self.handle_login_modal_action(action);
@@ -3834,9 +4528,11 @@ impl App {
         match self.screen {
             Screen::Inbox if self.inbox.local_filter_active => {
                 self.inbox.local_filter_input.insert_str(text);
-                self.inbox.local_filter_query = self.inbox.local_filter_input.text();
-                self.inbox.cursor = 0;
-                self.inbox.scroll = 0;
+                if !self.inbox.nl_search_mode {
+                    self.inbox.local_filter_query = self.inbox.local_filter_input.text();
+                    self.inbox.cursor = 0;
+                    self.inbox.scroll = 0;
+                }
             }
             Screen::ThreadDetail if self.thread_view.find_active => {
                 self.thread_view.find_input.insert_str(text);

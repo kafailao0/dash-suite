@@ -55,6 +55,7 @@ pub enum ComposerAction {
     Send,
     SaveDraft,
     OpenExternalEditor,
+    OpenAiRevise,
     RequestClose,
 }
 
@@ -282,6 +283,13 @@ impl ComposerState {
         self.autocomplete_active = false;
     }
 
+    /// Replace the body text while preserving `ViInput` undo history so `u` reverts to prior draft.
+    pub fn replace_body_preserving_undo(&mut self, text: &str) {
+        self.body.replace_text_preserving_undo(text);
+        self.focus = ComposerField::Body;
+        self.dirty = true;
+    }
+
     pub fn active_input(&self) -> &ViInput {
         match self.focus {
             ComposerField::To => &self.to,
@@ -393,6 +401,15 @@ impl ComposerState {
                 }
                 _ => {}
             }
+        }
+
+        // Normal-mode `q` triggers `✦ AI Revise`
+        if self.active_input().mode() == ViMode::Normal
+            && key.code == KeyCode::Char('q')
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            return ComposerAction::OpenAiRevise;
         }
 
         // Autocomplete navigation when popup is visible
@@ -612,6 +629,7 @@ impl ComposerState {
             KeyHint::enabled("C-↵", "Send"),
             KeyHint::enabled("C-o", "Save Draft"),
             KeyHint::enabled("C-v", "Editor"),
+            KeyHint::enabled("q", "✦ Revise (Norm)"),
             KeyHint::enabled("Tab", "Next Field"),
             KeyHint::new(
                 "C-z",

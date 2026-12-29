@@ -176,7 +176,8 @@ The 2-row dynamic footer always displays only the keybindings valid in the curre
 | `c` | Open category/label picker modal |
 | `D` | Dismiss Updates/Forums teaser card |
 | `n` | Compose new email |
-| `/` / `S` / `f` | Live local filter / Gmail server search / Toggle unread-only |
+| `q` | Arm `✦ AI` chord bar (`qs` open & summarize, `qw`/`qW` launch `agy` in `kmux` split/tab) |
+| `/` / `S` / `f` | Live local filter / Gmail server search (`Tab` toggles `✦ NL Mode`) / Toggle unread-only |
 | `O` / `y` | Open Link Picker / Copy thread ID (OSC 52) |
 | `R` / `L` | Force sync / Open 2-step OAuth 2.0 Login Wizard |
 | `?` / `Esc` | Help modal / Clear filter or selection, or open Exit/Restart modal |
@@ -194,6 +195,7 @@ The 2-row dynamic footer always displays only the keybindings valid in the curre
 | `h` / `l` | Pan wide data tables horizontally |
 | `[` / `]` | Narrow / widen reading column (persisted in `state.json`) |
 | `r` / `a` / `f` | Reply / Reply All / Forward |
+| `q` | Arm `✦ AI` chord bar (`qs`/`qS` `✦ AI Summary` card, `qr`/`qa` Draft Reply/Reply All, `qw`/`qW` `agy` split/tab) |
 | `e` / `v` / `S` / `D` | On focused draft card: edit inline / edit in external editor / send / discard |
 | `Y` / `M` / `N` | Calendar invite RSVP: Yes / Maybe / No |
 | `K` | Open focused Calendar invite directly in `cal-dash` (`--event` & `--date`) |
@@ -209,6 +211,7 @@ The 2-row dynamic footer always displays only the keybindings valid in the curre
 | `C-↵` | Send message (`multipart/alternative` plain + HTML via Markdown) |
 | `C-o` | Save as Gmail draft |
 | `C-v` | Open message headers + Markdown body in external editor |
+| `q` (Normal mode) | `✦ AI Revise` draft via `agy -p` (preserves `u` undo) |
 | `C-z` | Toggle quoted text |
 | `Esc` | Cancel (prompts to discard if modified) |
 
@@ -269,6 +272,7 @@ See [examples/drive-dash-config.toml](examples/drive-dash-config.toml) for a com
 | `*` / `d` / `u` / `D` | Toggle Star / Move to Trash / Undo or Restore / Permanent Delete (confirmed) |
 | `f` / `/` / `S` / `z` | Live local filter / Global Drive search (`type:pdf`, `starred`, `owner:me`) / Sort / Toggle 2-col vs 3-col |
 | `i` / `P` / `O` / `cc`/`cn`/`ci` | Inspector modal / Sharing & Permissions modal / Open in new tab or Link Picker / Copy link, name, or ID |
+| `q` / `Q` | Launch `✦ AI` (`agy`) in `kmux` split / new tab with selected item(s) or Viewer context (`C-o` model, `C-g` Editor) |
 | `w` / `R` / `L` / `?` / `Esc` | Background Tasks queue / Refresh / OAuth Login wizard / Help / Exit or Restart (`C-c` also opens Exit) |
 
 ### Terminal Badges (`kitty-mux` / Kitty)

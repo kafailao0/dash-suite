@@ -515,7 +515,10 @@ dependencies = [
  "libc",
  "ratatui",
  "regex",
+ "serde",
+ "serde_json",
  "signal-hook",
+ "tokio",
  "unicode-width 0.2.0",
  "url",
 ]

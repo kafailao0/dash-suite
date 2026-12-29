@@ -147,6 +147,58 @@ impl TabConfig {
     }
 }
 
+/// Optional `[ai]` settings for `gmail-dash` AI features (`q` chord, summary, draft/revise, NL search).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiConfig {
+    #[serde(default = "default_ai_binary")]
+    pub binary: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default = "default_ai_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_ai_binary() -> String {
+    "agy".to_string()
+}
+
+fn default_ai_timeout_secs() -> u64 {
+    45
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_ai_binary(),
+            model: None,
+            effort: None,
+            timeout_secs: default_ai_timeout_secs(),
+        }
+    }
+}
+
+impl AiConfig {
+    pub fn to_agy_run_config(&self) -> dash_ui::ai::AgyRunConfig {
+        dash_ui::ai::AgyRunConfig {
+            binary: self.binary.clone(),
+            model: Some(
+                self.model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(dash_ui::ai::DEFAULT_FAST_MODEL)
+                    .to_string(),
+            ),
+            effort: self.effort.clone(),
+            timeout_secs: self.timeout_secs,
+            conversation_id: None,
+            disable_slash_commands: true,
+        }
+    }
+}
+
 /// User configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -172,6 +224,8 @@ pub struct Config {
     pub inline_images: bool,
     #[serde(default = "default_tabs")]
     pub tabs: Vec<TabConfig>,
+    #[serde(default)]
+    pub ai: AiConfig,
 }
 
 fn default_true() -> bool {
@@ -245,6 +299,7 @@ impl Default for Config {
             enable_filters: false,
             inline_images: true,
             tabs: default_tabs(),
+            ai: AiConfig::default(),
         }
     }
 }

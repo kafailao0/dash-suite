@@ -205,6 +205,27 @@ impl ViInput {
         self.set_text("");
     }
 
+    /// Replace buffer content while pushing the previous content onto the undo stack
+    /// so a single `u` in Normal mode restores the prior text cleanly.
+    pub fn replace_text_preserving_undo(&mut self, text: &str) {
+        self.push_undo();
+        if self.multiline {
+            let mut lines: Vec<String> = text.split('\n').map(ToOwned::to_owned).collect();
+            if lines.is_empty() {
+                lines.push(String::new());
+            }
+            self.lines = lines;
+        } else {
+            let single = text.replace(['\r', '\n'], " ");
+            self.lines = vec![single];
+        }
+        self.row = 0;
+        self.col = 0;
+        self.scroll_y = 0;
+        self.pending_op = None;
+        self.clamp_cursor();
+    }
+
     /// Access underlying logical lines.
     pub fn lines(&self) -> &[String] {
         &self.lines

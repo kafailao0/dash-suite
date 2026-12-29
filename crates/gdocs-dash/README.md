@@ -71,6 +71,7 @@ Press `?` in any view for the searchable contextual help overlay.
 | `m` / `*` / `z` | Toggle read/unread / Star / Snooze (`1`–`6`, `z`=∞, `u`=wake) or quick-unsnooze (all batch-capable) |
 | `n` / `N` | Create new Google Doc (with optional initial Markdown) / Google Sheet |
 | `p` / `B` / `y` / `Y` / `R` | Sharing & Permissions / Browser / Copy URL / Copy Markdown `[Title](url)` / Refresh |
+| `q` / `Q` | Launch `✦ AI` (`agy`) in `kmux` split / new tab with selected Doc/Sheet context & persisted conversations |
 
 ### Google Docs (`DocPage`)
 | Key | Action |
@@ -81,6 +82,7 @@ Press `?` in any view for the searchable contextual help overlay.
 | `/`, `n` / `N`, `*` / `#` | Live incremental search & whole-word search under cursor |
 | `Tab` / `S-Tab`, `J` / `K` | Cycle `Doc (split) → Comments (split) → Doc (full-width)` / Step comment threads from either column |
 | `C`, `c`, `r` / `i` / `D` / `X` | Comment Filter & Sort modal / New comment (inline composer) / Reply (inline), Edit own, Resolve-Reopen, Delete own |
+| `q` / `Q`, `r` / `w` / `W` / `D` | Inline streaming `✦ AI` Q&A thread (anchored to selection/paragraph, `C-o` model) / Cycle AI threads / Follow up, Resume CLI in `kmux` split/tab, Dismiss |
 | `n` / `p`, `e` / `E`, `t` / `T`, `↵` | In Comments: step messages, expand long messages, fold thread/all, jump to anchor & focus Doc |
 | `M` / `i` / `I` | In-TUI WYSIWYG Vim Editor (`EDIT · NORMAL` / `EDIT · INSERT`, carries Visual) / External editor multi-tab Markdown sync |
 | `C-b` / `C-i` / ``C-` `` / `C-k` | Bold / Italic / Inline Code / 2-field Hyperlink modal (Insert & Visual; Markdown auto-triggers also active) |
@@ -100,6 +102,7 @@ Press `?` in any view for the searchable contextual help overlay.
 | `v`, `y` / `Y` / `p` / `d` / `x` | Visual range (live Count/Sum/Avg/Min/Max stats) / Yank TSV / Cell deep link (`&range=`) / A1-shifted paste / Cut / Clear |
 | `u` / `C-r`, `C-↵`, `C-s`, `C-q`, `R` | Unified Undo & Redo / Save or Retry / Star (Viewing) / Discard / Refresh from API |
 | `Tab`, `J` / `K`, `C` / `c` / `r` / `i` / `D` / `X`, `O`, `p`, `z`, `S-↵` | Comments sidebar parity (inline New/Reply) / Prioritized Link Picker / Share (Viewing) / Snooze / Pop out to new `kmux` tab |
+| `q` / `Q`, `r` / `w` / `W` / `D` | Inline streaming `✦ AI` Q&A thread (anchored to cell/Visual range) / Cycle AI threads / Follow up, Resume CLI in `kmux` split/tab, Dismiss |
 
 ## License
 

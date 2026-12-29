@@ -1539,6 +1539,8 @@ pub enum ViewerAction {
     Download,
     OpenLinks,
     OpenBrowser,
+    OpenAiSplit,
+    OpenAiTab,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1571,10 +1573,12 @@ impl ViewerModal {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
+            KeyCode::Esc => {
                 self.open = false;
                 ViewerAction::Close
             }
+            KeyCode::Char('q') => ViewerAction::OpenAiSplit,
+            KeyCode::Char('Q') => ViewerAction::OpenAiTab,
             KeyCode::Char('j') | KeyCode::Down => {
                 self.scroll = self.scroll.saturating_add(1);
                 ViewerAction::None
@@ -1671,7 +1675,7 @@ impl ViewerModal {
             inner.x + 1,
             hy,
             &Line::from(Span::styled(
-                "j/k Scroll  C-d/u Page  e Edit in Editor  s Download  O Links  B Browser  Esc Close",
+                "j/k Scroll  C-d/u Page  q/Q ✦ AI  e Edit in Editor  s Download  O Links  B Browser  Esc Close",
                 theme::dim_style().bg(Color::Reset),
             )),
             inner.width.saturating_sub(2),

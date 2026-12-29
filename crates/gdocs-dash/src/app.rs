@@ -21,6 +21,11 @@ use dash_auth::{
     expand_tilde, save_client_credentials_from_json, save_client_credentials_from_pair,
     start_login_session, ClientCredentials, TokenManager,
 };
+use dash_ui::ai::{
+    discover_live_agy_panes, execute_agy_launch, fetch_agy_models, resume_agy_conversation_in_kmux,
+    spawn_agy_stream, AgyModalAction, AgyModalState, AgyModelEntry, AgyRunConfig, AgyStreamEvent,
+    AgyTarget, LiveAgyPane, DEFAULT_FAST_MODEL,
+};
 use dash_ui::cross_dash::{
     build_target_args, classify_cross_dash_url, resolve_sibling_binary, spawn_in_kmux_tab,
     CrossDashTarget,
@@ -47,6 +52,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use ratatui::Terminal;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::ai::{
+    build_dashboard_agy_context, build_doc_ai_prompt, build_sheet_ai_prompt, AiComposerAction,
+    AiComposerKind, AiComposerModal, AiThread, AiTurn,
+};
 use crate::api::docs::{DocsClient, DocsWriteError};
 use crate::api::drive::DriveClient;
 use crate::api::sheets::SheetsClient;
@@ -79,9 +88,9 @@ use crate::sheets::editor::{CellCommitMove, CellEditorAction};
 use crate::sheets::grid::{WorkbookState, SHEET_CHUNK_ROWS, SHEET_MAX_COLS};
 use crate::state::{AppState, RestartViewState, SheetCursorMemory};
 use crate::ui::comments::{
-    CommentComposerModal, CommentFilterModal, CommentFilterModalAction, CommentModalAction,
-    CommentModalKind, CommentPostPickerAction, CommentPostPickerModal, ConfirmActionModal,
-    ConfirmModalOutcome, EditablePost, PendingConfirmAction,
+    AiSidebarContext, CommentComposerModal, CommentFilterModal, CommentFilterModalAction,
+    CommentModalAction, CommentModalKind, CommentPostPickerAction, CommentPostPickerModal,
+    ConfirmActionModal, ConfirmModalOutcome, EditablePost, PendingConfirmAction,
 };
 use crate::ui::dashboard::{
     build_triage_rows, compute_file_attention, compute_tab_counts, render_dashboard, DashboardRow,
@@ -311,6 +320,13 @@ enum BgEvent {
         port: u16,
     },
     LoginComplete(Result<(), String>),
+    AgyPanesLoaded(Vec<LiveAgyPane>),
+    AgyModelsLoaded(Vec<AgyModelEntry>),
+    AiStreamUpdate {
+        doc_id: String,
+        thread_id: String,
+        event: AgyStreamEvent,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +334,7 @@ enum DiscardTarget {
     CreateModal,
     SharingModal,
     CommentModal,
+    AiComposerModal,
     TextPrompt,
     HyperlinkModal,
     CellNoteModal,
@@ -360,6 +377,11 @@ pub struct App {
     create_modal: CreateFileModal,
     snooze_modal: SnoozeModal,
     comment_modal: CommentComposerModal,
+    ai_composer: AiComposerModal,
+    agy_modal: AgyModalState,
+    focused_ai_thread_id: Option<String>,
+    ai_stream_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
+    pending_agy_editor: bool,
     comment_filter_modal: CommentFilterModal,
     post_picker_modal: CommentPostPickerModal,
     confirm_modal: ConfirmActionModal,
@@ -513,6 +535,11 @@ impl App {
             create_modal: CreateFileModal::default(),
             snooze_modal: SnoozeModal::default(),
             comment_modal: CommentComposerModal::default(),
+            ai_composer: AiComposerModal::default(),
+            agy_modal: AgyModalState::default(),
+            focused_ai_thread_id: None,
+            ai_stream_tasks: HashMap::new(),
+            pending_agy_editor: false,
             comment_filter_modal: CommentFilterModal::default(),
             post_picker_modal: CommentPostPickerModal::default(),
             confirm_modal: ConfirmActionModal::default(),
@@ -631,6 +658,10 @@ impl App {
             if let Some(sheet_ext) = self.pending_external_sheet_editor.take() {
                 self.run_external_sheet_editor_roundtrip(terminal, sheet_ext)
                     .await;
+            }
+            if self.pending_agy_editor {
+                self.pending_agy_editor = false;
+                self.run_agy_prompt_external_editor(terminal);
             }
             if let Some((bin_name, bin_path, args, fallback_url)) = self.pending_cross_dash.take() {
                 self.run_cross_dash_handoff(terminal, &bin_name, &bin_path, &args, &fallback_url);
@@ -847,6 +878,9 @@ impl App {
         }
         if self.login_modal.open {
             self.login_modal.tick();
+        }
+        if self.agy_modal.open {
+            self.agy_modal.tick();
         }
         if self.state.prune_expired_snoozes(Utc::now()) {
             self.rebuild_dashboard_rows();
@@ -1580,6 +1614,8 @@ impl App {
         self.single_file_mode = false;
         self.page_search_active = false;
         self.sheet_goto_active = false;
+        self.focused_ai_thread_id = None;
+        self.ai_composer.close();
         self.help_modal = HelpModal::new(dashboard_help_sections());
         self.active_view = ActiveView::Dashboard;
         let mut stdout = io::stdout();
@@ -2222,6 +2258,22 @@ impl App {
                 self.login_manual_tx = None;
                 self.login_modal.error = Some(err);
             }
+            BgEvent::AgyPanesLoaded(panes) => {
+                if self.agy_modal.open {
+                    self.agy_modal.set_live_panes(panes);
+                }
+            }
+            BgEvent::AgyModelsLoaded(models) => {
+                self.agy_modal.set_models(models.clone());
+                self.ai_composer.set_models(models);
+            }
+            BgEvent::AiStreamUpdate {
+                doc_id,
+                thread_id,
+                event,
+            } => {
+                self.handle_ai_stream_event(&doc_id, &thread_id, event);
+            }
         }
     }
 
@@ -2229,6 +2281,10 @@ impl App {
         if self.login_modal.open {
             let action = self.login_modal.handle_paste(pasted);
             self.apply_login_action(action);
+        } else if self.agy_modal.open {
+            self.agy_modal.handle_paste(pasted);
+        } else if self.ai_composer.open {
+            self.ai_composer.input.insert_str(pasted);
         } else if self.sharing_modal.open && self.sharing_modal.focus == ShareFocus::AddInput {
             self.sharing_modal.email_input.insert_str(pasted.trim());
         } else if self.cell_note_modal.open && !self.cell_note_modal.read_only {
@@ -2322,6 +2378,8 @@ impl App {
             || self.create_modal.open
             || self.snooze_modal.open
             || self.comment_modal.open
+            || self.ai_composer.open
+            || self.agy_modal.open
             || self.comment_filter_modal.open
             || self.post_picker_modal.open
             || self.confirm_modal.open
@@ -2352,6 +2410,8 @@ impl App {
             ActiveView::Sheet(s) if s.cell_editor.open
         ) || self.cell_note_modal.open
             || self.hyperlink_modal.open
+            || self.ai_composer.open
+            || self.agy_modal.open
             || self.sheet_goto_active;
         if key.code == KeyCode::Char('c')
             && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -2381,6 +2441,7 @@ impl App {
                             DiscardTarget::CreateModal => self.create_modal.close(),
                             DiscardTarget::SharingModal => self.sharing_modal.close(),
                             DiscardTarget::CommentModal => self.comment_modal.close(),
+                            DiscardTarget::AiComposerModal => self.ai_composer.close(),
                             DiscardTarget::TextPrompt => self.text_prompt.close(),
                             DiscardTarget::HyperlinkModal => {
                                 self.hyperlink_target_is_sheet = false;
@@ -2748,6 +2809,43 @@ impl App {
                         .open_with_message("Discard entered text?");
                 }
                 TextPromptAction::Cancel | TextPromptAction::None => {}
+            }
+            return None;
+        }
+
+        if self.agy_modal.open {
+            match self.agy_modal.handle_key(key) {
+                AgyModalAction::Launch(req) => {
+                    let (ok, msg) = execute_agy_launch(&req);
+                    if ok {
+                        self.toast_success(format!("✦ {msg}"));
+                    } else {
+                        self.toast_error(msg);
+                    }
+                }
+                AgyModalAction::EditPromptInExternalEditor => {
+                    self.pending_agy_editor = true;
+                }
+                AgyModalAction::Close | AgyModalAction::None => {}
+            }
+            return None;
+        }
+
+        if self.ai_composer.open {
+            match self.ai_composer.handle_key(key) {
+                AiComposerAction::Submit {
+                    kind,
+                    question,
+                    model,
+                } => {
+                    self.submit_ai_question(kind, question, model);
+                }
+                AiComposerAction::RequestDiscard => {
+                    self.discard_target = Some(DiscardTarget::AiComposerModal);
+                    self.discard_modal
+                        .open_with_message("Discard draft AI question?");
+                }
+                AiComposerAction::Cancel | AiComposerAction::None => {}
             }
             return None;
         }
@@ -3670,6 +3768,7 @@ impl App {
             }
             // J / K: step next/prev visible comment thread from EITHER column!
             KeyCode::Char('J') => {
+                self.focused_ai_thread_id = None;
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if !doc.step_comment_thread(true, me.as_ref()) {
                         self.toast_info("No visible comment threads");
@@ -3677,6 +3776,7 @@ impl App {
                 }
             }
             KeyCode::Char('K') => {
+                self.focused_ai_thread_id = None;
                 if let ActiveView::Doc(doc) = &mut self.active_view {
                     if !doc.step_comment_thread(false, me.as_ref()) {
                         self.toast_info("No visible comment threads");
@@ -4158,8 +4258,12 @@ impl App {
                     self.ensure_comments_sidebar_visible_for_inline(None);
                 }
             }
-            // `r`: Reply to selected comment thread from EITHER column!
+            // `r`: Reply to focused `✦ AI` thread (when in Comments) OR selected Drive comment thread!
             KeyCode::Char('r') => {
+                if in_comments && self.focused_ai_thread_id.is_some() {
+                    self.open_ai_follow_up_for_focused();
+                    return;
+                }
                 let reply_target = if let ActiveView::Doc(doc) = &self.active_view {
                     doc.selected_comment()
                         .map(|c| (c.id.clone(), c.author.display().to_string()))
@@ -4173,8 +4277,26 @@ impl App {
                     self.toast_info("No comment thread selected (`J`/`K` to select)");
                 }
             }
-            // `D`: Resolve / Reopen selected comment thread with confirmation modal (from EITHER column!)
+            // `q` / `Q`: Ask ✦ AI (anchored to Visual selection or paragraph) / Cycle ✦ AI threads
+            KeyCode::Char('q') => {
+                self.open_ai_ask_composer();
+            }
+            KeyCode::Char('Q') => {
+                self.cycle_focused_ai_thread();
+            }
+            // `w` / `W` in Comments on focused `✦ AI` thread: resume conversation in `kmux` split / tab
+            KeyCode::Char('w') if in_comments && self.focused_ai_thread_id.is_some() => {
+                self.resume_focused_ai_thread_in_kmux(false);
+            }
+            KeyCode::Char('W') if in_comments && self.focused_ai_thread_id.is_some() => {
+                self.resume_focused_ai_thread_in_kmux(true);
+            }
+            // `D`: Delete focused `✦ AI` thread (in Comments) OR Resolve/Reopen Drive comment
             KeyCode::Char('D') => {
+                if in_comments && self.focused_ai_thread_id.is_some() {
+                    self.delete_focused_ai_thread();
+                    return;
+                }
                 let target = if let ActiveView::Doc(doc) = &self.active_view {
                     doc.selected_comment()
                         .cloned()
@@ -4198,8 +4320,12 @@ impl App {
                     self.toast_info("No comment thread selected");
                 }
             }
-            // `X`: Delete your own focused/latest reply or own comment thread with confirmation modal!
+            // `X`: Delete focused `✦ AI` thread (in Comments) OR own reply/comment thread
             KeyCode::Char('X') => {
+                if in_comments && self.focused_ai_thread_id.is_some() {
+                    self.delete_focused_ai_thread();
+                    return;
+                }
                 self.trigger_delete_own_comment_or_reply();
             }
             // `P`: Open Zoomable Image Viewer!
@@ -5146,6 +5272,7 @@ impl App {
             }
             // `J`/`K` step comment threads from EITHER column (auto-revealing & chunk-loading!)
             KeyCode::Char('J') => {
+                self.focused_ai_thread_id = None;
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     sheet.step_comment_thread(true, me.as_ref());
                     sheet
@@ -5156,6 +5283,7 @@ impl App {
                 return;
             }
             KeyCode::Char('K') => {
+                self.focused_ai_thread_id = None;
                 if let ActiveView::Sheet(sheet) = &mut self.active_view {
                     sheet.step_comment_thread(false, me.as_ref());
                     sheet
@@ -5192,6 +5320,10 @@ impl App {
                 return;
             }
             KeyCode::Char('r') if !ctrl => {
+                if in_comments && self.focused_ai_thread_id.is_some() {
+                    self.open_ai_follow_up_for_focused();
+                    return;
+                }
                 let reply_target = if let ActiveView::Sheet(sheet) = &self.active_view {
                     sheet
                         .selected_comment()
@@ -5207,7 +5339,27 @@ impl App {
                 }
                 return;
             }
+            KeyCode::Char('q') if !ctrl => {
+                self.open_ai_ask_composer();
+                return;
+            }
+            KeyCode::Char('Q') if !ctrl => {
+                self.cycle_focused_ai_thread();
+                return;
+            }
+            KeyCode::Char('w') if in_comments && self.focused_ai_thread_id.is_some() => {
+                self.resume_focused_ai_thread_in_kmux(false);
+                return;
+            }
+            KeyCode::Char('W') if in_comments && self.focused_ai_thread_id.is_some() => {
+                self.resume_focused_ai_thread_in_kmux(true);
+                return;
+            }
             KeyCode::Char('D') => {
+                if in_comments && self.focused_ai_thread_id.is_some() {
+                    self.delete_focused_ai_thread();
+                    return;
+                }
                 let target = if let ActiveView::Sheet(sheet) = &self.active_view {
                     sheet
                         .selected_comment()
@@ -5239,6 +5391,10 @@ impl App {
                 return;
             }
             KeyCode::Char('X') => {
+                if in_comments && self.focused_ai_thread_id.is_some() {
+                    self.delete_focused_ai_thread();
+                    return;
+                }
                 self.trigger_delete_own_comment_or_reply();
                 return;
             }
@@ -6212,6 +6368,16 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('q') => {
+                if let Some(file) = self.selected_file().cloned() {
+                    self.open_dashboard_agy_modal(&file, false);
+                }
+            }
+            KeyCode::Char('Q') => {
+                if let Some(file) = self.selected_file().cloned() {
+                    self.open_dashboard_agy_modal(&file, true);
+                }
+            }
             KeyCode::Char('I') => {
                 if self.offline {
                     self.toast_warning("Offline mode — external editor sync disabled");
@@ -6711,6 +6877,26 @@ impl App {
                     } else {
                         None
                     };
+                    let ai_inline = if self.ai_composer.open
+                        && full.width >= 60
+                        && doc.pane_mode != DocPaneMode::DocFullWidth
+                    {
+                        Some(&mut self.ai_composer)
+                    } else {
+                        None
+                    };
+                    let doc_ai_threads = self
+                        .state
+                        .ai_threads
+                        .get(&doc.file.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let ai_sidebar = Some(AiSidebarContext {
+                        threads: doc_ai_threads,
+                        focused_thread_id: self.focused_ai_thread_id.as_deref(),
+                        inline_composer: ai_inline,
+                        spinner_tick,
+                    });
                     let (imgs, ed_cur) = render_doc_page(
                         layout[0],
                         buf,
@@ -6723,6 +6909,7 @@ impl App {
                         now,
                         &mut self.hyperlinks,
                         inline_comp,
+                        ai_sidebar,
                     );
                     visible_doc_images = imgs;
                     desired_cursor = ed_cur;
@@ -6737,6 +6924,26 @@ impl App {
                     } else {
                         None
                     };
+                    let ai_inline = if self.ai_composer.open
+                        && full.width >= 76
+                        && sheet.pane_mode != SheetPaneMode::GridFull
+                    {
+                        Some(&mut self.ai_composer)
+                    } else {
+                        None
+                    };
+                    let sheet_ai_threads = self
+                        .state
+                        .ai_threads
+                        .get(&sheet.file.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let ai_sidebar = Some(AiSidebarContext {
+                        threads: sheet_ai_threads,
+                        focused_thread_id: self.focused_ai_thread_id.as_deref(),
+                        inline_composer: ai_inline,
+                        spinner_tick,
+                    });
                     let inline_cur = render_sheet_page(
                         layout[0],
                         buf,
@@ -6746,6 +6953,7 @@ impl App {
                         now,
                         &mut self.hyperlinks,
                         inline_comp,
+                        ai_sidebar,
                     );
                     if sheet.cell_editor.open {
                         desired_cursor = sheet.cell_editor.render_anchored(
@@ -6795,6 +7003,16 @@ impl App {
                     }
                     ActiveView::Dashboard => false,
                 };
+            let ai_rendered_inline = self.ai_composer.open
+                && match &self.active_view {
+                    ActiveView::Doc(d) => {
+                        full.width >= 60 && d.pane_mode != DocPaneMode::DocFullWidth
+                    }
+                    ActiveView::Sheet(s) => {
+                        full.width >= 76 && s.pane_mode != SheetPaneMode::GridFull
+                    }
+                    ActiveView::Dashboard => false,
+                };
 
             // Modals layered cleanly on top
             if self.create_modal.open {
@@ -6816,6 +7034,18 @@ impl App {
             }
             if self.comment_modal.open && !comment_rendered_inline {
                 desired_cursor = self.comment_modal.render(full, buf);
+            }
+            if self.ai_composer.open {
+                if !ai_rendered_inline {
+                    desired_cursor = self.ai_composer.render_centered(full, buf);
+                }
+                if self.ai_composer.model_picker_open {
+                    self.ai_composer.render_model_picker_overlay(full, buf);
+                    desired_cursor = None;
+                }
+            }
+            if self.agy_modal.open {
+                desired_cursor = self.agy_modal.render(full, buf);
             }
             if self.text_prompt.open {
                 desired_cursor = self.text_prompt.render(full, buf);
@@ -6905,6 +7135,8 @@ impl App {
                 &self.active_view,
                 ActiveView::Sheet(s) if s.cell_editor.open
             ) || self.comment_modal.open
+                || self.ai_composer.open
+                || self.agy_modal.open
                 || self.cell_note_modal.open
                 || self.text_prompt.open
                 || self.hyperlink_modal.open
@@ -7020,6 +7252,7 @@ impl App {
                 );
                 self.footer.hints = vec![
                     KeyHint::enabled("↵/C-↵/S-↵", "Open"),
+                    KeyHint::enabled("q/Q", "✦ AI"),
                     KeyHint::enabled("O", "Links"),
                     KeyHint::enabled("1-4/Tab", "Tabs"),
                     KeyHint::enabled("T", "Type"),
@@ -7090,20 +7323,34 @@ impl App {
                         doc.rendered.lines.len().max(1)
                     );
                     self.footer.hints = if doc.pane_mode == DocPaneMode::CommentsSplit {
-                        vec![
-                            KeyHint::enabled("Tab", "Layout"),
-                            KeyHint::enabled("J/K", "Thread"),
-                            KeyHint::enabled("n/p", "Msg"),
-                            KeyHint::enabled("r/i", "Reply/Edit"),
-                            KeyHint::enabled("D/X", "Resolve/Del"),
-                            KeyHint::enabled("C", "Filter"),
-                            KeyHint::enabled("t/T", "Fold"),
-                            KeyHint::enabled("↵", "Jump"),
-                            KeyHint::enabled("Esc", esc_label),
-                        ]
+                        if self.focused_ai_thread_id.is_some() {
+                            vec![
+                                KeyHint::enabled("Tab", "Layout"),
+                                KeyHint::enabled("q/Q", "✦ AI"),
+                                KeyHint::enabled("r", "Follow up"),
+                                KeyHint::enabled("w/W", "Resume CLI"),
+                                KeyHint::enabled("D/X", "Dismiss"),
+                                KeyHint::enabled("J/K", "Comments"),
+                                KeyHint::enabled("Esc", esc_label),
+                            ]
+                        } else {
+                            vec![
+                                KeyHint::enabled("Tab", "Layout"),
+                                KeyHint::enabled("J/K", "Thread"),
+                                KeyHint::enabled("q/Q", "✦ AI"),
+                                KeyHint::enabled("n/p", "Msg"),
+                                KeyHint::enabled("r/i", "Reply/Edit"),
+                                KeyHint::enabled("D/X", "Resolve/Del"),
+                                KeyHint::enabled("C", "Filter"),
+                                KeyHint::enabled("t/T", "Fold"),
+                                KeyHint::enabled("↵", "Jump"),
+                                KeyHint::enabled("Esc", esc_label),
+                            ]
+                        }
                     } else {
                         vec![
                             KeyHint::enabled("M/i", "Edit"),
+                            KeyHint::enabled("q/Q", "✦ AI"),
                             KeyHint::enabled("Tab", "Comments"),
                             KeyHint::enabled("J/K", "Thread"),
                             KeyHint::enabled("o", "Outline"),
@@ -7135,17 +7382,30 @@ impl App {
                     sheet.file.name,
                 );
                 self.footer.hints = if sheet.pane_mode == SheetPaneMode::CommentsSplit {
-                    vec![
-                        KeyHint::enabled("Tab", "Layout"),
-                        KeyHint::enabled("J/K", "Thread"),
-                        KeyHint::enabled("n/p", "Msg"),
-                        KeyHint::enabled("r/i", "Reply/Edit"),
-                        KeyHint::enabled("D/X", "Resolve/Del"),
-                        KeyHint::enabled("C", "Filter"),
-                        KeyHint::enabled("t/T", "Fold"),
-                        KeyHint::enabled("↵", "Jump"),
-                        KeyHint::enabled("Esc", esc_label),
-                    ]
+                    if self.focused_ai_thread_id.is_some() {
+                        vec![
+                            KeyHint::enabled("Tab", "Layout"),
+                            KeyHint::enabled("q/Q", "✦ AI"),
+                            KeyHint::enabled("r", "Follow up"),
+                            KeyHint::enabled("w/W", "Resume CLI"),
+                            KeyHint::enabled("D/X", "Dismiss"),
+                            KeyHint::enabled("J/K", "Comments"),
+                            KeyHint::enabled("Esc", esc_label),
+                        ]
+                    } else {
+                        vec![
+                            KeyHint::enabled("Tab", "Layout"),
+                            KeyHint::enabled("J/K", "Thread"),
+                            KeyHint::enabled("q/Q", "✦ AI"),
+                            KeyHint::enabled("n/p", "Msg"),
+                            KeyHint::enabled("r/i", "Reply/Edit"),
+                            KeyHint::enabled("D/X", "Resolve/Del"),
+                            KeyHint::enabled("C", "Filter"),
+                            KeyHint::enabled("t/T", "Fold"),
+                            KeyHint::enabled("↵", "Jump"),
+                            KeyHint::enabled("Esc", esc_label),
+                        ]
+                    }
                 } else if sheet.editing {
                     vec![
                         KeyHint::enabled("↵/i", "Edit Cell"),
@@ -7162,6 +7422,7 @@ impl App {
                 } else {
                     vec![
                         KeyHint::enabled("M/↵", "Edit"),
+                        KeyHint::enabled("q/Q", "✦ AI"),
                         KeyHint::enabled("I", "Editor"),
                         KeyHint::enabled(":", "GoTo"),
                         KeyHint::enabled("o/</>", "Tabs"),
@@ -8099,6 +8360,433 @@ impl App {
         LinkPickerModal::extract_links(&comment_text, &seed)
     }
 
+    // -----------------------------------------------------------------------
+    // Wave 4 AI Integrations (`AgyModal` on Dashboard + Inline `✦ AI` Threads)
+    // -----------------------------------------------------------------------
+
+    fn open_dashboard_agy_modal(&mut self, file: &DriveFile, default_new_tab: bool) {
+        let mut resume_targets = Vec::new();
+        if let Some(threads) = self.state.ai_threads.get(&file.id) {
+            for t in threads {
+                if let Some(ref cid) = t.conversation_id {
+                    let preview = t
+                        .turns
+                        .first()
+                        .map(|turn| crate::ui::dashboard::truncate_str(&turn.question, 34))
+                        .unwrap_or_else(|| "AI thread".to_string());
+                    resume_targets.push(AgyTarget::ResumeConversation {
+                        conversation_id: cid.clone(),
+                        label: preview,
+                        detail: format!("{} turn(s)", t.turns.len()),
+                        new_tab: default_new_tab,
+                    });
+                }
+            }
+        }
+        let ctx = build_dashboard_agy_context(file, None);
+        self.agy_modal
+            .open_with_context(ctx, default_new_tab, resume_targets);
+
+        let tx_panes = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let panes = discover_live_agy_panes().await;
+            let _ = tx_panes.send(BgEvent::AgyPanesLoaded(panes));
+        });
+        let tx_models = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let models = fetch_agy_models("agy").await;
+            let _ = tx_models.send(BgEvent::AgyModelsLoaded(models));
+        });
+    }
+
+    fn run_agy_prompt_external_editor(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    ) {
+        let tmp_path =
+            std::env::temp_dir().join(format!("gdocs-dash-agy-prompt-{}.md", std::process::id()));
+        let _ = std::fs::write(&tmp_path, self.agy_modal.prompt_input.text());
+        {
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(b"\x1b[0 q\x1b]112\x07");
+            let _ = delete_kitty_images(&mut stdout);
+            let _ = pop_kitty_keyboard_flags(&mut stdout);
+            let _ = crossterm::execute!(
+                stdout,
+                DisableBracketedPaste,
+                DisableFocusChange,
+                DisableMouseCapture,
+                LeaveAlternateScreen
+            );
+            let _ = disable_raw_mode();
+            let _ = stdout.flush();
+        }
+        self.last_cursor_appearance = CursorAppearance::Default;
+
+        let editor = resolve_editor_cmd(None);
+        let args = vec![tmp_path.to_string_lossy().into_owned()];
+        let status_res = run_editor_foreground(&editor, &args, None, &[]);
+
+        {
+            let mut stdout = io::stdout();
+            let _ = enable_raw_mode();
+            let _ = crossterm::execute!(
+                stdout,
+                EnterAlternateScreen,
+                EnableMouseCapture,
+                EnableBracketedPaste,
+                EnableFocusChange
+            );
+            let _ = push_kitty_keyboard_flags(&mut stdout);
+            let _ = stdout.flush();
+        }
+        for img in self.loaded_images.values_mut() {
+            img.transmitted = false;
+            img.virtual_placement = None;
+        }
+        let _ = terminal.clear();
+
+        if matches!(status_res, Ok(st) if st.success()) {
+            if let Ok(updated) = std::fs::read_to_string(&tmp_path) {
+                self.agy_modal.prompt_input.set_text(updated.trim_end());
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    fn open_ai_ask_composer(&mut self) {
+        let anchor_quote = match &mut self.active_view {
+            ActiveView::Doc(doc) => {
+                if doc.pane_mode == DocPaneMode::CommentsSplit {
+                    None
+                } else if doc.visual != DocVisualMode::None {
+                    let q = doc.selected_or_line_text();
+                    doc.visual = DocVisualMode::None;
+                    if q.trim().is_empty() {
+                        None
+                    } else {
+                        Some(q)
+                    }
+                } else {
+                    let q = doc.cursor_paragraph_text();
+                    if q.trim().is_empty() {
+                        None
+                    } else {
+                        Some(q)
+                    }
+                }
+            }
+            ActiveView::Sheet(sheet) => {
+                if sheet.pane_mode == SheetPaneMode::CommentsSplit {
+                    None
+                } else if let Some((ar, ac)) = sheet.visual_anchor.take() {
+                    let (r0, r1) = (ar.min(sheet.cursor_row), ar.max(sheet.cursor_row));
+                    let (c0, c1) = (ac.min(sheet.cursor_col), ac.max(sheet.cursor_col));
+                    Some(format!(
+                        "{}:{}",
+                        format_cell_a1(r0, c0),
+                        format_cell_a1(r1, c1)
+                    ))
+                } else {
+                    let a1 = format_cell_a1(sheet.cursor_row, sheet.cursor_col);
+                    let val = sheet
+                        .workbook
+                        .active()
+                        .map(|g| g.display_value(sheet.cursor_row, sheet.cursor_col))
+                        .unwrap_or_default();
+                    if val.trim().is_empty() {
+                        Some(a1)
+                    } else {
+                        Some(format!("{a1}: {}", val.trim()))
+                    }
+                }
+            }
+            ActiveView::Dashboard => return,
+        };
+        self.ai_composer.open_new(anchor_quote);
+        self.ensure_comments_sidebar_visible_for_inline(None);
+        let tx_models = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let models = fetch_agy_models("agy").await;
+            let _ = tx_models.send(BgEvent::AgyModelsLoaded(models));
+        });
+    }
+
+    fn open_ai_follow_up_for_focused(&mut self) {
+        let Some(doc_id) = self.active_doc_or_sheet_id() else {
+            return;
+        };
+        let Some(tid) = self.focused_ai_thread_id.clone() else {
+            return;
+        };
+        let cid = self
+            .state
+            .ai_threads
+            .get(&doc_id)
+            .and_then(|list| list.iter().find(|t| t.id == tid))
+            .and_then(|t| t.conversation_id.clone());
+        self.ai_composer.open_follow_up(tid, cid);
+        self.ensure_comments_sidebar_visible_for_inline(None);
+    }
+
+    fn active_doc_or_sheet_id(&self) -> Option<String> {
+        match &self.active_view {
+            ActiveView::Doc(d) => Some(d.file.id.clone()),
+            ActiveView::Sheet(s) => Some(s.file.id.clone()),
+            ActiveView::Dashboard => None,
+        }
+    }
+
+    fn cycle_focused_ai_thread(&mut self) {
+        let Some(doc_id) = self.active_doc_or_sheet_id() else {
+            return;
+        };
+        let ids: Vec<String> = self
+            .state
+            .ai_threads
+            .get(&doc_id)
+            .map(|list| list.iter().map(|t| t.id.clone()).collect())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            self.toast_info("No ✦ AI threads on this file yet (press q to ask)");
+            return;
+        }
+        let next_idx = match self.focused_ai_thread_id.as_deref() {
+            Some(cur) => ids
+                .iter()
+                .position(|id| id == cur)
+                .map(|i| (i + 1) % ids.len())
+                .unwrap_or(0),
+            None => 0,
+        };
+        self.focused_ai_thread_id = Some(ids[next_idx].clone());
+        match &mut self.active_view {
+            ActiveView::Doc(doc) => {
+                doc.pane_mode = DocPaneMode::CommentsSplit;
+                doc.user_overrode_pane = true;
+                doc.comments_sidebar.scroll = 0;
+            }
+            ActiveView::Sheet(sheet) => {
+                sheet.pane_mode = SheetPaneMode::CommentsSplit;
+                sheet.user_overrode_pane = true;
+                sheet.comments_sidebar.scroll = 0;
+            }
+            ActiveView::Dashboard => {}
+        }
+    }
+
+    fn resume_focused_ai_thread_in_kmux(&mut self, new_tab: bool) {
+        let Some(doc_id) = self.active_doc_or_sheet_id() else {
+            return;
+        };
+        let Some(tid) = self.focused_ai_thread_id.as_deref() else {
+            return;
+        };
+        let found = self
+            .state
+            .ai_threads
+            .get(&doc_id)
+            .and_then(|list| list.iter().find(|t| t.id == tid))
+            .map(|t| (t.conversation_id.clone(), t.model.clone()));
+        let Some((Some(cid), model)) = found else {
+            self.toast_warning("AI thread has no agy conversation ID yet — wait for response");
+            return;
+        };
+        let title = match &self.active_view {
+            ActiveView::Doc(d) => format!("agy: {}", d.file.name),
+            ActiveView::Sheet(s) => format!("agy: {}", s.file.name),
+            ActiveView::Dashboard => "agy".to_string(),
+        };
+        let (ok, msg) = resume_agy_conversation_in_kmux(&cid, model, title, new_tab);
+        if ok {
+            self.toast_success(format!("✦ {msg}"));
+        } else {
+            self.toast_error(msg);
+        }
+    }
+
+    fn delete_focused_ai_thread(&mut self) {
+        let Some(doc_id) = self.active_doc_or_sheet_id() else {
+            return;
+        };
+        let Some(tid) = self.focused_ai_thread_id.take() else {
+            return;
+        };
+        if let Some(handle) = self.ai_stream_tasks.remove(&tid) {
+            handle.abort();
+        }
+        if let Some(list) = self.state.ai_threads.get_mut(&doc_id) {
+            list.retain(|t| t.id != tid);
+            if let Some(first) = list.first() {
+                self.focused_ai_thread_id = Some(first.id.clone());
+            }
+        }
+        let _ = self.state.save(&self.paths.state_file);
+        self.toast_info("Dismissed ✦ AI thread");
+    }
+
+    fn submit_ai_question(
+        &mut self,
+        kind: AiComposerKind,
+        question: String,
+        model: Option<String>,
+    ) {
+        let Some(doc_id) = self.active_doc_or_sheet_id() else {
+            return;
+        };
+        let ai_ctx_dir = self.paths.data_dir.join("ai_context");
+
+        let (thread_id, conversation_id, prompt) = match kind {
+            AiComposerKind::NewQuestion { anchor_quote } => {
+                let prompt = match &self.active_view {
+                    ActiveView::Doc(doc) => build_doc_ai_prompt(
+                        &doc.file,
+                        &doc.doc,
+                        doc.active_tab,
+                        anchor_quote.as_deref(),
+                        &question,
+                        &ai_ctx_dir,
+                    ),
+                    ActiveView::Sheet(sheet) => build_sheet_ai_prompt(
+                        &sheet.file,
+                        &sheet.workbook,
+                        anchor_quote.as_deref(),
+                        sheet.cursor_row,
+                        sheet.cursor_col,
+                        &question,
+                        &ai_ctx_dir,
+                    ),
+                    ActiveView::Dashboard => return,
+                };
+                let tid = format!("ai-{}", Utc::now().timestamp_millis());
+                let new_thread = AiThread {
+                    id: tid.clone(),
+                    conversation_id: None,
+                    doc_id: doc_id.clone(),
+                    anchor_quote,
+                    model: model.clone(),
+                    turns: Vec::new(),
+                    pending_question: Some(question),
+                    streaming_buffer: String::new(),
+                    running: true,
+                    error: None,
+                    updated_at: Utc::now(),
+                };
+                let list = self.state.ai_threads.entry(doc_id.clone()).or_default();
+                list.insert(0, new_thread);
+                self.focused_ai_thread_id = Some(tid.clone());
+                (tid, None, prompt)
+            }
+            AiComposerKind::FollowUp {
+                thread_id,
+                conversation_id,
+            } => {
+                if let Some(list) = self.state.ai_threads.get_mut(&doc_id) {
+                    if let Some(t) = list.iter_mut().find(|t| t.id == thread_id) {
+                        t.pending_question = Some(question.clone());
+                        t.streaming_buffer.clear();
+                        t.running = true;
+                        t.error = None;
+                        t.updated_at = Utc::now();
+                        if model.is_some() {
+                            t.model = model.clone();
+                        }
+                    }
+                }
+                self.focused_ai_thread_id = Some(thread_id.clone());
+                (thread_id, conversation_id, question)
+            }
+        };
+
+        if let Some(prev) = self.ai_stream_tasks.remove(&thread_id) {
+            prev.abort();
+        }
+        let cfg = AgyRunConfig {
+            binary: "agy".to_string(),
+            model: model.or_else(|| Some(DEFAULT_FAST_MODEL.to_string())),
+            effort: None,
+            timeout_secs: 90,
+            conversation_id,
+            disable_slash_commands: true,
+        };
+        let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
+        let child_handle = spawn_agy_stream(cfg, prompt, stream_tx);
+        let bg_tx = self.bg_tx.clone();
+        let doc_id_clone = doc_id.clone();
+        let tid_clone = thread_id.clone();
+        let relay = tokio::spawn(async move {
+            while let Some(ev) = stream_rx.recv().await {
+                if bg_tx
+                    .send(BgEvent::AiStreamUpdate {
+                        doc_id: doc_id_clone.clone(),
+                        thread_id: tid_clone.clone(),
+                        event: ev,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            child_handle.abort();
+        });
+        self.ai_stream_tasks.insert(thread_id, relay);
+    }
+
+    fn handle_ai_stream_event(&mut self, doc_id: &str, thread_id: &str, event: AgyStreamEvent) {
+        let Some(list) = self.state.ai_threads.get_mut(doc_id) else {
+            return;
+        };
+        let Some(thread) = list.iter_mut().find(|t| t.id == thread_id) else {
+            return;
+        };
+        match event {
+            AgyStreamEvent::Init {
+                conversation_id,
+                model,
+            } => {
+                if !conversation_id.is_empty() {
+                    thread.conversation_id = Some(conversation_id);
+                }
+                if model.is_some() && thread.model.is_none() {
+                    thread.model = model;
+                }
+            }
+            AgyStreamEvent::TextDelta(delta) => {
+                thread.streaming_buffer.push_str(&delta);
+            }
+            AgyStreamEvent::Done {
+                conversation_id,
+                response,
+            } => {
+                if let Some(cid) = conversation_id {
+                    thread.conversation_id = Some(cid);
+                }
+                let answer = if !response.trim().is_empty() {
+                    response
+                } else {
+                    std::mem::take(&mut thread.streaming_buffer)
+                };
+                let question = thread.pending_question.take().unwrap_or_default();
+                thread.turns.push(AiTurn {
+                    question,
+                    answer,
+                    timestamp: Utc::now(),
+                });
+                thread.streaming_buffer.clear();
+                thread.running = false;
+                thread.error = None;
+                thread.updated_at = Utc::now();
+                self.ai_stream_tasks.remove(thread_id);
+                let _ = self.state.save(&self.paths.state_file);
+            }
+            AgyStreamEvent::Error(err) => {
+                thread.running = false;
+                thread.error = Some(err);
+                self.ai_stream_tasks.remove(thread_id);
+            }
+        }
+    }
+
     fn dispatch_sheet_batch(&mut self, file_id: String, mut snapshot: SheetPendingBatch) {
         if self.offline {
             self.toast_warning("Offline mode — cannot save to Google Sheets");
@@ -8534,6 +9222,7 @@ fn dashboard_help_sections() -> Vec<HelpSection> {
                 HelpEntry::new("C-↵", "Convert pane into true single-file mode"),
                 HelpEntry::new("S-↵", "Open in new kmux tab & mark read"),
                 HelpEntry::new("O", "Open Link Picker for selected file & cached links"),
+                HelpEntry::new("q / Q", "✦ Launch agy with selected file (split / new tab)"),
                 HelpEntry::new("I", "Open selected Google Doc in external editor"),
             ],
         ),
@@ -8640,7 +9329,11 @@ fn doc_help_sections() -> Vec<HelpSection> {
                 ),
                 HelpEntry::new(
                     "r / i / D / X",
-                    "Reply / Edit own / Resolve-Reopen / Delete own",
+                    "Reply (or ✦ AI follow-up) / Edit own / Resolve / Delete",
+                ),
+                HelpEntry::new(
+                    "q / Q / w / W",
+                    "✦ Ask AI inline / Cycle ✦ AI threads / Resume CLI split·tab",
                 ),
                 HelpEntry::new(
                     "n / p / e / E",
@@ -8792,7 +9485,11 @@ fn sheet_help_sections() -> Vec<HelpSection> {
                 ),
                 HelpEntry::new(
                     "r / i / D / X",
-                    "Reply / Edit own / Resolve-Reopen / Delete own (confirm)",
+                    "Reply (or ✦ AI follow-up) / Edit own / Resolve / Delete",
+                ),
+                HelpEntry::new(
+                    "q / Q / w / W",
+                    "✦ Ask AI inline / Cycle ✦ AI threads / Resume CLI split·tab",
                 ),
                 HelpEntry::new(
                     "n / p / e / E / t / T",

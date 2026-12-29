@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::ai::AiThread;
 use crate::model::{DashboardTab, DriveComment, DriveFile, DriveUser, FileKind, TypeFilter};
 
 /// Automatic attention staleness cutoff (30 days in seconds).
@@ -213,6 +214,9 @@ pub struct AppState {
     /// One-shot active view restore across live restarts (`Esc -> r` / `SIGUSR1`).
     #[serde(default)]
     pub restart_restore: Option<RestartViewState>,
+    /// Persisted local `✦ AI` Q&A threads per document/spreadsheet ID.
+    #[serde(default)]
+    pub ai_threads: HashMap<String, Vec<AiThread>>,
 }
 
 impl Default for AppState {
@@ -231,6 +235,7 @@ impl Default for AppState {
             doc_tabs: HashMap::new(),
             sheet_cursors: HashMap::new(),
             restart_restore: None,
+            ai_threads: HashMap::new(),
         }
     }
 }

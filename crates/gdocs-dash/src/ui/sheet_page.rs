@@ -44,8 +44,8 @@ use crate::sheets::editor::{
 };
 use crate::sheets::grid::{WorkbookState, WorksheetGrid};
 use crate::ui::comments::{
-    filter_and_sort_doc_comments, render_doc_comments_sidebar, CommentComposerModal,
-    CommentFilterCounts, CommentsSidebarState, DisplayComment,
+    filter_and_sort_doc_comments, render_doc_comments_sidebar, AiSidebarContext,
+    CommentComposerModal, CommentFilterCounts, CommentsSidebarState, DisplayComment,
 };
 use crate::ui::dashboard::{truncate_str, PILL_LEFT, PILL_RIGHT};
 
@@ -1262,6 +1262,7 @@ pub fn render_sheet_page(
     now: DateTime<Utc>,
     hyperlinks: &mut HyperlinkRegistry,
     inline_composer: Option<&mut CommentComposerModal>,
+    ai_sidebar: Option<AiSidebarContext<'_>>,
 ) -> Option<(u16, u16)> {
     if area.height < 6 || area.width < 24 {
         return None;
@@ -1382,6 +1383,7 @@ pub fn render_sheet_page(
             &mut state.comments_sidebar,
             now,
             inline_composer,
+            ai_sidebar,
         );
     }
 
@@ -3035,6 +3037,7 @@ mod tests {
             Utc::now(),
             &mut links,
             None,
+            None,
         );
         assert!(!state.last_col_widths.is_empty());
         assert_eq!(dropdown_semantic_color("Done"), theme::MOCHA_GREEN);
@@ -3071,6 +3074,7 @@ mod tests {
             false,
             Utc::now(),
             &mut links,
+            None,
             None,
         );
     }
