@@ -30,17 +30,26 @@ A Rust workspace for fast, keyboard-first terminal dashboards built on [ratatui]
 ### `gmail-dash` — Thread Detail (Tables, OSC 8 Links & Folded Quotes)
 ![gmail-dash thread detail](docs/screenshots/gmail-thread.png)
 
+### `gmail-dash` — Inline `✦ AI Summary` Card & `q` AI Chord Bar
+![gmail-dash AI summary card and chord bar](docs/screenshots/gmail-ai-summary.png)
+
 ### `drive-dash` — Google Drive File Manager (2-Column Browser & Sheet CSV Preview)
 ![drive-dash browser](docs/screenshots/drive-browser.png)
 
 ### `drive-dash` — Kitty Inline Image Preview & Persistent Root Tabs
 ![drive-dash kitty image preview](docs/screenshots/drive-preview.png)
 
+### `drive-dash` — Shared `✦ Launch agy` AI Launcher Modal (`q` / `Q`)
+![drive-dash agy AI launcher modal](docs/screenshots/drive-ai-launcher.png)
+
 ### `gdocs-dash` — Unified Google Docs & Sheets Dashboard (Triage Grouping & Comments Preview)
 ![gdocs-dash dashboard](docs/screenshots/gdocs-dashboard.png)
 
 ### `gdocs-dash` — Google Docs Reader (Multi-Tab, Smart Chips, Suggestions, Kitty Inline Image & Comments)
 ![gdocs-dash doc reader](docs/screenshots/gdocs-doc.png)
+
+### `gdocs-dash` — Inline Streaming `✦ AI` Q&A Thread & Docked Follow-Up Composer (`q` / `r`)
+![gdocs-dash inline streaming AI thread and follow-up composer](docs/screenshots/gdocs-ai-thread.png)
 
 ### `gdocs-dash` — Google Sheets Viewer & Editor (Dark-Mode Fills, Formulas, Cell Notes & Comments)
 ![gdocs-dash sheet viewer](docs/screenshots/gdocs-sheet.png)

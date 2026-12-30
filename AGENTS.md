@@ -25,5 +25,7 @@ When a change affects `gmail-dash` or `keep-dash` (or shared `dash-ui` behavior)
 
 ## README Screenshots & Screencasts
 
-- Update README screenshots automatically after each major change. When in doubt, ask the user whether to update.
+- Update README screenshots automatically after each major change (when in doubt, ask the user whether to update):
+  - Refresh any existing screenshots affected by UI/keybinding changes **and** capture/add dedicated screenshots actively showcasing the new features in action (e.g., new modals, inline panels, chord bars, AI cards/threads, views) — not just idle base views.
+  - Always capture against 100% synthetic demo fixtures (`scripts/capture-screenshots.sh`) and visually inspect every screenshot before committing to verify crisp landscape framing and zero private user data, real pane/session names, or host paths.
 - Screencasts are expensive — always ask the user before recording or updating one; never update screencasts automatically.
